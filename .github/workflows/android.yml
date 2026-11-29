@@ -71,11 +71,25 @@ jobs:
             dist/RunNote-Android.apk
             dist/SHA256SUMS.txt
 
+      - name: Check Release Tag
+        id: rel
+        run: |
+          APP_VER="$(tr -d '[:space:]' < VERSION)"
+          echo "version=$APP_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$APP_VER" >> "$GITHUB_OUTPUT"
+          git fetch --tags --force
+          if git rev-parse "refs/tags/v$APP_VER" >/dev/null 2>&1; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rel.outputs.tag_exists == 'false')
         uses: softprops/action-gh-release@v2
         with:
-          name: "润记 Android ${{ github.ref_name }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || steps.rel.outputs.tag }}
+          name: "润记 Android ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || steps.rel.outputs.tag }}"
           generate_release_notes: true
           files: |
             dist/RunNote-Android.apk
