@@ -1,0 +1,376 @@
+package com.yellowdking.runnote.sync
+
+import com.yellowdking.runnote.data.RunNoteJson
+import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.synctool.crypto.KeysAndAuth
+import com.yellowdking.synctool.envelope.CachedManifestEntry
+import com.yellowdking.synctool.envelope.DEFAULT_SEEN_MSG_MIN_ENTRIES
+import com.yellowdking.synctool.envelope.DEFAULT_SEEN_MSG_RETENTION_DAYS
+import com.yellowdking.synctool.envelope.DeviceCard
+import com.yellowdking.synctool.envelope.KeyStore
+import com.yellowdking.synctool.envelope.LocalMetaCacheCodec
+import com.yellowdking.synctool.envelope.RelayProfile
+import com.yellowdking.synctool.envelope.SeenMsgEntry
+import com.yellowdking.synctool.envelope.TransferCheckpoint
+import java.nio.charset.StandardCharsets
+import java.util.Base64
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+
+@Serializable
+data class PersistedSyncState(
+    val masterSeedB64: String? = null,
+    val localLabel: String? = null,
+    val relayMode: String = "builtin",
+    val customRelayUri: String = "",
+    val relays: Map<String, RelayProfile> = emptyMap(),
+    val devices: Map<String, DeviceCard> = emptyMap(),
+    val pendingTokenDeletes: List<String> = emptyList(),
+    val seenMsgs: Map<String, SeenMsgEntry> = emptyMap(),
+    val replayWatermarkTs: Long = 0L,
+    val sealedManifestCache: Map<String, String> = emptyMap(),
+    val sealedCheckpoints: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Coroutine-safe KeyStore backed by RunNote's encrypted [VaultManager] (`sync_state` RNVT envelope).
+ * Master seed, paired devices, custom relay URI, and replay watermarks are never written in plaintext.
+ */
+class VaultKeyStore(
+    private val vault: VaultManager,
+) : KeyStore {
+    private val mutex = Mutex()
+    private var loaded = false
+
+    private var masterSeed: ByteArray? = null
+    private var localMetaKey: ByteArray? = null
+    private var localLabel: String? = null
+    private var relayMode: RelayMode = RelayMode.BUILTIN
+    private var customRelayUri: String = ""
+
+    private val relays = LinkedHashMap<String, RelayProfile>()
+    private val devices = LinkedHashMap<String, DeviceCard>()
+    private val pendingTokenDeletes = LinkedHashSet<String>()
+    private val seenMsgs = LinkedHashMap<String, SeenMsgEntry>()
+    private var replayWatermarkTs: Long = 0L
+    private val sealedManifestCache = LinkedHashMap<String, String>()
+    private val sealedCheckpoints = LinkedHashMap<String, String>()
+
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        val raw = runCatching { vault.loadSyncState() }.getOrNull()
+        if (raw != null && raw.isNotEmpty()) {
+            val state = runCatching {
+                RunNoteJson.decodeFromString(
+                    PersistedSyncState.serializer(),
+                    String(raw, StandardCharsets.UTF_8),
+                )
+            }.getOrNull()
+            if (state != null) {
+                if (!state.masterSeedB64.isNullOrBlank()) {
+                    val decoded = runCatching { Base64.getDecoder().decode(state.masterSeedB64) }.getOrNull()
+                    if (decoded != null && decoded.size == KeysAndAuth.MASTER_SEED_SIZE) {
+                        masterSeed = decoded
+                        deriveMetaKeyLocked(decoded)
+                    }
+                }
+                localLabel = state.localLabel
+                relayMode = if (state.relayMode == "custom") RelayMode.CUSTOM else RelayMode.BUILTIN
+                customRelayUri = state.customRelayUri
+                relays.clear()
+                relays.putAll(state.relays)
+                devices.clear()
+                devices.putAll(state.devices)
+                pendingTokenDeletes.clear()
+                pendingTokenDeletes.addAll(state.pendingTokenDeletes)
+                seenMsgs.clear()
+                seenMsgs.putAll(state.seenMsgs)
+                replayWatermarkTs = state.replayWatermarkTs
+                sealedManifestCache.clear()
+                sealedManifestCache.putAll(state.sealedManifestCache)
+                sealedCheckpoints.clear()
+                sealedCheckpoints.putAll(state.sealedCheckpoints)
+            }
+        }
+        loaded = true
+    }
+
+    private fun deriveMetaKeyLocked(seed: ByteArray): ByteArray {
+        val dk = KeysAndAuth.deriveDeviceKeys(seed)
+        val meta = dk.localMetaKey.copyOf()
+        dk.zero()
+        localMetaKey = meta
+        return meta
+    }
+
+    private fun ensureMetaKeyLocked(): ByteArray {
+        localMetaKey?.let { return it }
+        val seed = masterSeed ?: KeysAndAuth.generateMasterSeed().also {
+            masterSeed = it
+            persistLocked()
+        }
+        return deriveMetaKeyLocked(seed)
+    }
+
+    private fun persistLocked() {
+        val state = PersistedSyncState(
+            masterSeedB64 = masterSeed?.let { Base64.getEncoder().encodeToString(it) },
+            localLabel = localLabel,
+            relayMode = if (relayMode == RelayMode.CUSTOM) "custom" else "builtin",
+            customRelayUri = customRelayUri,
+            relays = LinkedHashMap(relays),
+            devices = LinkedHashMap(devices),
+            pendingTokenDeletes = pendingTokenDeletes.toList(),
+            seenMsgs = LinkedHashMap(seenMsgs),
+            replayWatermarkTs = replayWatermarkTs,
+            sealedManifestCache = LinkedHashMap(sealedManifestCache),
+            sealedCheckpoints = LinkedHashMap(sealedCheckpoints),
+        )
+        val jsonBytes = RunNoteJson.encodeToString(state).toByteArray(StandardCharsets.UTF_8)
+        try {
+            runCatching { vault.saveSyncState(jsonBytes) }
+        } finally {
+            KeysAndAuth.zeroBytes(jsonBytes)
+        }
+    }
+
+    suspend fun getRelaySettings(): Pair<RelayMode, String> = mutex.withLock {
+        ensureLoadedLocked()
+        relayMode to customRelayUri
+    }
+
+    suspend fun setRelaySettings(mode: RelayMode, customUri: String) = mutex.withLock {
+        ensureLoadedLocked()
+        relayMode = mode
+        customRelayUri = customUri
+        persistLocked()
+    }
+
+    suspend fun persistNow() = mutex.withLock {
+        ensureLoadedLocked()
+        persistLocked()
+    }
+
+    suspend fun clearMemory() = mutex.withLock {
+        masterSeed?.let { KeysAndAuth.zeroBytes(it) }
+        localMetaKey?.let { KeysAndAuth.zeroBytes(it) }
+        masterSeed = null
+        localMetaKey = null
+        localLabel = null
+        relayMode = RelayMode.BUILTIN
+        customRelayUri = ""
+        relays.clear()
+        devices.clear()
+        pendingTokenDeletes.clear()
+        seenMsgs.clear()
+        replayWatermarkTs = 0L
+        sealedManifestCache.clear()
+        sealedCheckpoints.clear()
+        loaded = false
+    }
+
+    override suspend fun loadOrCreateMasterSeed(): ByteArray = mutex.withLock {
+        ensureLoadedLocked()
+        val existing = masterSeed
+        if (existing != null) {
+            return@withLock existing.copyOf()
+        }
+        val generated = KeysAndAuth.generateMasterSeed()
+        masterSeed = generated.copyOf()
+        deriveMetaKeyLocked(generated)
+        persistLocked()
+        generated
+    }
+
+    override suspend fun getLocalLabel(): String? = mutex.withLock {
+        ensureLoadedLocked()
+        localLabel
+    }
+
+    override suspend fun setLocalLabel(label: String) = mutex.withLock {
+        ensureLoadedLocked()
+        localLabel = label.trim()
+        persistLocked()
+    }
+
+    override suspend fun getRelayProfile(relayIdOrAlias: String): RelayProfile? = mutex.withLock {
+        ensureLoadedLocked()
+        relays[relayIdOrAlias]?.let { return@withLock it }
+        relays.values.firstOrNull { it.alias.isNotEmpty() && it.alias.equals(relayIdOrAlias, ignoreCase = true) }
+    }
+
+    override suspend fun getDefaultRelayProfile(): RelayProfile? = mutex.withLock {
+        ensureLoadedLocked()
+        relays.values.firstOrNull { it.isDefault } ?: relays.values.minByOrNull { it.relayId }
+    }
+
+    override suspend fun listRelayProfiles(): List<RelayProfile> = mutex.withLock {
+        ensureLoadedLocked()
+        relays.values.sortedBy { it.relayId }
+    }
+
+    override suspend fun saveRelayProfile(profile: RelayProfile) = mutex.withLock {
+        ensureLoadedLocked()
+        val makeDefault = profile.isDefault || relays.isEmpty()
+        val updated = if (makeDefault) profile.copy(isDefault = true) else profile
+        if (makeDefault) {
+            for ((id, existing) in relays.entries.toList()) {
+                if (id != updated.relayId && existing.isDefault) {
+                    relays[id] = existing.copy(isDefault = false)
+                }
+            }
+        }
+        relays[updated.relayId] = updated
+        persistLocked()
+    }
+
+    override suspend fun listDevices(): List<DeviceCard> = mutex.withLock {
+        ensureLoadedLocked()
+        devices.values.filter { !it.revoked }.sortedBy { it.pairedAt }
+    }
+
+    override suspend fun listAllDevices(): List<DeviceCard> = mutex.withLock {
+        ensureLoadedLocked()
+        devices.values.sortedBy { it.pairedAt }
+    }
+
+    override suspend fun getDevice(deviceId: String): DeviceCard? = mutex.withLock {
+        ensureLoadedLocked()
+        devices[deviceId.trim().lowercase()]
+    }
+
+    override suspend fun putDevice(card: DeviceCard) = mutex.withLock {
+        ensureLoadedLocked()
+        val cleanId = card.deviceId.trim().lowercase()
+        devices[cleanId] = card.copy(deviceId = cleanId)
+        persistLocked()
+    }
+
+    override suspend fun deleteDevice(deviceId: String): Unit = mutex.withLock {
+        ensureLoadedLocked()
+        devices.remove(deviceId.trim().lowercase())
+        persistLocked()
+    }
+
+    override suspend fun addPendingTokenDelete(tokenId: String): Unit = mutex.withLock {
+        ensureLoadedLocked()
+        val clean = tokenId.trim()
+        if (clean.isNotEmpty()) {
+            pendingTokenDeletes.add(clean)
+            persistLocked()
+        }
+    }
+
+    override suspend fun listPendingTokenDeletes(): List<String> = mutex.withLock {
+        ensureLoadedLocked()
+        pendingTokenDeletes.toList()
+    }
+
+    override suspend fun removePendingTokenDelete(tokenId: String): Unit = mutex.withLock {
+        ensureLoadedLocked()
+        if (pendingTokenDeletes.remove(tokenId.trim())) {
+            persistLocked()
+        }
+    }
+
+    override suspend fun hasSeenMsgId(msgId: String): Boolean = mutex.withLock {
+        ensureLoadedLocked()
+        seenMsgs.containsKey(msgId.trim().lowercase())
+    }
+
+    override suspend fun markSeenMsgId(msgId: String, createdAt: Long, seenAt: Long) = mutex.withLock {
+        ensureLoadedLocked()
+        val id = msgId.trim().lowercase()
+        seenMsgs[id] = SeenMsgEntry(msgId = id, createdAt = createdAt, seenAt = seenAt)
+        if (seenMsgs.size > DEFAULT_SEEN_MSG_MIN_ENTRIES) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val cutoff = nowSec - DEFAULT_SEEN_MSG_RETENTION_DAYS * 86_400L
+            val sorted = seenMsgs.values.sortedBy { it.seenAt }
+            for (entry in sorted) {
+                if (seenMsgs.size <= DEFAULT_SEEN_MSG_MIN_ENTRIES) break
+                if (entry.seenAt < cutoff) {
+                    seenMsgs.remove(entry.msgId)
+                    if (entry.createdAt > replayWatermarkTs) {
+                        replayWatermarkTs = entry.createdAt
+                    }
+                }
+            }
+        }
+        persistLocked()
+    }
+
+    override suspend fun getReplayWatermark(): Long = mutex.withLock {
+        ensureLoadedLocked()
+        replayWatermarkTs
+    }
+
+    override suspend fun getCachedManifest(itemId: String): CachedManifestEntry? = mutex.withLock {
+        ensureLoadedLocked()
+        val sealed = sealedManifestCache[itemId] ?: return@withLock null
+        val metaKey = ensureMetaKeyLocked()
+        val opened = LocalMetaCacheCodec.openCachedManifest(metaKey, itemId, sealed)
+        if (opened == null) {
+            sealedManifestCache.remove(itemId)
+            persistLocked()
+        }
+        opened
+    }
+
+    override suspend fun putCachedManifest(entry: CachedManifestEntry) = mutex.withLock {
+        ensureLoadedLocked()
+        val metaKey = ensureMetaKeyLocked()
+        sealedManifestCache[entry.itemId] = LocalMetaCacheCodec.sealCachedManifest(metaKey, entry)
+        persistLocked()
+    }
+
+    override suspend fun deleteCachedManifest(itemId: String): Unit = mutex.withLock {
+        ensureLoadedLocked()
+        if (sealedManifestCache.remove(itemId) != null) {
+            persistLocked()
+        }
+    }
+
+    override suspend fun pruneCachedManifests(activeItemIds: Set<String>) = mutex.withLock {
+        ensureLoadedLocked()
+        val toRemove = sealedManifestCache.keys.filter { it !in activeItemIds }
+        if (toRemove.isNotEmpty()) {
+            for (id in toRemove) {
+                sealedManifestCache.remove(id)
+            }
+            persistLocked()
+        }
+    }
+
+    override suspend fun getCheckpoint(direction: String, msgId: String, partId: Int): TransferCheckpoint? = mutex.withLock {
+        ensureLoadedLocked()
+        val k = TransferCheckpoint.buildKey(direction, msgId, partId)
+        val sealed = sealedCheckpoints[k] ?: return@withLock null
+        val metaKey = ensureMetaKeyLocked()
+        val cp = LocalMetaCacheCodec.openCheckpoint(metaKey, k, sealed)
+        val nowSec = System.currentTimeMillis() / 1000L
+        if (cp == null || (cp.expiresAt > 0L && cp.expiresAt < nowSec)) {
+            sealedCheckpoints.remove(k)
+            persistLocked()
+            return@withLock null
+        }
+        cp
+    }
+
+    override suspend fun putCheckpoint(cp: TransferCheckpoint) = mutex.withLock {
+        ensureLoadedLocked()
+        val k = TransferCheckpoint.buildKey(cp.direction, cp.msgId, cp.partId)
+        val metaKey = ensureMetaKeyLocked()
+        sealedCheckpoints[k] = LocalMetaCacheCodec.sealCheckpoint(metaKey, cp.copy(key = k))
+        persistLocked()
+    }
+
+    override suspend fun deleteCheckpoint(direction: String, msgId: String, partId: Int): Unit = mutex.withLock {
+        ensureLoadedLocked()
+        val k = TransferCheckpoint.buildKey(direction, msgId, partId)
+        if (sealedCheckpoints.remove(k) != null) {
+            persistLocked()
+        }
+    }
+}
