@@ -1,0 +1,303 @@
+package com.yellowdking.runnote.ui.components
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.yellowdking.runnote.ui.theme.MorandiPalette
+import com.yellowdking.runnote.ui.theme.RunNoteRadii
+import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.parseHexColor
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+fun noteTypeLabel(type: String): String = when (type) {
+    "sketch" -> "涂鸦"
+    "mindmap" -> "导图"
+    "topology" -> "拓扑"
+    else -> "图文"
+}
+
+fun noteTypeIcon(type: String): ImageVector = when (type) {
+    "sketch" -> Icons.Rounded.Brush
+    "mindmap" -> Icons.Rounded.AccountTree
+    "topology" -> Icons.Rounded.Hub
+    else -> Icons.Rounded.Description
+}
+
+@Composable
+fun NoteTypeBadge(
+    type: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunNoteTheme.colors
+    val tint = when (type) {
+        "sketch" -> colors.amber
+        "mindmap" -> colors.info
+        "topology" -> colors.accent
+        else -> colors.textSecondary
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(RunNoteRadii.pill),
+        color = tint.copy(alpha = 0.12f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = noteTypeIcon(type),
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = noteTypeLabel(type),
+                style = MaterialTheme.typography.labelSmall,
+                color = tint,
+            )
+        }
+    }
+}
+
+@Composable
+fun PillToggleGroup(
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(RunNoteRadii.pill),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+    ) {
+        Row(
+            modifier = Modifier.padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            options.forEach { (key, label) ->
+                val selected = key == selectedKey
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = if (selected) colors.bgSurface else Color.Transparent,
+                    shadowElevation = if (selected) 1.dp else 0.dp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                        .clickable { onSelect(key) },
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) colors.textPrimary else colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MorandiColorRow(
+    selectedHex: String,
+    onSelectHex: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    swatchSize: Dp = 26.dp,
+) {
+    val colors = RunNoteTheme.colors
+    val selectedColor = parseHexColor(selectedHex, colors.accent)
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MorandiPalette.forEach { item ->
+            val swatch = item.color(colors.isDark)
+            val hex = item.hex(colors.isDark)
+            val isSelected = selectedHex.equals(item.lightHex, ignoreCase = true) ||
+                selectedHex.equals(item.darkHex, ignoreCase = true) ||
+                selectedColor == swatch
+            Box(
+                modifier = Modifier
+                    .size(swatchSize)
+                    .clip(CircleShape)
+                    .background(swatch)
+                    .border(
+                        width = if (isSelected) 2.dp else 1.dp,
+                        color = if (isSelected) colors.textPrimary else colors.border,
+                        shape = CircleShape,
+                    )
+                    .clickable { onSelectHex(hex) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = item.label,
+                        tint = if (colors.isDark && item.id == "ink") colors.onAccent else Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TagChip(
+    tag: String,
+    onRemove: (() -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.pill),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = if (onClick != null) {
+            Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable { onClick() }
+        } else {
+            Modifier
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "#$tag",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (onRemove != null) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "移除标签",
+                    tint = colors.textMuted,
+                    modifier = Modifier
+                        .size(13.dp)
+                        .clickable { onRemove() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun QrCodeImage(
+    content: String,
+    sizeDp: Dp = 200.dp,
+    modifier: Modifier = Modifier,
+) {
+    val bitmap = remember(content) {
+        runCatching {
+            val sizePx = 512
+            val hints = mapOf(
+                EncodeHintType.MARGIN to 1,
+                EncodeHintType.CHARACTER_SET to "UTF-8",
+            )
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+            val pixels = IntArray(sizePx * sizePx)
+            val fg = 0xFF232B27.toInt()
+            val bg = 0xFFFFFFFF.toInt()
+            for (y in 0 until sizePx) {
+                val offset = y * sizePx
+                for (x in 0 until sizePx) {
+                    pixels[offset + x] = if (matrix.get(x, y)) fg else bg
+                }
+            }
+            Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }.getOrNull()
+    }
+    if (bitmap != null) {
+        Surface(
+            modifier = modifier.size(sizeDp),
+            shape = RoundedCornerShape(RunNoteRadii.card),
+            color = Color.White,
+            border = BorderStroke(1.dp, RunNoteTheme.colors.border),
+        ) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = "配对二维码",
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+}
+
+fun formatRelativeTime(iso: String): String {
+    if (iso.isBlank()) return ""
+    return runCatching {
+        val instant = Instant.parse(iso)
+        val now = Instant.now()
+        val mins = Duration.between(instant, now).toMinutes()
+        when {
+            mins < 1 -> "刚刚"
+            mins < 60 -> "${mins}分钟前"
+            mins < 60 * 24 -> {
+                val local = instant.atZone(ZoneId.systemDefault()).toLocalTime()
+                String.format("%02d:%02d", local.hour, local.minute)
+            }
+            else -> {
+                val local = instant.atZone(ZoneId.systemDefault()).toLocalDateTime()
+                local.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            }
+        }
+    }.getOrDefault(iso.take(10))
+}
