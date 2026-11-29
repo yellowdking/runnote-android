@@ -1,0 +1,484 @@
+package com.yellowdking.runnote.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+data class ParsedOcrEndpoint(
+    val host: String,
+    val port: Int,
+    val scheme: String,
+    val baseUrl: String,
+)
+
+data class OcrPingResult(
+    val ok: Boolean,
+    val latencyMs: Int = 0,
+    val statusText: String = "",
+    val error: String = "",
+    val code: String = "",
+)
+
+data class OcrRecognizeResult(
+    val ok: Boolean,
+    val text: String = "",
+    val elapsedMs: Int = 0,
+    val error: String = "",
+    val code: String = "",
+)
+
+private data class CachedOhpSession(
+    val ticket: String,
+    val sessionKey: String,
+    val expiresAtMs: Long,
+    val clockOffsetSec: Double,
+)
+
+/**
+ * Zero-key OHP-v1 OCR HTTP client matching Windows `runnote/ocr_client.py` and `SYNC_SPEC.md` Section 6.
+ * Requires ONLY host (IP or domain) and port (default 18620). Caps response reads at 4 MiB.
+ */
+object OcrClient {
+    const val OHP_VERSION: String = "OHP-v1"
+    const val OHP_PROTOCOL_KEY_STR: String = "ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
+    private val OHP_PROTOCOL_KEY: ByteArray = OHP_PROTOCOL_KEY_STR.toByteArray(Charsets.UTF_8)
+
+    private const val CLIENT_ID: String = "runnote/1.2"
+    private const val USER_AGENT: String = "RunNote-Android/1.0"
+    private const val TICKET_REFRESH_MARGIN_MS: Long = 60_000L
+    private const val MAX_RESPONSE_BYTES: Int = 4 * 1024 * 1024
+
+    private val HOST_SAFE_REGEX = Regex("^[A-Za-z0-9._:-]+$")
+    private val KNOWN_SUFFIXES = listOf(
+        "/v1/ocr/batch",
+        "/v1/ocr",
+        "/v1/chat/completions",
+        "/v1/handshake",
+        "/v1/models",
+        "/v1/health",
+        "/healthz",
+        "/health",
+        "/v1",
+    )
+
+    private val rng = SecureRandom()
+    private val sessionCache = ConcurrentHashMap<String, CachedOhpSession>()
+
+    private val defaultHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    fun clearSessionCache() {
+        sessionCache.clear()
+    }
+
+    fun parseOcrEndpoint(hostOrUrl: String, port: Int = DEFAULT_OCR_PORT): ParsedOcrEndpoint {
+        val fallbackPort = if (port == 0) DEFAULT_OCR_PORT else port
+        if (fallbackPort !in 1..65535) throw IllegalArgumentException("服务地址无效")
+
+        var raw = hostOrUrl.trim()
+        if (raw.isEmpty()) {
+            return ParsedOcrEndpoint(host = "", port = fallbackPort, scheme = "http", baseUrl = "")
+        }
+
+        var hasExplicitScheme = "://" in raw
+        val lower = raw.lowercase()
+        when {
+            lower.startsWith("ocrhub://") -> {
+                raw = "http://" + raw.substring("ocrhub://".length)
+                hasExplicitScheme = true
+            }
+            lower.startsWith("ocrhubs://") -> {
+                raw = "https://" + raw.substring("ocrhubs://".length)
+                hasExplicitScheme = true
+            }
+            !hasExplicitScheme -> {
+                raw = if (raw.count { it == ':' } >= 2 && !raw.startsWith("[")) {
+                    "http://[$raw]"
+                } else {
+                    "http://$raw"
+                }
+            }
+        }
+
+        val uri = try {
+            URI(raw)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("服务地址无效", e)
+        }
+
+        val scheme = (uri.scheme ?: "").lowercase()
+        val rawHost = (uri.host ?: "").trim().trimStart('[').trimEnd(']')
+        if (scheme !in setOf("http", "https") || rawHost.isEmpty() || rawHost.length > 253 ||
+            rawHost.startsWith(".") || ".." in rawHost || !HOST_SAFE_REGEX.matches(rawHost)
+        ) {
+            throw IllegalArgumentException("服务地址无效")
+        }
+
+        val effPort = when {
+            uri.port > 0 -> {
+                if (uri.port !in 1..65535) throw IllegalArgumentException("服务地址无效")
+                uri.port
+            }
+            hasExplicitScheme && scheme == "https" && port == 0 -> 443
+            else -> fallbackPort
+        }
+
+        var path = (uri.rawPath ?: "").replace(Regex("/+"), "/").trimEnd('/')
+        val pathLower = path.lowercase()
+        for (suffix in KNOWN_SUFFIXES) {
+            if (pathLower.endsWith(suffix)) {
+                path = path.substring(0, path.length - suffix.length).trimEnd('/')
+                break
+            }
+        }
+
+        val netlocHost = if (":" in rawHost) "[$rawHost]" else rawHost
+        val netloc = if ((scheme == "http" && effPort == 80 && hasExplicitScheme && uri.port <= 0) ||
+            (scheme == "https" && effPort == 443 && uri.port <= 0)
+        ) {
+            netlocHost
+        } else {
+            "$netlocHost:$effPort"
+        }
+
+        val baseUrl = "$scheme://$netloc$path".trimEnd('/')
+        return ParsedOcrEndpoint(host = rawHost.lowercase(), port = effPort, scheme = scheme, baseUrl = baseUrl)
+    }
+
+    private fun hmacSha256Hex(key: ByteArray, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        val bytes = mac.doFinal(message.toByteArray(Charsets.UTF_8))
+        val digits = "0123456789abcdef"
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = digits[v ushr 4]
+            out[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    private fun randomHex(byteCount: Int): String {
+        val raw = ByteArray(byteCount).also(rng::nextBytes)
+        return raw.joinToString("") { "%02x".format(it) }
+    }
+
+    fun computeHandshakeProof(ts: Long, clientNonce: String, clientName: String = CLIENT_ID): String =
+        hmacSha256Hex(OHP_PROTOCOL_KEY, "$OHP_VERSION|handshake|$ts|$clientNonce|$clientName")
+
+    fun deriveSessionKey(clientNonce: String, serverNonce: String): String =
+        hmacSha256Hex(OHP_PROTOCOL_KEY, "$OHP_VERSION|session|$clientNonce|$serverNonce")
+
+    fun buildHmacHeaders(
+        sessionKey: String,
+        method: String,
+        pathWithQuery: String,
+        body: ByteArray,
+        ticket: String = "",
+        timestamp: Long? = null,
+        nonce: String? = null,
+    ): Map<String, String> {
+        val cleanKey = sessionKey.trim()
+        if (cleanKey.isEmpty()) return emptyMap()
+        val ts = (timestamp ?: (System.currentTimeMillis() / 1000L)).toString()
+        val nc = nonce?.trim()?.ifEmpty { null } ?: randomHex(12)
+        val normPath = if (pathWithQuery.startsWith("/")) pathWithQuery else "/$pathWithQuery"
+        val bodyHash = sha256Hex(body)
+        val canonical = "$ts\n$nc\n${method.uppercase()}\n$normPath\n$bodyHash"
+        val sig = hmacSha256Hex(cleanKey.toByteArray(Charsets.UTF_8), canonical)
+        val headers = LinkedHashMap<String, String>()
+        headers["X-OCR-Timestamp"] = ts
+        headers["X-OCR-Nonce"] = nc
+        headers["X-OCR-Signature"] = sig
+        if (ticket.isNotBlank()) headers["X-OCR-Ticket"] = ticket
+        return headers
+    }
+
+    private class HttpStatusException(val code: Int) : IOException("HTTP $code")
+
+    private fun readBoundedBytes(resp: okhttp3.Response, maxBytes: Int): ByteArray {
+        val body = resp.body ?: return ByteArray(0)
+        body.byteStream().use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                val toWrite = minOf(n, maxBytes - total)
+                if (toWrite > 0) {
+                    out.write(buf, 0, toWrite)
+                    total += toWrite
+                }
+                if (total >= maxBytes) break
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun performHandshake(
+        client: OkHttpClient,
+        baseUrl: String,
+        clockOffsetSec: Double = 0.0,
+    ): CachedOhpSession {
+        val clientNonce = randomHex(16)
+        val ts = (System.currentTimeMillis() / 1000.0 + clockOffsetSec).toLong()
+        val proof = computeHandshakeProof(ts, clientNonce, CLIENT_ID)
+        val payload = """{"client_nonce":"$clientNonce","ts":$ts,"client":"$CLIENT_ID"}"""
+        val req = Request.Builder()
+            .url("$baseUrl/v1/handshake")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .header("X-OCR-Proof", proof)
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val bodyBytes = readBoundedBytes(resp, 16_384)
+            if (resp.code == 409 && clockOffsetSec == 0.0) {
+                val obj = try {
+                    RunNoteJson.parseToJsonElement(bodyBytes.toString(Charsets.UTF_8)) as? JsonObject
+                } catch (_: Exception) {
+                    null
+                }
+                val srvTime = obj?.get("server_time")?.jsonPrimitive?.doubleOrNull
+                if (srvTime != null) {
+                    val adjusted = srvTime - (System.currentTimeMillis() / 1000.0)
+                    return performHandshake(client, baseUrl, clockOffsetSec = adjusted)
+                }
+            }
+            if (!resp.isSuccessful) {
+                throw HttpStatusException(resp.code)
+            }
+            val obj = try {
+                RunNoteJson.parseToJsonElement(bodyBytes.toString(Charsets.UTF_8)) as? JsonObject
+                    ?: throw HttpStatusException(502)
+            } catch (e: HttpStatusException) {
+                throw e
+            } catch (_: Exception) {
+                throw HttpStatusException(502)
+            }
+
+            val ticket = obj["ticket"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val serverNonce = obj["server_nonce"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val expiresInSec = obj["expires_in"]?.jsonPrimitive?.doubleOrNull ?: 600.0
+            val srvTime = obj["server_time"]?.jsonPrimitive?.doubleOrNull
+            if (ticket.isEmpty() || serverNonce.isEmpty()) {
+                throw HttpStatusException(401)
+            }
+            val effOffset = if (srvTime != null) srvTime - (System.currentTimeMillis() / 1000.0) else clockOffsetSec
+            val session = CachedOhpSession(
+                ticket = ticket,
+                sessionKey = deriveSessionKey(clientNonce, serverNonce),
+                expiresAtMs = System.currentTimeMillis() + (expiresInSec.coerceAtLeast(30.0) * 1000.0).toLong(),
+                clockOffsetSec = effOffset,
+            )
+            sessionCache[baseUrl] = session
+            return session
+        }
+    }
+
+    private fun getOrCreateSession(
+        client: OkHttpClient,
+        baseUrl: String,
+        forceRefresh: Boolean,
+    ): CachedOhpSession {
+        if (!forceRefresh) {
+            val cached = sessionCache[baseUrl]
+            if (cached != null && (cached.expiresAtMs - System.currentTimeMillis()) > TICKET_REFRESH_MARGIN_MS) {
+                return cached
+            }
+        }
+        return performHandshake(client, baseUrl)
+    }
+
+    private fun executeOhpRequest(
+        client: OkHttpClient,
+        baseUrl: String,
+        pathWithQuery: String,
+        method: String,
+        body: ByteArray = ByteArray(0),
+        extraHeaders: Map<String, String> = emptyMap(),
+        forceHandshake: Boolean = false,
+    ): Pair<ByteArray, String> {
+        val fullUrl = "$baseUrl$pathWithQuery"
+        for (attempt in 0..1) {
+            val session = getOrCreateSession(client, baseUrl, forceRefresh = if (attempt == 0) forceHandshake else true)
+            val ts = (System.currentTimeMillis() / 1000.0 + session.clockOffsetSec).toLong()
+            val hmacHeaders = buildHmacHeaders(
+                sessionKey = session.sessionKey,
+                method = method,
+                pathWithQuery = pathWithQuery,
+                body = body,
+                ticket = session.ticket,
+                timestamp = ts,
+            )
+            val reqBuilder = Request.Builder()
+                .url(fullUrl)
+                .header("User-Agent", USER_AGENT)
+            for ((k, v) in extraHeaders) reqBuilder.header(k, v)
+            for ((k, v) in hmacHeaders) reqBuilder.header(k, v)
+
+            val upper = method.uppercase()
+            if (upper == "GET" || upper == "HEAD") {
+                reqBuilder.method(upper, null)
+            } else {
+                val mediaType = (extraHeaders["Content-Type"] ?: "application/octet-stream").toMediaType()
+                reqBuilder.method(upper, body.toRequestBody(mediaType))
+            }
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 401 && attempt == 0) {
+                    sessionCache.remove(baseUrl)
+                    continue
+                }
+                if (!resp.isSuccessful) {
+                    throw HttpStatusException(resp.code)
+                }
+                val bytes = readBoundedBytes(resp, MAX_RESPONSE_BYTES)
+                val ct = (resp.header("Content-Type") ?: "").lowercase()
+                return bytes to ct
+            }
+        }
+        throw HttpStatusException(401)
+    }
+
+    private fun mapHttpError(code: Int): Pair<String, String> = when (code) {
+        401 -> "服务握手失败" to "AUTH_FAILED"
+        403 -> "访问被拒绝" to "FORBIDDEN"
+        404 -> "识别接口不存在" to "NOT_FOUND"
+        413 -> "图片体积过大" to "PAYLOAD_TOO_LARGE"
+        429 -> "请求过于频繁" to "RATE_LIMITED"
+        400, 415, 422 -> "图片格式不支持" to "BAD_REQUEST"
+        in 500..599 -> "识别服务异常" to "SERVER_ERROR"
+        else -> "识别请求失败" to "HTTP_ERROR"
+    }
+
+    suspend fun ping(
+        host: String,
+        port: Int = DEFAULT_OCR_PORT,
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): OcrPingResult = withContext(Dispatchers.IO) {
+        val ep = try {
+            parseOcrEndpoint(host, port)
+        } catch (_: IllegalArgumentException) {
+            return@withContext OcrPingResult(ok = false, error = "服务地址无效", code = "INVALID_ENDPOINT")
+        }
+        if (ep.baseUrl.isEmpty()) {
+            return@withContext OcrPingResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
+        }
+        val t0 = System.nanoTime()
+        try {
+            executeOhpRequest(
+                client = httpClient,
+                baseUrl = ep.baseUrl,
+                pathWithQuery = "/v1/models",
+                method = "GET",
+                extraHeaders = mapOf("Accept" to "application/json"),
+                forceHandshake = true,
+            )
+            val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+            OcrPingResult(ok = true, latencyMs = ms, statusText = "已连通 ${ms}ms")
+        } catch (e: HttpStatusException) {
+            // Fallback to /health for plain non-OHP health checks if /v1/handshake returned 404
+            if (e.code == 404) {
+                try {
+                    val req = Request.Builder().url("${ep.baseUrl}/health").get().header("User-Agent", USER_AGENT).build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                            return@withContext OcrPingResult(ok = true, latencyMs = ms, statusText = "已连通 ${ms}ms")
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            val (msg, code) = mapHttpError(e.code)
+            OcrPingResult(ok = false, error = msg, code = code)
+        } catch (_: SocketTimeoutException) {
+            OcrPingResult(ok = false, error = "连接超时", code = "TIMEOUT")
+        } catch (_: IOException) {
+            OcrPingResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
+        }
+    }
+
+    suspend fun recognizeBytes(
+        imageBytes: ByteArray,
+        mime: String = "image/png",
+        host: String,
+        port: Int = DEFAULT_OCR_PORT,
+        format: String = "text",
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): OcrRecognizeResult = withContext(Dispatchers.IO) {
+        val ep = try {
+            parseOcrEndpoint(host, port)
+        } catch (_: IllegalArgumentException) {
+            return@withContext OcrRecognizeResult(ok = false, error = "服务地址无效", code = "INVALID_ENDPOINT")
+        }
+        if (ep.baseUrl.isEmpty()) {
+            return@withContext OcrRecognizeResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
+        }
+        if (imageBytes.isEmpty()) {
+            return@withContext OcrRecognizeResult(ok = false, error = "图片数据无效", code = "INVALID_IMAGE")
+        }
+        val cleanFmt = format.trim().lowercase().takeIf { it in setOf("text", "json", "markdown") } ?: "text"
+        val pathWithQuery = "/v1/ocr?format=$cleanFmt"
+        val ct = mime.trim().ifEmpty { "application/octet-stream" }
+        val accept = if (cleanFmt == "json") "application/json" else "text/plain"
+
+        val t0 = System.nanoTime()
+        try {
+            val (respBytes, respCt) = executeOhpRequest(
+                client = httpClient,
+                baseUrl = ep.baseUrl,
+                pathWithQuery = pathWithQuery,
+                method = "POST",
+                body = imageBytes,
+                extraHeaders = mapOf("Content-Type" to ct, "Accept" to accept),
+            )
+            val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+            val decoded = respBytes.toString(Charsets.UTF_8)
+            if ("application/json" in respCt || cleanFmt == "json") {
+                try {
+                    val obj = RunNoteJson.parseToJsonElement(decoded) as? JsonObject
+                    if (obj != null) {
+                        val txt = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+                        return@withContext OcrRecognizeResult(ok = true, text = txt, elapsedMs = elapsedMs)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            OcrRecognizeResult(
+                ok = true,
+                text = decoded.replace("\r\n", "\n").trim(),
+                elapsedMs = elapsedMs,
+            )
+        } catch (e: HttpStatusException) {
+            val (msg, code) = mapHttpError(e.code)
+            OcrRecognizeResult(ok = false, error = msg, code = code)
+        } catch (_: SocketTimeoutException) {
+            OcrRecognizeResult(ok = false, error = "连接超时", code = "TIMEOUT")
+        } catch (_: IOException) {
+            OcrRecognizeResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
+        }
+    }
+}
