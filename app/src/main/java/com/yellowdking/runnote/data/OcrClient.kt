@@ -346,18 +346,22 @@ object OcrClient {
                 reqBuilder.method(upper, body.toRequestBody(mediaType))
             }
 
-            client.newCall(reqBuilder.build()).execute().use { resp ->
+            var retryAuth = false
+            val result = client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.code == 401 && attempt == 0) {
                     sessionCache.remove(baseUrl)
-                    continue
-                }
-                if (!resp.isSuccessful) {
+                    retryAuth = true
+                    null
+                } else if (!resp.isSuccessful) {
                     throw HttpStatusException(resp.code)
+                } else {
+                    val bytes = readBoundedBytes(resp, MAX_RESPONSE_BYTES)
+                    val ct = (resp.header("Content-Type") ?: "").lowercase()
+                    bytes to ct
                 }
-                val bytes = readBoundedBytes(resp, MAX_RESPONSE_BYTES)
-                val ct = (resp.header("Content-Type") ?: "").lowercase()
-                return bytes to ct
             }
+            if (retryAuth) continue
+            if (result != null) return result
         }
         throw HttpStatusException(401)
     }

@@ -529,48 +529,53 @@ fun markdownToHtml(mdText: String): String {
             continue
         }
 
-        MD_HEADING_REGEX.matchEntire(stripped)?.let { m ->
+        val headingMatch = MD_HEADING_REGEX.matchEntire(stripped)
+        if (headingMatch != null) {
             closeList()
-            val lvl = m.groupValues[1].length
-            out.add("<h$lvl>${inline(m.groupValues[2].trim())}</h$lvl>")
+            val lvl = headingMatch.groupValues[1].length
+            out.add("<h$lvl>${inline(headingMatch.groupValues[2].trim())}</h$lvl>")
             continue
         }
 
-        MD_CHECKLIST_REGEX.matchEntire(stripped)?.let { m ->
+        val checklistMatch = MD_CHECKLIST_REGEX.matchEntire(stripped)
+        if (checklistMatch != null) {
             if (listMode != "checklist") {
                 closeList()
                 out.add("""<ul class="checklist">""")
                 listMode = "checklist"
             }
-            val checked = if (m.groupValues[1].equals("x", ignoreCase = true)) "true" else "false"
-            out.add("""<li data-checked="$checked">${inline(m.groupValues[2].trim())}</li>""")
+            val checked = if (checklistMatch.groupValues[1].equals("x", ignoreCase = true)) "true" else "false"
+            out.add("""<li data-checked="$checked">${inline(checklistMatch.groupValues[2].trim())}</li>""")
             continue
         }
 
-        MD_UL_REGEX.matchEntire(stripped)?.let { m ->
+        val ulMatch = MD_UL_REGEX.matchEntire(stripped)
+        if (ulMatch != null) {
             if (listMode != "ul") {
                 closeList()
                 out.add("<ul>")
                 listMode = "ul"
             }
-            out.add("<li>${inline(m.groupValues[1].trim())}</li>")
+            out.add("<li>${inline(ulMatch.groupValues[1].trim())}</li>")
             continue
         }
 
-        MD_OL_REGEX.matchEntire(stripped)?.let { m ->
+        val olMatch = MD_OL_REGEX.matchEntire(stripped)
+        if (olMatch != null) {
             if (listMode != "ol") {
                 closeList()
                 out.add("<ol>")
                 listMode = "ol"
             }
-            out.add("<li>${inline(m.groupValues[1].trim())}</li>")
+            out.add("<li>${inline(olMatch.groupValues[1].trim())}</li>")
             continue
         }
 
-        MD_ASSET_IMG_REGEX.matchEntire(stripped)?.let { m ->
+        val imgMatch = MD_ASSET_IMG_REGEX.matchEntire(stripped)
+        if (imgMatch != null) {
             closeList()
-            val altEsc = escapeHtml(m.groupValues[1])
-            val aid = m.groupValues[2].lowercase()
+            val altEsc = escapeHtml(imgMatch.groupValues[1])
+            val aid = imgMatch.groupValues[2].lowercase()
             out.add(
                 """<figure class="rn-image-block" contenteditable="false" data-asset-id="$aid" data-width="100"><img data-asset-id="$aid" alt="$altEsc" /></figure>"""
             )
