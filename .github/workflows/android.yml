@@ -38,10 +38,23 @@ jobs:
           chmod +x ./gradlew
 
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee /tmp/ci_gradle.log
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee -a /tmp/ci_gradle.log
+
+      - name: Report Failure Annotations
+        if: failure()
+        run: |
+          if [ -f /tmp/ci_gradle.log ]; then
+            tail -n 80 /tmp/ci_gradle.log | grep -E "e: |FAILURE:|What went wrong:|> |Caused by:|Exception|Error:|FAILED" | head -n 10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
 
       - name: Prepare APK Artifact
         run: |
