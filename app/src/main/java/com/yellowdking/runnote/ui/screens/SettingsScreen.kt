@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -58,6 +57,7 @@ import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.RestoreResult
+import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.sync.RelayConfig
@@ -181,8 +181,8 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Theme & Auto-lock
-            SettingsSection("外观与锁定") {
+            // Appearance
+            SettingsSection("外观") {
                 Text("主题", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                 PillToggleGroup(
                     options = listOf("light" to "浅色", "dark" to "深色", "system" to "跟随系统"),
@@ -196,26 +196,30 @@ fun SettingsScreen(
                         }
                     },
                 )
+            }
 
-                Spacer(Modifier.height(4.dp))
+            // Lock & Password
+            SettingsSection("锁定与密码") {
+                val isLocal = vaultStatus.authMode != "password"
                 Text("自动锁定", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                 PillToggleGroup(
                     options = listOf("0" to "从不", "5" to "5分钟", "15" to "15分钟", "30" to "30分钟"),
                     selectedKey = config.idleLockMin.toString(),
                     onSelect = { mins ->
+                        val minutes = mins.toIntOrNull() ?: 0
                         scope.launch {
                             val updated = withContext(Dispatchers.IO) {
-                                vault.saveConfig { it.copy(idleLockMin = mins.toIntOrNull() ?: 15) }
+                                vault.saveConfig { it.copy(idleLockMin = minutes) }
                             }
                             onConfigUpdated(updated)
+                            if (isLocal && minutes > 0) {
+                                snackbarHostState.showSnackbar("设置密码后生效")
+                            }
                         }
                     },
                 )
-            }
 
-            // Password
-            SettingsSection("密码") {
-                val isLocal = vaultStatus.authMode == "local"
+                Spacer(Modifier.height(4.dp))
                 if (!isLocal) {
                     OutlinedTextField(
                         value = currentPassword,
@@ -242,6 +246,10 @@ fun SettingsScreen(
                 ) {
                     Button(
                         onClick = {
+                            if (!isLocal && currentPassword.isEmpty()) {
+                                scope.launch { snackbarHostState.showSnackbar("请输入当前密码") }
+                                return@Button
+                            }
                             if (newPassword.length < 4) {
                                 scope.launch { snackbarHostState.showSnackbar("密码至少 4 位") }
                                 return@Button
@@ -259,9 +267,10 @@ fun SettingsScreen(
                                     currentPassword = ""
                                     newPassword = ""
                                     onVaultStatusUpdated(updatedStatus)
-                                    snackbarHostState.showSnackbar("密码已更新")
+                                    snackbarHostState.showSnackbar(if (isLocal) "已开启密码锁定" else "密码已更新")
                                 }.onFailure { err ->
-                                    snackbarHostState.showSnackbar(err.message ?: "修改失败")
+                                    val msg = if (err is VaultAuthException) "当前密码不正确" else (err.message ?: "修改失败")
+                                    snackbarHostState.showSnackbar(msg)
                                 }
                             }
                         },
@@ -269,7 +278,7 @@ fun SettingsScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text(if (isLocal) "启用密码" else "修改密码")
+                        Text(if (isLocal) "开启密码锁定" else "修改密码")
                     }
                     if (!isLocal) {
                         OutlinedButton(
@@ -279,6 +288,40 @@ fun SettingsScreen(
                         ) {
                             Text("立即锁定", color = colors.textPrimary)
                         }
+                    }
+                }
+                if (!isLocal) {
+                    OutlinedButton(
+                        onClick = {
+                            if (currentPassword.isEmpty()) {
+                                scope.launch { snackbarHostState.showSnackbar("请输入当前密码") }
+                                return@OutlinedButton
+                            }
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val updatedStatus = vault.removePassword(currentPassword)
+                                        val updatedConfig = vault.getConfig()
+                                        updatedStatus to updatedConfig
+                                    }
+                                }
+                                res.onSuccess { (updatedStatus, updatedConfig) ->
+                                    currentPassword = ""
+                                    newPassword = ""
+                                    onVaultStatusUpdated(updatedStatus)
+                                    onConfigUpdated(updatedConfig)
+                                    snackbarHostState.showSnackbar("已关闭密码锁定")
+                                }.onFailure { err ->
+                                    val msg = if (err is VaultAuthException) "当前密码不正确" else (err.message ?: "关闭失败")
+                                    snackbarHostState.showSnackbar(msg)
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("关闭密码锁定", color = colors.danger)
                     }
                 }
             }

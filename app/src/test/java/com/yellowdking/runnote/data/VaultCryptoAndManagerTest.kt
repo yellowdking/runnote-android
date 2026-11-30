@@ -331,4 +331,48 @@ class VaultCryptoAndManagerTest {
         vm.unlock("BackupPass#1")
         assertEquals("重要笔记", vm.getNote(kept.id).title)
     }
+
+    @Test
+    fun defaultLocalModeNeverLocksAndRemovePasswordFlow() {
+        assertEquals(0, AppConfig().idleLockMin)
+
+        val dir = File(tmpDir.root, "vault_default_local")
+        val vm = newVault(dir)
+        val st0 = vm.initVault()
+        assertTrue(st0.exists)
+        assertTrue(st0.unlocked)
+        assertEquals("local", st0.authMode)
+        assertEquals(0, vm.getConfig().idleLockMin)
+
+        val kept = vm.createNote(type = "text", title = "免密笔记")
+
+        // Upgrade local -> password and set auto-lock
+        val stPw = vm.setOrChangePassword("", "Pass#1234")
+        assertEquals("password", stPw.authMode)
+        vm.saveConfig { it.copy(idleLockMin = 15) }
+        assertEquals(15, vm.getConfig().idleLockMin)
+
+        // Wrong password must fail removePassword with VaultAuthException
+        try {
+            vm.removePassword("WrongPass!")
+            fail("Expected VaultAuthException")
+        } catch (_: VaultAuthException) {
+            // expected
+        }
+        assertEquals("password", vm.status().authMode)
+
+        // Correct password switches back to local mode and resets idleLockMin to 0
+        val stRemoved = vm.removePassword("Pass#1234")
+        assertEquals("local", stRemoved.authMode)
+        assertTrue(stRemoved.unlocked)
+        assertEquals(0, vm.getConfig().idleLockMin)
+
+        // Re-opening fresh VaultManager unlocks without password and preserves notes
+        val vm2 = newVault(dir)
+        val stReopen = vm2.unlock("")
+        assertTrue(stReopen.unlocked)
+        assertEquals("local", stReopen.authMode)
+        assertEquals(0, vm2.getConfig().idleLockMin)
+        assertEquals("免密笔记", vm2.getNote(kept.id).title)
+    }
 }

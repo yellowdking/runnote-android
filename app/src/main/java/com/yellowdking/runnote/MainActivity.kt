@@ -5,6 +5,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -13,13 +16,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.SearchResult
 import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
-import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.data.makeNoteSummary
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.editors.MindMapViewer
@@ -77,7 +80,7 @@ class MainActivity : ComponentActivity() {
         if (bg > 0L && ::vault.isInitialized) {
             val status = runCatching { vault.status() }.getOrNull() ?: return
             if (status.unlocked && status.authMode == "password") {
-                val idleMin = runCatching { vault.getConfig().idleLockMin }.getOrDefault(15)
+                val idleMin = runCatching { vault.getConfig().idleLockMin }.getOrDefault(0)
                 if (idleMin > 0 && System.currentTimeMillis() - bg >= idleMin * 60_000L) {
                     vault.lock()
                     lockTrigger++
@@ -105,6 +108,7 @@ private fun RunNoteApp(
 ) {
     val scope = rememberCoroutineScope()
     var vaultStatus by remember { mutableStateOf(vault.status()) }
+    var initializing by remember { mutableStateOf(true) }
     var config by remember { mutableStateOf(AppConfig()) }
     var authError by remember { mutableStateOf<String?>(null) }
     var authBusy by remember { mutableStateOf(false) }
@@ -150,14 +154,14 @@ private fun RunNoteApp(
         }
     }
 
-    // Auto-unlock local mode on startup or handle background lock
+    // Auto-init local mode on first launch, auto-unlock local mode, or handle background lock
     LaunchedEffect(lockTrigger) {
         val st = withContext(Dispatchers.IO) {
             val current = vault.status()
-            if (current.exists && !current.unlocked && current.authMode == "local") {
-                runCatching { vault.unlock("") }.getOrDefault(current)
-            } else {
-                current
+            when {
+                !current.exists -> runCatching { vault.initVault("local", "") }.getOrDefault(current)
+                !current.unlocked && current.authMode == "local" -> runCatching { vault.unlock("") }.getOrDefault(current)
+                else -> current
             }
         }
         vaultStatus = st
@@ -168,6 +172,7 @@ private fun RunNoteApp(
             refreshData()
             refreshInboxBadge()
         }
+        initializing = false
     }
 
     // Refresh list when filters change
@@ -178,6 +183,15 @@ private fun RunNoteApp(
     }
 
     RunNoteTheme(themeMode = config.theme) {
+        if (initializing && !vaultStatus.unlocked) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(RunNoteTheme.colors.bgApp),
+            )
+            return@RunNoteTheme
+        }
+
         if (!vaultStatus.unlocked) {
             AuthScreen(
                 status = vaultStatus,
