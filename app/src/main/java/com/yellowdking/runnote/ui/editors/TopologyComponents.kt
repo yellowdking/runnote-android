@@ -45,6 +45,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +77,7 @@ import com.yellowdking.runnote.ui.theme.parseHexColor
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 
 internal data class DeviceTypeSpec(
@@ -200,29 +202,45 @@ internal fun LanScanDialog(
     onImport: (LanSubnetInfo, List<LanDevice>) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
     var subnet by remember { mutableStateOf<LanSubnetInfo?>(null) }
+    var detectedBoundNetwork by remember { mutableStateOf<android.net.Network?>(null) }
+    var manualSubnetInput by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(true) }
     var progress by remember { mutableFloatStateOf(0f) }
     var errorMsg by remember { mutableStateOf("") }
+    var warningMsg by remember { mutableStateOf("") }
     val found = remember { mutableStateListOf<LanDevice>() }
     val checkedIps = remember { mutableStateMapOf<String, Boolean>() }
 
+    suspend fun runScanFor(target: LanSubnetInfo) {
+        subnet = target
+        scanning = true
+        progress = 0f
+        errorMsg = ""
+        warningMsg = ""
+        found.clear()
+        checkedIps.clear()
+        val outcome = LanScanner.scanSubnet(target) { done, total ->
+            progress = if (total > 0) done.toFloat() / total.toFloat() else 0f
+        }
+        warningMsg = outcome.warning
+        found.addAll(outcome.devices)
+        for (d in outcome.devices) {
+            checkedIps[d.ip] = true
+        }
+        scanning = false
+    }
+
     LaunchedEffect(Unit) {
         val detected = LanScanner.detectLocalSubnet(context)
+        detectedBoundNetwork = detected?.boundNetwork
         if (detected == null) {
             scanning = false
-            errorMsg = "未检测到局域网连接"
+            errorMsg = "未检测到物理局域网，请手动输入内网段"
         } else {
-            subnet = detected
-            val list = LanScanner.scanSubnet(detected) { done, total ->
-                progress = if (total > 0) done.toFloat() / total.toFloat() else 0f
-            }
-            found.clear()
-            found.addAll(list)
-            for (d in list) {
-                checkedIps[d.ip] = true
-            }
-            scanning = false
+            manualSubnetInput = detected.cidr
+            runScanFor(detected)
         }
     }
 
@@ -240,6 +258,52 @@ internal fun LanScanDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = manualSubnetInput,
+                        onValueChange = { manualSubnetInput = it },
+                        placeholder = { Text("192.168.1.0/24") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        enabled = !scanning,
+                        onClick = {
+                            scope.launch {
+                                val text = manualSubnetInput.trim()
+                                val target = if (text.isEmpty()) {
+                                    val redetected = LanScanner.detectLocalSubnet(context)
+                                    detectedBoundNetwork = redetected?.boundNetwork
+                                    if (redetected != null) {
+                                        manualSubnetInput = redetected.cidr
+                                    }
+                                    redetected
+                                } else {
+                                    LanScanner.parseManualSubnet(text, detectedBoundNetwork)
+                                }
+                                if (target == null) {
+                                    errorMsg = if (text.isEmpty()) {
+                                        "未检测到物理局域网，请手动输入内网段"
+                                    } else {
+                                        "网段格式无效，请输入私网段如 192.168.1.0/24"
+                                    }
+                                    warningMsg = ""
+                                    found.clear()
+                                    checkedIps.clear()
+                                } else {
+                                    runScanFor(target)
+                                }
+                            }
+                        },
+                    ) {
+                        Text("重新扫描")
+                    }
+                }
+
                 if (scanning) {
                     LinearProgressIndicator(
                         progress = { progress },
@@ -248,64 +312,109 @@ internal fun LanScanDialog(
                         trackColor = colors.bgInset,
                     )
                     Text(
-                        text = "正在发现局域网设备… ${(progress * 100).roundToInt()}%",
+                        text = "正在扫描… ${(progress * 100).roundToInt()}%",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
-                } else if (errorMsg.isNotEmpty()) {
-                    Text(errorMsg, color = colors.danger, style = MaterialTheme.typography.bodyMedium)
-                } else if (found.isEmpty()) {
-                    Text("未发现可连接设备", color = colors.textSecondary, style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    Text(
-                        text = "发现 ${found.size} 台设备",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.textSecondary,
-                    )
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(260.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(found, key = { it.ip }) { dev ->
-                            val isChecked = checkedIps[dev.ip] ?: true
-                            Surface(
-                                shape = RoundedCornerShape(RunNoteRadii.xs),
-                                color = colors.bgInset,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(RunNoteRadii.xs))
-                                    .clickable { checkedIps[dev.ip] = !isChecked },
+                    if (warningMsg.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.xs),
+                            color = colors.amber.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, colors.amber.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = warningMsg,
+                                color = colors.amber,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                    if (errorMsg.isNotEmpty()) {
+                        Text(errorMsg, color = colors.danger, style = MaterialTheme.typography.bodyMedium)
+                    } else if (found.isEmpty() && warningMsg.isEmpty()) {
+                        Text("未发现可连接设备", color = colors.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                    } else if (found.isNotEmpty()) {
+                        val allChecked = found.all { checkedIps[it.ip] == true }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "发现 ${found.size} 台设备",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textSecondary,
+                            )
+                            TextButton(
+                                onClick = {
+                                    val nextVal = !allChecked
+                                    for (d in found) {
+                                        checkedIps[d.ip] = nextVal
+                                    }
+                                },
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Text(if (allChecked) "全不选" else "全选", color = colors.accent)
+                            }
+                        }
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(240.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(found, key = { it.ip }) { dev ->
+                                val isChecked = checkedIps[dev.ip] ?: true
+                                Surface(
+                                    shape = RoundedCornerShape(RunNoteRadii.xs),
+                                    color = colors.bgInset,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(RunNoteRadii.xs))
+                                        .clickable { checkedIps[dev.ip] = !isChecked },
                                 ) {
-                                    Checkbox(
-                                        checked = isChecked,
-                                        onCheckedChange = { checkedIps[dev.ip] = it },
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = dev.name,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Checkbox(
+                                            checked = isChecked,
+                                            onCheckedChange = { checkedIps[dev.ip] = it },
                                         )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = dev.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${dev.ip} · ${deviceTypeLabel(dev.deviceType)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (dev.openPorts.isNotEmpty()) {
+                                                Text(
+                                                    text = "端口 ${dev.openPorts.take(6).joinToString(" · ")}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = "${dev.ip} · ${deviceTypeLabel(dev.deviceType)}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.textSecondary,
+                                            text = "${dev.latencyMs}ms",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.success,
                                         )
                                     }
-                                    Text(
-                                        text = "${dev.latencyMs}ms",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.success,
-                                    )
                                 }
                             }
                         }
@@ -326,6 +435,149 @@ internal fun LanScanDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
             ) {
                 Text("导入画布", color = colors.onAccent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = colors.textSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+internal fun ProbeReportDialog(
+    nodes: List<TopologyNode>,
+    results: Map<String, ProbeResult>,
+    probing: Boolean,
+    onDismiss: () -> Unit,
+    onReprobe: () -> Unit,
+    onSelectNode: (TopologyNode) -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    val ipNodes = nodes.filter { it.ip.trim().isNotEmpty() }
+    val onlineCount = ipNodes.count { results[it.ip.trim()]?.online == true }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgSurface,
+        title = { Text("状态检测", color = colors.textPrimary) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (probing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.accent,
+                        trackColor = colors.bgInset,
+                    )
+                    Text(
+                        text = "正在检测 ${ipNodes.size} 台设备…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                } else if (ipNodes.isEmpty()) {
+                    Text(
+                        text = "暂无配置 IP 的设备",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textSecondary,
+                    )
+                } else {
+                    Text(
+                        text = "在线 $onlineCount / ${ipNodes.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (onlineCount == ipNodes.size) colors.success else colors.textSecondary,
+                    )
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(ipNodes, key = { it.id }) { n ->
+                            val ipKey = n.ip.trim()
+                            val res = results[ipKey]
+                            val effectiveStatus = when {
+                                res == null -> n.status
+                                !res.online -> "offline"
+                                res.latencyMs > 120 -> "warn"
+                                else -> "online"
+                            }
+                            val statusColor = when (effectiveStatus) {
+                                "warn" -> colors.amber
+                                "offline" -> colors.danger
+                                else -> colors.success
+                            }
+                            val rightLabel = when {
+                                res == null -> statusLabel(effectiveStatus)
+                                !res.online -> "离线"
+                                effectiveStatus == "warn" -> "告警 · ${res.latencyMs}ms"
+                                else -> "在线 · ${res.latencyMs}ms"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.xs),
+                                color = colors.bgInset,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(RunNoteRadii.xs))
+                                    .clickable { onSelectNode(n) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(statusColor, CircleShape),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = n.name.ifBlank { deviceTypeLabel(n.deviceType) },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = ipKey,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (res != null && res.openPorts.isNotEmpty()) {
+                                            Text(
+                                                text = "端口 ${res.openPorts.take(6).joinToString(" · ")}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = rightLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = statusColor,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !probing && ipNodes.isNotEmpty(),
+                onClick = onReprobe,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
+            ) {
+                Text("重新检测", color = colors.onAccent)
             }
         },
         dismissButton = {
@@ -381,13 +633,16 @@ internal fun TemplatePickerDialog(
 @Composable
 internal fun NodeEditDialog(
     node: TopologyNode,
+    context: android.content.Context,
     onDismiss: () -> Unit,
     onStartLink: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
+    onProbeResult: (String, ProbeResult) -> Unit = { _, _ -> },
     onSave: (TopologyNode) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
     var name by remember(node.id) { mutableStateOf(node.name) }
     var deviceType by remember(node.id) { mutableStateOf(node.deviceType) }
     var ip by remember(node.id) { mutableStateOf(node.ip) }
@@ -396,6 +651,9 @@ internal fun NodeEditDialog(
     var status by remember(node.id) { mutableStateOf(node.status) }
     var notes by remember(node.id) { mutableStateOf(node.notes) }
     var colorHex by remember(node.id) { mutableStateOf(node.color) }
+    var singleProbing by remember(node.id) { mutableStateOf(false) }
+    var probeFeedback by remember(node.id) { mutableStateOf("") }
+    var probeFeedbackOnline by remember(node.id) { mutableStateOf<Boolean?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -437,6 +695,58 @@ internal fun NodeEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        enabled = !singleProbing && ip.trim().isNotEmpty(),
+                        onClick = {
+                            val targetIp = ip.trim()
+                            singleProbing = true
+                            probeFeedback = "检测中…"
+                            probeFeedbackOnline = null
+                            scope.launch {
+                                val res = LanScanner.probeSingleDevice(targetIp, context)
+                                singleProbing = false
+                                probeFeedbackOnline = res.online
+                                val nextStatus = when {
+                                    !res.online -> "offline"
+                                    res.latencyMs > 120 -> "warn"
+                                    else -> "online"
+                                }
+                                status = nextStatus
+                                onProbeResult(targetIp, res)
+                                probeFeedback = if (res.online) {
+                                    if (res.openPorts.isNotEmpty()) {
+                                        "在线 · ${res.latencyMs}ms · 端口 ${res.openPorts.take(5).joinToString(", ")}"
+                                    } else {
+                                        "在线 · ${res.latencyMs}ms"
+                                    }
+                                } else {
+                                    "离线"
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (singleProbing) "检测中…" else "测试连通")
+                    }
+                    if (probeFeedback.isNotEmpty()) {
+                        Text(
+                            text = probeFeedback,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when (probeFeedbackOnline) {
+                                true -> colors.success
+                                false -> colors.danger
+                                null -> colors.textSecondary
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = mac,
                     onValueChange = { mac = it },
