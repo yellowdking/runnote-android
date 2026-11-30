@@ -409,10 +409,34 @@ class VaultManager(
         config
     }
 
-    fun saveOcrConfig(host: String, port: Int = DEFAULT_OCR_PORT, autoIndex: Boolean = true): OcrConfig = lock.withLock {
+    fun saveOcrConfig(
+        host: String,
+        port: Int = DEFAULT_OCR_PORT,
+        autoIndex: Boolean = true,
+        mode: String = "builtin",
+    ): OcrConfig = lock.withLock {
         requireDek()
-        val parsed = OcrClient.parseOcrEndpoint(host, port)
-        val next = OcrConfig(host = parsed.host, port = parsed.port, autoIndex = autoIndex)
+        val cleanMode = if (mode.trim().lowercase() == "custom") "custom" else "builtin"
+        val parsed = if (cleanMode == "builtin") {
+            try {
+                OcrClient.parseOcrEndpoint(host, port)
+            } catch (_: IllegalArgumentException) {
+                ParsedOcrEndpoint(
+                    host = config.ocr.host,
+                    port = config.ocr.port,
+                    scheme = "http",
+                    baseUrl = "",
+                )
+            }
+        } else {
+            OcrClient.parseOcrEndpoint(host, port)
+        }
+        val next = OcrConfig(
+            host = parsed.host,
+            port = parsed.port,
+            autoIndex = autoIndex,
+            mode = cleanMode,
+        )
         config = config.copy(ocr = next)
         persistConfig()
         next

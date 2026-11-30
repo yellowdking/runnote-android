@@ -3,7 +3,10 @@ package com.yellowdking.runnote.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,14 +45,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
 import com.yellowdking.runnote.data.OcrClient
+import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
@@ -86,9 +93,14 @@ fun SettingsScreen(
     var currentPassword by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
 
+    var ocrMode by remember(config.ocr.mode) {
+        mutableStateOf(if (config.ocr.mode == "custom") "custom" else "builtin")
+    }
     var ocrHost by remember(config.ocr.host) { mutableStateOf(config.ocr.host) }
     var ocrPort by remember(config.ocr.port) { mutableStateOf(config.ocr.port.toString()) }
-    var ocrStatusText by remember { mutableStateOf("") }
+    var ocrStatusText by remember(config.ocr.mode) {
+        mutableStateOf(if (config.ocr.mode == "custom") "自定义中继" else "官方默认中继")
+    }
 
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
     var customRelayUri by remember { mutableStateOf("") }
@@ -273,67 +285,120 @@ fun SettingsScreen(
 
             // OCR
             SettingsSection("文字识别") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = ocrHost,
-                        onValueChange = { ocrHost = it },
-                        placeholder = { Text("IP 或域名") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
-                        modifier = Modifier.weight(2f),
-                    )
-                    OutlinedTextField(
-                        value = ocrPort,
-                        onValueChange = { ocrPort = it },
-                        placeholder = { Text("18620") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                if (ocrStatusText.isNotBlank()) {
-                    Text(ocrStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
+                PillToggleGroup(
+                    options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
+                    selectedKey = ocrMode,
+                    onSelect = { nextMode ->
+                        ocrMode = nextMode
+                        if (nextMode == "builtin") {
+                            ocrStatusText = "测试中..."
                             scope.launch {
                                 val portInt = ocrPort.toIntOrNull() ?: DEFAULT_OCR_PORT
-                                val res = withContext(Dispatchers.IO) {
-                                    OcrClient.ping(ocrHost.trim(), portInt)
+                                withContext(Dispatchers.IO) {
+                                    vault.saveOcrConfig(
+                                        host = ocrHost.trim(),
+                                        port = portInt,
+                                        autoIndex = config.ocr.autoIndex,
+                                        mode = "builtin",
+                                    )
                                 }
-                                ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                                val updated = withContext(Dispatchers.IO) { vault.getConfig() }
+                                onConfigUpdated(updated)
+                                val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方默认中继" }
                             }
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.weight(1f),
+                        } else {
+                            ocrStatusText = "自定义中继"
+                        }
+                    },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(ocrStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    TextButton(onClick = {
+                        scope.launch {
+                            ocrStatusText = "测试中..."
+                            val portInt = ocrPort.toIntOrNull() ?: DEFAULT_OCR_PORT
+                            val targetConfig = OcrConfig(
+                                host = ocrHost.trim(),
+                                port = portInt,
+                                autoIndex = config.ocr.autoIndex,
+                                mode = ocrMode,
+                            )
+                            val res = withContext(Dispatchers.IO) {
+                                OcrClient.ping(targetConfig)
+                            }
+                            ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                        }
+                    }) {
+                        Text("测试", color = colors.accent)
+                    }
+                }
+                if (ocrMode == "custom") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("测试", color = colors.textPrimary)
+                        OutlinedTextField(
+                            value = ocrHost,
+                            onValueChange = { ocrHost = it },
+                            placeholder = { Text("IP 或域名") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            modifier = Modifier.weight(2f),
+                        )
+                        OutlinedTextField(
+                            value = ocrPort,
+                            onValueChange = { ocrPort = it },
+                            placeholder = { Text("18620") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                     Button(
                         onClick = {
                             scope.launch {
                                 val portInt = ocrPort.toIntOrNull() ?: DEFAULT_OCR_PORT
-                                withContext(Dispatchers.IO) {
-                                    vault.saveOcrConfig(ocrHost.trim(), portInt, config.ocr.autoIndex)
+                                val saveRes = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.saveOcrConfig(
+                                            host = ocrHost.trim(),
+                                            port = portInt,
+                                            autoIndex = config.ocr.autoIndex,
+                                            mode = "custom",
+                                        )
+                                        vault.getConfig()
+                                    }
                                 }
-                                val updated = withContext(Dispatchers.IO) { vault.getConfig() }
+                                val updated = saveRes.getOrElse { err ->
+                                    val msg = err.message ?: "服务地址无效"
+                                    ocrStatusText = msg
+                                    snackbarHostState.showSnackbar(msg)
+                                    return@launch
+                                }
                                 onConfigUpdated(updated)
+                                val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "已保存" }
                                 snackbarHostState.showSnackbar("已保存识别服务")
                             }
                         },
+                        enabled = ocrHost.isNotBlank(),
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("保存")
                     }
+                    OcrDeployGuideCard(
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(OcrClient.OCR_DEPLOY_CMD))
+                            scope.launch { snackbarHostState.showSnackbar("已复制命令") }
+                        },
+                    )
                 }
             }
 
@@ -433,6 +498,59 @@ fun SettingsScreen(
             }
 
             Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun OcrDeployGuideCard(
+    onCopy: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgSurface,
+        border = BorderStroke(1.dp, colors.border),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "自建识别中继部署命令（Docker，放行 TCP 18620）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onCopy) {
+                    Text("复制命令", color = colors.accent)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RunNoteRadii.sm))
+                    .background(colors.bgInset)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(10.dp),
+            ) {
+                Text(
+                    text = OcrClient.OCR_DEPLOY_CMD,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    ),
+                    color = colors.textPrimary,
+                )
+            }
         }
     }
 }
