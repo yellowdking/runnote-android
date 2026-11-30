@@ -155,7 +155,7 @@ class VaultManager(
         )
     }
 
-    fun initVault(mode: String = "password", password: String = ""): VaultStatus = lock.withLock {
+    fun initVault(mode: String = "local", password: String = ""): VaultStatus = lock.withLock {
         if (exists) throw IllegalStateException("数据保险库已存在")
         require(mode == "password" || mode == "local") { "无效的认证模式" }
         if (mode == "password" && password.length < 4) {
@@ -386,6 +386,74 @@ class VaultManager(
         )
         manifest = newManifest
         status()
+    }
+
+    fun removePassword(currentPassword: String): VaultStatus = lock.withLock {
+        val key = requireDek()
+        try {
+            val mf = manifest ?: readManifest() ?: throw IllegalStateException("保险库不存在")
+            if (mf.authMode == "local") {
+                if (config.idleLockMin != 0) {
+                    config = config.copy(idleLockMin = 0)
+                    persistConfig()
+                }
+                return status()
+            }
+            if (mf.authMode != "password") {
+                throw VaultCorruptionException("未知的认证模式: ${mf.authMode}")
+            }
+
+            val kdf = mf.kdf ?: throw VaultCorruptionException("缺少密钥参数")
+            val curKek = VaultCrypto.deriveKek(
+                currentPassword,
+                VaultCrypto.b64Decode(kdf.salt),
+                iterations = kdf.iterations,
+                keyLen = kdf.keyLen,
+            )
+            try {
+                VaultCrypto.unwrapDek(
+                    mf.wrappedDek,
+                    curKek,
+                    vaultId = mf.vaultId,
+                    authMode = "password",
+                    version = mf.formatVersion,
+                )
+            } finally {
+                VaultCrypto.zeroBytes(curKek)
+            }
+
+            ensureDirs()
+            val localKey = VaultCrypto.generateDek()
+            val encodedLocalKey: String
+            val newWrapped: WrappedDek
+            try {
+                newWrapped = VaultCrypto.wrapDek(key, localKey, vaultId = mf.vaultId, authMode = "local")
+                encodedLocalKey = VaultCrypto.b64Encode(localKey)
+            } finally {
+                VaultCrypto.zeroBytes(localKey)
+            }
+
+            val newManifest = VaultManifest(
+                formatVersion = VaultCrypto.FORMAT_VERSION,
+                vaultId = mf.vaultId,
+                authMode = "local",
+                createdAt = mf.createdAt.ifBlank { utcNowIso() },
+                updatedAt = utcNowIso(),
+                kdf = null,
+                localKey = encodedLocalKey,
+                wrappedDek = newWrapped,
+            )
+            VaultCrypto.atomicWriteBytes(
+                manifestFile,
+                RunNoteJson.encodeToString(newManifest).toByteArray(Charsets.UTF_8),
+            )
+            manifest = newManifest
+            config = config.copy(idleLockMin = 0)
+            persistConfig()
+            status()
+        } finally {
+            VaultCrypto.zeroBytes(key)
+        }
     }
 
     private fun pruneManifestBackups(keep: Int) {

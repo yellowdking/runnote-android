@@ -57,7 +57,7 @@ fun OcrConfig.effectiveEndpoint(): Pair<String, Int> =
 @Serializable
 data class AppConfig(
     val theme: String = "light",
-    val idleLockMin: Int = 15,
+    val idleLockMin: Int = 0,
     val notebooks: List<Notebook> = defaultNotebooks(),
     val lastNoteId: String? = null,
     val ocr: OcrConfig = OcrConfig(),
