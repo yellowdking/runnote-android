@@ -20,7 +20,7 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
+        versionCode = 3
         versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -29,9 +29,38 @@ android {
         }
     }
 
+    val signingKeyPath = System.getenv("SIGNING_KEY_FILE")?.trim().orEmpty()
+    val signingStorePassword = System.getenv("SIGNING_STORE_PASSWORD").orEmpty()
+    val signingKeyAlias = System.getenv("SIGNING_KEY_ALIAS").orEmpty()
+    val signingKeyPassword = System.getenv("SIGNING_KEY_PASSWORD").orEmpty()
+    val resolvedKeyFile = if (signingKeyPath.isNotEmpty()) {
+        rootProject.file(signingKeyPath).takeIf { it.isFile } ?: file(signingKeyPath)
+    } else {
+        null
+    }
+    val hasReleaseSigning = resolvedKeyFile != null &&
+        resolvedKeyFile.isFile &&
+        signingStorePassword.isNotEmpty() &&
+        signingKeyAlias.isNotEmpty() &&
+        signingKeyPassword.isNotEmpty()
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = resolvedKeyFile
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
