@@ -988,7 +988,7 @@ fun TopologyViewer(
                                     drawCircle(color = lColor, radius = 3.5f * density, center = p1)
                                     drawCircle(color = lColor, radius = 3.5f * density, center = p2)
 
-                                    val badgeText = listOf(
+                                    val badgeText = listOfNotNull(
                                         link.label,
                                         link.bandwidth,
                                         link.vlan.takeIf { it.isNotBlank() }?.let { "VLAN $it" },
@@ -1255,7 +1255,7 @@ fun TopologyViewer(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
-                                                val meta = listOf(
+                                                val meta = listOfNotNull(
                                                     l.label,
                                                     l.bandwidth,
                                                     l.vlan.takeIf { it.isNotBlank() }?.let { "VLAN $it" },
