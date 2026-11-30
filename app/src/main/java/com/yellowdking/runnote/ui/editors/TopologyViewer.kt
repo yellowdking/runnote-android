@@ -192,6 +192,7 @@ fun TopologyViewer(
     var showDevicePicker by remember { mutableStateOf(false) }
     var showScanDialog by remember { mutableStateOf(false) }
     var showTemplateDialog by remember { mutableStateOf(false) }
+    var showProbeReport by remember { mutableStateOf(false) }
     var isProbing by remember { mutableStateOf(false) }
 
     fun captureSnapshot(): TopologySnapshot = TopologySnapshot(
@@ -433,6 +434,7 @@ fun TopologyViewer(
 
     fun runOnlineProbe() {
         val targetIps = nodes.map { it.ip.trim() }.filter { it.isNotEmpty() }.distinct()
+        showProbeReport = true
         if (targetIps.isEmpty()) {
             saveStatus = "暂无可检测 IP"
             return
@@ -440,7 +442,7 @@ fun TopologyViewer(
         isProbing = true
         saveStatus = "检测中…"
         scope.launch {
-            val results = LanScanner.probeDevices(targetIps)
+            val results = LanScanner.probeDevices(targetIps, context)
             var onlineCount = 0
             for (i in nodes.indices) {
                 val n = nodes[i]
@@ -511,7 +513,7 @@ fun TopologyViewer(
                 )
             )
         }
-        liveLatencies[gwDev.ip] = ProbeResult(gwDev.ip, true, gwDev.latencyMs)
+        liveLatencies[gwDev.ip] = ProbeResult(gwDev.ip, true, gwDev.latencyMs, gwDev.openPorts)
 
         val others = selected.filter { it.ip != gwDev.ip }
         for ((idx, dev) in others.withIndex()) {
@@ -536,7 +538,7 @@ fun TopologyViewer(
                     )
                 )
             }
-            liveLatencies[dev.ip] = ProbeResult(dev.ip, true, dev.latencyMs)
+            liveLatencies[dev.ip] = ProbeResult(dev.ip, true, dev.latencyMs, dev.openPorts)
             val alreadyLinked = links.any {
                 (it.from == gwNodeId && it.to == nodeId) || (it.from == nodeId && it.to == gwNodeId)
             }
@@ -1405,10 +1407,28 @@ fun TopologyViewer(
         )
     }
 
+    if (showProbeReport) {
+        ProbeReportDialog(
+            nodes = nodes.toList(),
+            results = liveLatencies.toMap(),
+            probing = isProbing,
+            onDismiss = { showProbeReport = false },
+            onReprobe = { runOnlineProbe() },
+            onSelectNode = { n ->
+                showProbeReport = false
+                editingNode = n
+            },
+        )
+    }
+
     editingNode?.let { target ->
         NodeEditDialog(
             node = target,
+            context = context,
             onDismiss = { editingNode = null },
+            onProbeResult = { probedIp, res ->
+                liveLatencies[probedIp] = res
+            },
             onStartLink = {
                 editingNode = null
                 viewMode = "canvas"
