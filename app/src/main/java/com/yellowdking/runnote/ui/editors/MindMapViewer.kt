@@ -9,10 +9,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -148,6 +148,7 @@ private data class OutlineRow(
     val siblingCount: Int,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MindMapViewer(
     note: Note,
@@ -506,145 +507,159 @@ fun MindMapViewer(
             )
         },
         bottomBar = {
-            Surface(
-                color = colors.bgSurface,
-                border = BorderStroke(1.dp, colors.borderSubtle),
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(RunNoteRadii.sheet),
+                    color = colors.bgSurface,
+                    border = BorderStroke(1.dp, colors.border),
+                    shadowElevation = 4.dp,
                 ) {
-                    if (selectedNode != null) {
-                        val isRoot = selectedNode.id == rootId
-                        val canMoveUp = !isRoot && selectedSiblingInfo.first > 0
-                        val canMoveDown = !isRoot && selectedSiblingInfo.first >= 0 && selectedSiblingInfo.first < selectedSiblingInfo.second - 1
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            ActionPillButton(
-                                icon = Icons.Rounded.SubdirectoryArrowRight,
-                                label = "子节点",
-                                highlighted = true,
-                                onClick = { addChildNode(selectedNode.id, openEditor = true) },
-                            )
-                            if (!isRoot) {
-                                ActionPillButton(
-                                    icon = Icons.Rounded.Add,
-                                    label = "同级",
-                                    onClick = { addSiblingNode(selectedNode.id, openEditor = true) },
-                                )
-                            }
-                            ActionPillButton(
-                                icon = Icons.Rounded.Edit,
-                                label = "编辑",
-                                onClick = { editingNode = selectedNode },
-                            )
-                            if (selectedHasChildren) {
-                                ActionPillButton(
-                                    icon = if (selectedNode.collapsed) Icons.Rounded.UnfoldMore else Icons.Rounded.UnfoldLess,
-                                    label = if (selectedNode.collapsed) "展开" else "折叠",
-                                    onClick = { toggleCollapse(selectedNode.id) },
-                                )
-                            }
-                            if (!isRoot && selectedSiblingInfo.second > 1) {
-                                ActionPillButton(
-                                    icon = Icons.Rounded.ArrowUpward,
-                                    label = "上移",
-                                    enabled = canMoveUp,
-                                    onClick = { moveSiblingOrder(selectedNode.id, -1) },
-                                )
-                                ActionPillButton(
-                                    icon = Icons.Rounded.ArrowDownward,
-                                    label = "下移",
-                                    enabled = canMoveDown,
-                                    onClick = { moveSiblingOrder(selectedNode.id, 1) },
-                                )
-                            }
-                            if (!isRoot) {
-                                ActionPillButton(
-                                    icon = Icons.Rounded.Delete,
-                                    label = "删除",
-                                    danger = true,
-                                    onClick = { requestDeleteNode(selectedNode.id) },
-                                )
-                            }
-                            IconButton(
-                                onClick = { selectedNodeId = null },
-                                modifier = Modifier.size(34.dp),
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        if (selectedNode != null) {
+                            val isRoot = selectedNode.id == rootId
+                            val canMoveUp = !isRoot && selectedSiblingInfo.first > 0
+                            val canMoveDown = !isRoot && selectedSiblingInfo.first >= 0 && selectedSiblingInfo.first < selectedSiblingInfo.second - 1
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "取消选中",
-                                    tint = colors.textMuted,
-                                    modifier = Modifier.size(18.dp),
+                                ActionPillButton(
+                                    icon = Icons.Rounded.SubdirectoryArrowRight,
+                                    label = "子节点",
+                                    highlighted = true,
+                                    onClick = { addChildNode(selectedNode.id, openEditor = true) },
                                 )
+                                if (!isRoot) {
+                                    ActionPillButton(
+                                        icon = Icons.Rounded.Add,
+                                        label = "同级",
+                                        onClick = { addSiblingNode(selectedNode.id, openEditor = true) },
+                                    )
+                                }
+                                ActionPillButton(
+                                    icon = Icons.Rounded.Edit,
+                                    label = "编辑",
+                                    onClick = { editingNode = selectedNode },
+                                )
+                                if (selectedHasChildren) {
+                                    ActionPillButton(
+                                        icon = if (selectedNode.collapsed) Icons.Rounded.UnfoldMore else Icons.Rounded.UnfoldLess,
+                                        label = if (selectedNode.collapsed) "展开" else "折叠",
+                                        onClick = { toggleCollapse(selectedNode.id) },
+                                    )
+                                }
+                                if (!isRoot && selectedSiblingInfo.second > 1) {
+                                    ActionPillButton(
+                                        icon = Icons.Rounded.ArrowUpward,
+                                        label = "上移",
+                                        enabled = canMoveUp,
+                                        onClick = { moveSiblingOrder(selectedNode.id, -1) },
+                                    )
+                                    ActionPillButton(
+                                        icon = Icons.Rounded.ArrowDownward,
+                                        label = "下移",
+                                        enabled = canMoveDown,
+                                        onClick = { moveSiblingOrder(selectedNode.id, 1) },
+                                    )
+                                }
+                                if (!isRoot) {
+                                    ActionPillButton(
+                                        icon = Icons.Rounded.Delete,
+                                        label = "删除",
+                                        danger = true,
+                                        onClick = { requestDeleteNode(selectedNode.id) },
+                                    )
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = colors.bgInset,
+                                    border = BorderStroke(1.dp, colors.borderSubtle),
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .clickable { selectedNodeId = null },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "取消选中",
+                                            tint = colors.textMuted,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
                             }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
+                        } else {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                IconButton(
-                                    onClick = { undo() },
-                                    enabled = undoStack.isNotEmpty(),
-                                    modifier = Modifier.size(36.dp),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.Undo,
-                                        contentDescription = "撤销",
-                                        tint = if (undoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { redo() },
-                                    enabled = redoStack.isNotEmpty(),
-                                    modifier = Modifier.size(36.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.Redo,
-                                        contentDescription = "重做",
-                                        tint = if (redoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                                if (viewMode == "canvas") {
                                     IconButton(
-                                        onClick = { fitToCanvas() },
+                                        onClick = { undo() },
+                                        enabled = undoStack.isNotEmpty(),
                                         modifier = Modifier.size(36.dp),
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.CenterFocusStrong,
-                                            contentDescription = "适应画布",
-                                            tint = colors.textSecondary,
+                                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                                            contentDescription = "撤销",
+                                            tint = if (undoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
-                                    Spacer(Modifier.width(4.dp))
-                                    LayoutCycleChip(
-                                        layoutMode = layoutMode,
-                                        onSelectLayout = { switchLayout(it) },
-                                    )
+                                    IconButton(
+                                        onClick = { redo() },
+                                        enabled = redoStack.isNotEmpty(),
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                                            contentDescription = "重做",
+                                            tint = if (redoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    if (viewMode == "canvas") {
+                                        IconButton(
+                                            onClick = { fitToCanvas() },
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CenterFocusStrong,
+                                                contentDescription = "适应画布",
+                                                tint = colors.textSecondary,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                        LayoutCycleChip(
+                                            layoutMode = layoutMode,
+                                            onSelectLayout = { switchLayout(it) },
+                                        )
+                                    }
                                 }
+                                ActionPillButton(
+                                    icon = Icons.Rounded.Add,
+                                    label = "分支",
+                                    highlighted = true,
+                                    onClick = { addChildNode(rootId, openEditor = true) },
+                                )
                             }
-                            ActionPillButton(
-                                icon = Icons.Rounded.Add,
-                                label = "分支",
-                                highlighted = true,
-                                onClick = { addChildNode(rootId, openEditor = true) },
-                            )
                         }
                     }
                 }
