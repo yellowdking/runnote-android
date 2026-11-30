@@ -13,7 +13,47 @@ import java.net.ServerSocket
 class LanScannerTest {
 
     @Test
-    fun buildSubnetInfoParsesPrefixAndFallbackGateway() {
+    fun isPrivateLanIpv4StrictlyFiltersRfc1918AndRejectsVpnFakeIp() {
+        // Allowed RFC1918 ranges
+        assertTrue(LanScanner.isPrivateLanIpv4("192.168.1.1"))
+        assertTrue(LanScanner.isPrivateLanIpv4("10.0.0.1"))
+        assertTrue(LanScanner.isPrivateLanIpv4("172.16.0.1"))
+        assertTrue(LanScanner.isPrivateLanIpv4("172.31.255.254"))
+
+        // Rejected: Clash/Mihomo fake-IP, CGNAT/Tailscale, link-local, loopback, public, out-of-range
+        assertFalse(LanScanner.isPrivateLanIpv4("198.18.0.1"))
+        assertFalse(LanScanner.isPrivateLanIpv4("198.19.255.254"))
+        assertFalse(LanScanner.isPrivateLanIpv4("100.64.0.1"))
+        assertFalse(LanScanner.isPrivateLanIpv4("169.254.1.1"))
+        assertFalse(LanScanner.isPrivateLanIpv4("127.0.0.1"))
+        assertFalse(LanScanner.isPrivateLanIpv4("172.15.0.1"))
+        assertFalse(LanScanner.isPrivateLanIpv4("172.32.0.1"))
+        assertFalse(LanScanner.isPrivateLanIpv4("8.8.8.8"))
+        assertFalse(LanScanner.isPrivateLanIpv4("not-an-ip"))
+    }
+
+    @Test
+    fun computeScanHostIpsRespectsExactCidrMask() {
+        val slash30 = LanScanner.computeScanHostIps("192.168.1.1", prefixLen = 30)
+        assertEquals(listOf("192.168.1.1", "192.168.1.2"), slash30)
+
+        val slash29 = LanScanner.computeScanHostIps("10.0.0.10", prefixLen = 29)
+        assertEquals(6, slash29.size)
+        assertEquals("10.0.0.9", slash29.first())
+        assertEquals("10.0.0.14", slash29.last())
+
+        val slash24 = LanScanner.computeScanHostIps("192.168.31.42", prefixLen = 24)
+        assertEquals(254, slash24.size)
+        assertEquals("192.168.31.1", slash24.first())
+        assertEquals("192.168.31.254", slash24.last())
+
+        val slash16 = LanScanner.computeScanHostIps("10.0.5.20", prefixLen = 16, gatewayIp = "10.0.0.1")
+        assertEquals(255, slash16.size)
+        assertTrue("10.0.0.1" in slash16)
+    }
+
+    @Test
+    fun buildAndParseManualSubnetValidatesPrivateLanRanges() {
         val info = LanScanner.buildSubnetInfo("192.168.10.42", prefixLen = 24)
         assertNotNull(info)
         assertEquals("192.168.10.42", info!!.localIp)
@@ -21,13 +61,45 @@ class LanScannerTest {
         assertEquals("192.168.10.0/24", info.cidr)
         assertEquals("192.168.10", info.prefixIp)
 
-        val withCustomGw = LanScanner.buildSubnetInfo("10.0.5.20", prefixLen = 16, gatewayIp = "10.0.5.254")
-        assertNotNull(withCustomGw)
-        assertEquals("10.0.5.254", withCustomGw!!.gatewayIp)
-        assertEquals("10.0.5.0/24", withCustomGw.cidr)
+        val m1 = LanScanner.parseManualSubnet("192.168.1.0/24")
+        assertNotNull(m1)
+        assertEquals("192.168.1.0/24", m1!!.cidr)
+        assertEquals("192.168.1.1", m1.gatewayIp)
+        assertEquals(24, m1.prefixLen)
 
-        assertNull(LanScanner.buildSubnetInfo("not-an-ip"))
-        assertNull(LanScanner.buildSubnetInfo("999.1.2.3"))
+        val m2 = LanScanner.parseManualSubnet("10.0.0.55")
+        assertNotNull(m2)
+        assertEquals("10.0.0.0/24", m2!!.cidr)
+        assertEquals("10.0.0.1", m2.gatewayIp)
+
+        // Reject VPN fake-IP, public IP, and invalid masks
+        assertNull(LanScanner.parseManualSubnet("198.18.0.0/30"))
+        assertNull(LanScanner.parseManualSubnet("8.8.8.0/24"))
+        assertNull(LanScanner.parseManualSubnet("192.168.1.0/8"))
+        assertNull(LanScanner.parseManualSubnet("invalid"))
+    }
+
+    @Test
+    fun isLikelyProxyHijackDetectsFakeNasFlood() {
+        val fakePorts = listOf(22, 80, 443, 445, 5000, 5001)
+        val flooded = (2..60).map { i ->
+            LanDevice(
+                ip = "198.18.0.$i",
+                name = "NAS .$i",
+                deviceType = "nas",
+                role = "网络存储",
+                openPorts = fakePorts,
+                latencyMs = 2,
+            )
+        }
+        assertTrue(LanScanner.isLikelyProxyHijack(flooded))
+
+        val normalLan = listOf(
+            LanDevice("192.168.1.1", "主路由器", "router", "网关路由", listOf(53, 80, 443), 2, isGateway = true),
+            LanDevice("192.168.1.10", "NAS .10", "nas", "网络存储", listOf(22, 80, 443, 445, 5000), 3),
+            LanDevice("192.168.1.20", "电脑 .20", "pc", "电脑终端", listOf(445), 4),
+        )
+        assertFalse(LanScanner.isLikelyProxyHijack(normalLan))
     }
 
     @Test
@@ -40,24 +112,32 @@ class LanScannerTest {
         assertEquals("pc", LanScanner.inferDeviceType("192.168.1.30", listOf(3389), isGateway = false, isSelf = false).first)
         assertEquals("pc", LanScanner.inferDeviceType("192.168.1.31", listOf(445), isGateway = false, isSelf = false).first)
         assertEquals("iot", LanScanner.inferDeviceType("192.168.1.40", listOf(554), isGateway = false, isSelf = false).first)
+        assertEquals("phone", LanScanner.inferDeviceType("192.168.1.41", listOf(62078), isGateway = false, isSelf = false).first)
         assertEquals("ap", LanScanner.inferDeviceType("192.168.1.2", listOf(80), isGateway = false, isSelf = false).first)
         assertEquals("iot", LanScanner.inferDeviceType("192.168.1.99", emptyList(), isGateway = false, isSelf = false).first)
     }
 
     @Test
-    fun probeDevicesDetectsLoopbackOnlineAndInvalidOffline() = runTest {
-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use {
-            val res = LanScanner.probeDevices(listOf("127.0.0.1", "invalid-ip", ""))
-            assertEquals(2, res.size)
-            val loopback = res["127.0.0.1"]
+    fun probeDevicesDetectsOpenPortLatencyAndInvalidOffline() = runTest {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { srv ->
+            val single = LanScanner.probeSingleIp("127.0.0.1", boundNetwork = null, ports = listOf(srv.localPort))
+            assertTrue(single.online)
+            assertEquals(listOf(srv.localPort), single.openPorts)
+            assertEquals("TCP", single.method)
+            assertTrue(single.latencyMs >= 1)
+
+            val batch = LanScanner.probeDevices(listOf("127.0.0.1", "invalid-ip", ""))
+            assertEquals(2, batch.size)
+            val loopback = batch["127.0.0.1"]
             assertNotNull(loopback)
             assertTrue(loopback!!.online)
             assertTrue(loopback.latencyMs >= 1)
 
-            val invalid = res["invalid-ip"]
+            val invalid = batch["invalid-ip"]
             assertNotNull(invalid)
             assertFalse(invalid!!.online)
             assertEquals(0, invalid.latencyMs)
+            assertTrue(invalid.openPorts.isEmpty())
         }
     }
 }
