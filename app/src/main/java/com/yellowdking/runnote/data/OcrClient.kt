@@ -54,12 +54,20 @@ private data class CachedOhpSession(
  * Requires ONLY host (IP or domain) and port (default 18620). Caps response reads at 4 MiB.
  */
 object OcrClient {
+    const val BUILTIN_OCR_HOST: String = "43.155.231.14"
+    const val BUILTIN_OCR_PORT: Int = 18620
+    const val OCR_DEPLOY_CMD: String =
+        "# 1. 启动文字识别服务（放行 TCP 18620）\n" +
+            "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n" +
+            "# 2. 验证服务状态\n" +
+            "curl http://127.0.0.1:18620/health"
+
     const val OHP_VERSION: String = "OHP-v1"
     const val OHP_PROTOCOL_KEY_STR: String = "ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
     private val OHP_PROTOCOL_KEY: ByteArray = OHP_PROTOCOL_KEY_STR.toByteArray(Charsets.UTF_8)
 
     private const val CLIENT_ID: String = "runnote/1.2"
-    private const val USER_AGENT: String = "RunNote-Android/1.0"
+    private const val USER_AGENT: String = "RunNote-Android/1.1"
     private const val TICKET_REFRESH_MARGIN_MS: Long = 60_000L
     private const val MAX_RESPONSE_BYTES: Int = 4 * 1024 * 1024
 
@@ -378,6 +386,14 @@ object OcrClient {
     }
 
     suspend fun ping(
+        config: OcrConfig,
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): OcrPingResult {
+        val (epHost, epPort) = config.effectiveEndpoint()
+        return ping(host = epHost, port = epPort, httpClient = httpClient)
+    }
+
+    suspend fun ping(
         host: String,
         port: Int = DEFAULT_OCR_PORT,
         httpClient: OkHttpClient = defaultHttpClient,
@@ -423,6 +439,24 @@ object OcrClient {
         } catch (_: IOException) {
             OcrPingResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
         }
+    }
+
+    suspend fun recognizeBytes(
+        imageBytes: ByteArray,
+        mime: String = "image/png",
+        config: OcrConfig,
+        format: String = "text",
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): OcrRecognizeResult {
+        val (epHost, epPort) = config.effectiveEndpoint()
+        return recognizeBytes(
+            imageBytes = imageBytes,
+            mime = mime,
+            host = epHost,
+            port = epPort,
+            format = format,
+            httpClient = httpClient,
+        )
     }
 
     suspend fun recognizeBytes(

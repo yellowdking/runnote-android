@@ -4,14 +4,15 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Celadon jade rounded pebble -->
-    <path
-        android:fillColor="#5B9D88"
-        android:pathData="M34,26h40c10,0 18,8 18,18v20c0,10 -8,18 -18,18h-40c-10,0 -18,-8 -18,-18v-20c0,-10 8,-18 18,-18z" />
-    <!-- Warm jade inner ring -->
+    <!-- Warm rice-paper celadon jade seal emblem inside 34..74 safe zone -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FCFBF8"
-        android:strokeWidth="6"
-        android:pathData="M54,36a18,18 0 1,0 0,36a18,18 0 1,0 0,-36z" />
+        android:strokeWidth="4.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M43,34h22a9,9 0 0,1 9,9v22a9,9 0 0,1 -9,9h-22a9,9 0 0,1 -9,-9v-22a9,9 0 0,1 9,-9z" />
+    <path
+        android:fillColor="#FCFBF8"
+        android:pathData="M54,47.5a6.5,6.5 0 1,0 0,13a6.5,6.5 0 1,0 0,-13z" />
 </vector>

@@ -41,10 +41,18 @@ data class OcrConfig(
     val host: String = "",
     val port: Int = DEFAULT_OCR_PORT,
     val autoIndex: Boolean = true,
+    val mode: String = "builtin",
 ) {
     val configured: Boolean
-        get() = host.isNotBlank()
+        get() = if (mode != "custom") true else host.isNotBlank()
 }
+
+fun OcrConfig.effectiveEndpoint(): Pair<String, Int> =
+    if (mode != "custom") {
+        OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT
+    } else {
+        host to port
+    }
 
 @Serializable
 data class AppConfig(

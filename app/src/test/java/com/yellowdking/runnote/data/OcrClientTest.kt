@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.data
 
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.decodeFromString
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -162,5 +163,61 @@ class OcrClientTest {
         val emptyPing = OcrClient.ping("", 18620)
         assertFalse(emptyPing.ok)
         assertEquals("NOT_CONFIGURED", emptyPing.code)
+
+        // Convenience overloads with OcrConfig (custom mode pointing to MockWebServer)
+        val customCfg = OcrConfig(host = "127.0.0.1", port = port, autoIndex = true, mode = "custom")
+        val cfgPing = OcrClient.ping(customCfg)
+        assertTrue(cfgPing.ok)
+        val cfgRec = OcrClient.recognizeBytes(img, config = customCfg)
+        assertTrue(cfgRec.ok)
+        assertEquals("免密识别成功\nOHP-v1 Ready", cfgRec.text)
+    }
+
+    @Test
+    fun ocrConfigBuiltinModeEffectiveEndpointAndDeployCmd() {
+        // Default OcrConfig is builtin and ready out of the box
+        val defCfg = OcrConfig()
+        assertEquals("builtin", defCfg.mode)
+        assertTrue(defCfg.configured)
+        assertEquals(OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT, defCfg.effectiveEndpoint())
+
+        // Backward-compatible deserialization of legacy JSON without "mode" defaults to builtin
+        val legacy = RunNoteJson.decodeFromString<OcrConfig>("""{"host":"","port":18620,"autoIndex":true}""")
+        assertEquals("builtin", legacy.mode)
+        assertTrue(legacy.configured)
+        assertEquals(OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT, legacy.effectiveEndpoint())
+
+        // Custom mode uses user host/port and requires non-blank host for configured
+        val emptyCustom = OcrConfig(host = "", port = 18620, mode = "custom")
+        assertFalse(emptyCustom.configured)
+        assertEquals("" to 18620, emptyCustom.effectiveEndpoint())
+
+        val validCustom = OcrConfig(host = "10.0.0.5", port = 28620, mode = "custom")
+        assertTrue(validCustom.configured)
+        assertEquals("10.0.0.5" to 28620, validCustom.effectiveEndpoint())
+
+        // Self-hosted Docker deployment command guide
+        assertTrue(OcrClient.OCR_DEPLOY_CMD.contains("docker run -d --name ocr-hub"))
+        assertTrue(OcrClient.OCR_DEPLOY_CMD.contains("bbplin/ocr-hub:latest"))
+        assertTrue(OcrClient.OCR_DEPLOY_CMD.contains("18620:18620"))
+        assertTrue(OcrClient.OCR_DEPLOY_CMD.contains("curl http://127.0.0.1:18620/health"))
+
+        // VaultManager.saveOcrConfig persists custom & builtin modes cleanly
+        val tmpDir = java.nio.file.Files.createTempDirectory("runnote_ocr_cfg_").toFile()
+        try {
+            val vm = VaultManager(dataDir = tmpDir, kdfIterations = 1_000)
+            vm.initVault(mode = "local")
+            assertEquals("builtin", vm.getConfig().ocr.mode)
+            val savedCustom = vm.saveOcrConfig("192.168.1.88", 18620, autoIndex = false, mode = "custom")
+            assertEquals("custom", savedCustom.mode)
+            assertEquals("192.168.1.88", savedCustom.host)
+            assertFalse(savedCustom.autoIndex)
+            val savedBuiltin = vm.saveOcrConfig("", 18620, autoIndex = true, mode = "builtin")
+            assertEquals("builtin", savedBuiltin.mode)
+            assertTrue(savedBuiltin.configured)
+            assertEquals(OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT, savedBuiltin.effectiveEndpoint())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }
