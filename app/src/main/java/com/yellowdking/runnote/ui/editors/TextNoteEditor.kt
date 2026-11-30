@@ -166,7 +166,7 @@ fun TextNoteEditor(
 
     fun runOcrForAsset(assetId: String) {
         if (!ocrConfig.configured) {
-            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写 OCR 服务地址") }
+            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
             return
         }
         if (ocrBusyId != null) return
@@ -178,8 +178,7 @@ fun TextNoteEditor(
                     OcrClient.recognizeBytes(
                         imageBytes = bytes,
                         mime = mime,
-                        host = ocrConfig.host,
-                        port = ocrConfig.port,
+                        config = ocrConfig,
                     )
                 }.getOrElse {
                     com.yellowdking.runnote.data.OcrRecognizeResult(
