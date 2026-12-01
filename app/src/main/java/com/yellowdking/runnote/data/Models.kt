@@ -14,6 +14,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
@@ -349,10 +350,15 @@ fun canonicalJsonString(element: JsonElement): String {
     return sb.toString()
 }
 
+private fun nfc(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
+
 private fun appendCanonicalJson(element: JsonElement, sb: StringBuilder) {
     when (element) {
         is JsonNull -> sb.append("null")
-        is JsonPrimitive -> sb.append(RunNoteJson.encodeToString(JsonPrimitive.serializer(), element))
+        is JsonPrimitive -> {
+            val normalized = if (element.isString) JsonPrimitive(nfc(element.content)) else element
+            sb.append(RunNoteJson.encodeToString(JsonPrimitive.serializer(), normalized))
+        }
         is JsonArray -> {
             sb.append('[')
             element.forEachIndexed { idx, child ->
@@ -363,12 +369,14 @@ private fun appendCanonicalJson(element: JsonElement, sb: StringBuilder) {
         }
         is JsonObject -> {
             sb.append('{')
-            val keys = element.keys.sorted()
-            keys.forEachIndexed { idx, k ->
+            val normEntries = element.entries
+                .map { (k, v) -> nfc(k) to v }
+                .sortedBy { it.first }
+            normEntries.forEachIndexed { idx, (k, v) ->
                 if (idx > 0) sb.append(',')
                 sb.append(RunNoteJson.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(k)))
                 sb.append(':')
-                appendCanonicalJson(element.getValue(k), sb)
+                appendCanonicalJson(v, sb)
             }
             sb.append('}')
         }
@@ -388,18 +396,18 @@ fun sha256Hex(bytes: ByteArray): String {
 }
 
 /**
- * Canonical SHA-256 content hash matching Windows RunNote `compute_note_content_hash` byte-for-byte.
+ * Canonical NFC SHA-256 content hash matching Windows/macOS/iOS RunNote byte-for-byte.
  */
 fun computeNoteContentHash(note: Note): String {
     val sortedTags = note.tags
-        .map { it.trim() }
+        .map { nfc(it.trim()) }
         .filter { it.isNotEmpty() }
         .sorted()
     val payload = buildJsonObject {
         put("content", note.content)
         put("tags", buildJsonArray { sortedTags.forEach { add(JsonPrimitive(it)) } })
-        put("title", note.title.trim())
-        put("type", note.type)
+        put("title", nfc(note.title.trim()))
+        put("type", nfc(note.type))
     }
     return sha256Hex(canonicalJsonString(payload).toByteArray(Charsets.UTF_8))
 }

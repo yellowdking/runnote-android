@@ -1,8 +1,11 @@
 package com.yellowdking.runnote.data
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.params.Argon2Parameters
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -32,8 +35,22 @@ data class KdfParams(
     val algorithm: String = "pbkdf2_sha256",
     val iterations: Int = VaultCrypto.DEFAULT_PBKDF2_ITERATIONS,
     val keyLen: Int = 32,
+    @SerialName("key_len") val keyLenSnake: Int? = null,
+    @SerialName("memory_cost") val memoryCostSnake: Int? = null,
+    val memoryCost: Int? = null,
+    val lanes: Int? = null,
+    val parallelism: Int? = null,
     val salt: String,
-)
+) {
+    val resolvedKeyLen: Int
+        get() = keyLenSnake ?: keyLen
+
+    val resolvedMemoryCostKiB: Int
+        get() = memoryCostSnake ?: memoryCost ?: VaultCrypto.DEFAULT_ARGON2_MEMORY_KIB
+
+    val resolvedLanes: Int
+        get() = lanes ?: parallelism ?: VaultCrypto.DEFAULT_ARGON2_LANES
+}
 
 @Serializable
 data class WrappedDek(
@@ -67,6 +84,9 @@ object VaultCrypto {
 
     const val FLAG_COMPRESSED: Int = 0x01
     const val DEFAULT_PBKDF2_ITERATIONS: Int = 210_000
+    const val DEFAULT_ARGON2_MEMORY_KIB: Int = 65_536
+    const val DEFAULT_ARGON2_ITERATIONS: Int = 3
+    const val DEFAULT_ARGON2_LANES: Int = 4
 
     private const val GCM_TAG_BITS: Int = 128
     private const val NONCE_BYTES: Int = 12
@@ -101,6 +121,71 @@ object VaultCrypto {
         } finally {
             chars.fill('\u0000')
             spec.clearPassword()
+        }
+    }
+
+    fun deriveArgon2idKek(
+        password: String,
+        salt: ByteArray,
+        memoryCostKiB: Int = DEFAULT_ARGON2_MEMORY_KIB,
+        iterations: Int = DEFAULT_ARGON2_ITERATIONS,
+        lanes: Int = DEFAULT_ARGON2_LANES,
+        keyLen: Int = 32,
+    ): ByteArray {
+        val pwdBytes = password.toByteArray(Charsets.UTF_8)
+        val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+            .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+            .withIterations(iterations.coerceAtLeast(1))
+            .withMemoryAsKB(memoryCostKiB.coerceAtLeast(8))
+            .withParallelism(lanes.coerceAtLeast(1))
+            .withSalt(salt)
+            .build()
+        return try {
+            val gen = Argon2BytesGenerator()
+            gen.init(params)
+            val out = ByteArray(keyLen)
+            gen.generateBytes(pwdBytes, out, 0, out.size)
+            out
+        } catch (e: Exception) {
+            throw VaultCryptoException("密钥派生失败", e)
+        } finally {
+            pwdBytes.fill(0)
+            params.clear()
+        }
+    }
+
+    fun deriveKek(password: String, kdf: KdfParams): ByteArray {
+        val salt = b64Decode(kdf.salt)
+        if (salt.isEmpty()) {
+            throw VaultCorruptionException("无效的密钥盐值")
+        }
+        val keyLen = kdf.resolvedKeyLen
+        if (keyLen !in 16..64) {
+            throw VaultCorruptionException("无效的派生密钥长度")
+        }
+        return when (val alg = kdf.algorithm.trim().lowercase()) {
+            "pbkdf2_sha256", "pbkdf2-hmac-sha256", "" -> {
+                if (kdf.iterations < 1) {
+                    throw VaultCorruptionException("无效的密钥迭代参数")
+                }
+                deriveKek(password, salt, iterations = kdf.iterations, keyLen = keyLen)
+            }
+            "argon2id" -> {
+                val memKiB = kdf.resolvedMemoryCostKiB
+                val lanes = kdf.resolvedLanes
+                if (kdf.iterations !in 1..64 || memKiB !in 8..1_048_576 || lanes !in 1..64) {
+                    throw VaultCorruptionException("无效的密钥派生参数")
+                }
+                deriveArgon2idKek(
+                    password = password,
+                    salt = salt,
+                    memoryCostKiB = memKiB,
+                    iterations = kdf.iterations,
+                    lanes = lanes,
+                    keyLen = keyLen,
+                )
+            }
+            else -> throw VaultCorruptionException("不支持的密钥派生算法: $alg")
         }
     }
 
