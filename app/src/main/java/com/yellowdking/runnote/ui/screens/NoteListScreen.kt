@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,14 +24,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
@@ -39,13 +46,20 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -53,8 +67,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -74,11 +91,16 @@ import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.SearchResult
+import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.TagChip
 import com.yellowdking.runnote.ui.components.formatRelativeTime
+import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.parseHexColor
+
+const val UNASSIGNED_NOTEBOOK_ID: String = "__unassigned__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,14 +111,24 @@ fun NoteListScreen(
     searchQuery: String,
     selectedType: String?,
     selectedNotebookId: String?,
+    selectedTag: String? = null,
+    sortOrder: String = "default",
     favoriteOnly: Boolean,
     trashedOnly: Boolean,
     inboxCount: Int,
+    openingNote: Boolean = false,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onSearchQueryChange: (String) -> Unit,
     onSelectType: (String?) -> Unit,
     onSelectNotebook: (String?) -> Unit,
+    onSelectTag: (String?) -> Unit = {},
+    onSelectSortOrder: (String) -> Unit = {},
     onToggleFavoriteOnly: () -> Unit,
     onToggleTrashedOnly: () -> Unit,
+    onAddNotebook: (name: String, color: String) -> Unit = { _, _ -> },
+    onRenameNotebook: (id: String, name: String, color: String) -> Unit = { _, _, _ -> },
+    onDeleteNotebook: (id: String) -> Unit = {},
+    onMoveNoteOrder: (noteId: String, direction: Int) -> Unit = { _, _ -> },
     onOpenNote: (NoteSummary) -> Unit,
     onCreateNote: (String) -> Unit,
     onShareNote: (NoteSummary) -> Unit,
@@ -105,15 +137,27 @@ fun NoteListScreen(
     onDuplicateNote: (NoteSummary) -> Unit,
     onDeleteNote: (NoteSummary, Boolean) -> Unit,
     onRestoreNote: (NoteSummary) -> Unit,
+    onEmptyTrash: () -> Unit = {},
     onOpenSync: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
     var showCreateSheet by remember { mutableStateOf(false) }
+    var showNotebookManage by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var actionNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var pendingPurgeNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var showEmptyTrashConfirm by remember { mutableStateOf(false) }
+
+    val displayItems: List<Triple<NoteSummary, String, String?>> = if (searchResults != null && searchQuery.isNotBlank()) {
+        searchResults.map { Triple(it.summary, it.snippet.ifBlank { it.summary.excerpt }, it.matchSource) }
+    } else {
+        notes.map { Triple(it, it.excerpt, null) }
+    }
 
     Scaffold(
         containerColor = colors.bgApp,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -128,6 +172,50 @@ fun NoteListScreen(
                     )
                 },
                 actions = {
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapVert,
+                                contentDescription = "排序",
+                                tint = colors.textPrimary,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false },
+                            containerColor = colors.bgSurface,
+                        ) {
+                            listOf(
+                                "default" to "默认排序",
+                                "updated" to "最近更新",
+                                "title" to "按标题",
+                            ).forEach { (key, label) ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = label,
+                                            color = if (sortOrder == key) colors.accent else colors.textPrimary,
+                                        )
+                                    },
+                                    trailingIcon = if (sortOrder == key) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        showSortMenu = false
+                                        onSelectSortOrder(key)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
                     IconButton(onClick = onOpenSync) {
                         Box {
                             Icon(
@@ -185,6 +273,16 @@ fun NoteListScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            if (openingNote) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                    color = colors.accent,
+                    trackColor = colors.bgInset,
+                )
+            }
+
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
@@ -289,14 +387,17 @@ fun NoteListScreen(
                     ),
                 )
                 FilterChip(
-                    selected = favoriteOnly,
-                    onClick = onToggleFavoriteOnly,
+                    selected = favoriteOnly && !trashedOnly,
+                    onClick = {
+                        if (trashedOnly) onToggleTrashedOnly()
+                        onToggleFavoriteOnly()
+                    },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Rounded.Star,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
-                            tint = if (favoriteOnly) colors.amber else colors.textMuted,
+                            tint = if (favoriteOnly && !trashedOnly) colors.amber else colors.textMuted,
                         )
                     },
                     label = { Text("星标") },
@@ -308,6 +409,23 @@ fun NoteListScreen(
                         selectedLabelColor = colors.amber,
                     ),
                 )
+                FilterChip(
+                    selected = !trashedOnly && selectedNotebookId == UNASSIGNED_NOTEBOOK_ID,
+                    onClick = {
+                        if (trashedOnly) onToggleTrashedOnly()
+                        onSelectNotebook(
+                            if (selectedNotebookId == UNASSIGNED_NOTEBOOK_ID) null else UNASSIGNED_NOTEBOOK_ID
+                        )
+                    },
+                    label = { Text("未分类") },
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = colors.bgInset,
+                        labelColor = colors.textSecondary,
+                        selectedContainerColor = colors.accentSoft,
+                        selectedLabelColor = colors.accent,
+                    ),
+                )
                 notebooks.forEach { nb ->
                     val selected = selectedNotebookId == nb.id && !trashedOnly
                     FilterChip(
@@ -315,6 +433,14 @@ fun NoteListScreen(
                         onClick = {
                             if (trashedOnly) onToggleTrashedOnly()
                             onSelectNotebook(if (selected) null else nb.id)
+                        },
+                        leadingIcon = {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(parseHexColor(nb.color, colors.accent)),
+                            )
                         },
                         label = { Text(nb.name) },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -326,6 +452,24 @@ fun NoteListScreen(
                         ),
                     )
                 }
+                FilterChip(
+                    selected = false,
+                    onClick = { showNotebookManage = true },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = colors.textMuted,
+                        )
+                    },
+                    label = { Text("管理") },
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = colors.bgInset,
+                        labelColor = colors.textSecondary,
+                    ),
+                )
                 FilterChip(
                     selected = trashedOnly,
                     onClick = onToggleTrashedOnly,
@@ -348,11 +492,47 @@ fun NoteListScreen(
                 )
             }
 
-            // Note list
-            val displayItems: List<Pair<NoteSummary, String?>> = if (searchResults != null && searchQuery.isNotBlank()) {
-                searchResults.map { it.summary to it.snippet.ifBlank { it.summary.excerpt } }
-            } else {
-                notes.map { it to it.excerpt }
+            if (!selectedTag.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "标签筛选",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted,
+                    )
+                    TagChip(
+                        tag = selectedTag,
+                        selected = true,
+                        onRemove = { onSelectTag(null) },
+                        onClick = { onSelectTag(null) },
+                    )
+                }
+            }
+
+            if (trashedOnly && displayItems.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "共 ${displayItems.size} 篇",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textMuted,
+                    )
+                    TextButton(onClick = { showEmptyTrashConfirm = true }) {
+                        Text("清空废纸篓", color = colors.danger)
+                    }
+                }
             }
 
             if (displayItems.isEmpty()) {
@@ -363,7 +543,7 @@ fun NoteListScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (trashedOnly) "废纸篓为空" else if (searchQuery.isNotBlank()) "未找到匹配笔记" else "点击右下角 + 新建笔记",
+                        text = if (trashedOnly) "废纸篓为空" else if (searchQuery.isNotBlank()) "未找到匹配笔记" else "暂无笔记",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textMuted,
                     )
@@ -374,11 +554,16 @@ fun NoteListScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(displayItems, key = { it.first.id }) { (summary, snippet) ->
+                    items(displayItems, key = { it.first.id }) { (summary, snippet, matchSource) ->
                         NoteCard(
                             summary = summary,
-                            snippet = snippet.orEmpty(),
-                            onClick = { onOpenNote(summary) },
+                            snippet = snippet,
+                            matchSource = matchSource,
+                            selectedTag = selectedTag,
+                            onTagClick = { clickedTag ->
+                                onSelectTag(if (clickedTag == selectedTag) null else clickedTag)
+                            },
+                            onClick = { if (!openingNote) onOpenNote(summary) },
                             onLongClick = { actionNote = summary },
                             onQuickShare = { onShareNote(summary) },
                         )
@@ -408,19 +593,19 @@ fun NoteListScreen(
                     color = colors.textPrimary,
                 )
                 Spacer(Modifier.height(4.dp))
-                CreateTypeOption(Icons.Rounded.Description, "图文", "文字与图片记录", colors.accent) {
+                CreateTypeOption(Icons.Rounded.Description, "图文", colors.accent) {
                     showCreateSheet = false
                     onCreateNote("text")
                 }
-                CreateTypeOption(Icons.Rounded.Brush, "涂鸦", "手写与草图画板", colors.amber) {
+                CreateTypeOption(Icons.Rounded.Brush, "涂鸦", colors.amber) {
                     showCreateSheet = false
                     onCreateNote("sketch")
                 }
-                CreateTypeOption(Icons.Rounded.AccountTree, "导图", "树状思维导图", colors.info) {
+                CreateTypeOption(Icons.Rounded.AccountTree, "导图", colors.info) {
                     showCreateSheet = false
                     onCreateNote("mindmap")
                 }
-                CreateTypeOption(Icons.Rounded.Hub, "拓扑", "设备与网络拓扑", colors.accent) {
+                CreateTypeOption(Icons.Rounded.Hub, "拓扑", colors.accent) {
                     showCreateSheet = false
                     onCreateNote("topology")
                 }
@@ -429,6 +614,17 @@ fun NoteListScreen(
     }
 
     actionNote?.let { target ->
+        val canMoveOrder = !target.trashed &&
+            sortOrder == "default" &&
+            searchQuery.isBlank() &&
+            selectedTag.isNullOrBlank() &&
+            selectedType == null &&
+            selectedNotebookId == null &&
+            !favoriteOnly
+        val samePinnedList = if (canMoveOrder) notes.filter { it.pinned == target.pinned } else emptyList()
+        val posInGroup = samePinnedList.indexOfFirst { it.id == target.id }
+        val canMoveUp = canMoveOrder && posInGroup > 0
+        val canMoveDown = canMoveOrder && posInGroup >= 0 && posInGroup < samePinnedList.size - 1
         ModalBottomSheet(
             onDismissRequest = { actionNote = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -469,6 +665,18 @@ fun NoteListScreen(
                         actionNote = null
                         onToggleFavorite(target)
                     }
+                    if (canMoveUp) {
+                        SheetActionRow(Icons.Rounded.ArrowUpward, "上移", colors.textPrimary) {
+                            actionNote = null
+                            onMoveNoteOrder(target.id, -1)
+                        }
+                    }
+                    if (canMoveDown) {
+                        SheetActionRow(Icons.Rounded.ArrowDownward, "下移", colors.textPrimary) {
+                            actionNote = null
+                            onMoveNoteOrder(target.id, 1)
+                        }
+                    }
                     SheetActionRow(Icons.Rounded.ContentCopy, "创建副本", colors.textPrimary) {
                         actionNote = null
                         onDuplicateNote(target)
@@ -482,13 +690,272 @@ fun NoteListScreen(
                         actionNote = null
                         onRestoreNote(target)
                     }
-                    SheetActionRow(Icons.Rounded.Delete, "永久删除", colors.danger) {
+                    SheetActionRow(Icons.Rounded.Delete, "彻底删除", colors.danger) {
                         actionNote = null
-                        onDeleteNote(target, true)
+                        pendingPurgeNote = target
                     }
                 }
             }
         }
+    }
+
+    pendingPurgeNote?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingPurgeNote = null },
+            containerColor = colors.bgSurface,
+            title = { Text("彻底删除", color = colors.textPrimary) },
+            text = {
+                Text(
+                    text = "确定彻底删除「${target.title.ifBlank { "未命名笔记" }}」？删除后无法恢复。",
+                    color = colors.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingPurgeNote = null
+                        onDeleteNote(target, true)
+                    },
+                ) {
+                    Text("删除", color = colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPurgeNote = null }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
+
+    if (showEmptyTrashConfirm) {
+        AlertDialog(
+            onDismissRequest = { showEmptyTrashConfirm = false },
+            containerColor = colors.bgSurface,
+            title = { Text("清空废纸篓", color = colors.textPrimary) },
+            text = {
+                Text(
+                    text = "确定永久删除废纸篓中的全部 ${displayItems.size} 篇笔记？删除后无法恢复。",
+                    color = colors.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showEmptyTrashConfirm = false
+                        onEmptyTrash()
+                    },
+                ) {
+                    Text("清空", color = colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEmptyTrashConfirm = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
+
+    if (showNotebookManage) {
+        NotebookManageSheet(
+            notebooks = notebooks,
+            onAddNotebook = onAddNotebook,
+            onRenameNotebook = onRenameNotebook,
+            onDeleteNotebook = onDeleteNotebook,
+            onDismiss = { showNotebookManage = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NotebookManageSheet(
+    notebooks: List<Notebook>,
+    onAddNotebook: (String, String) -> Unit,
+    onRenameNotebook: (String, String, String) -> Unit,
+    onDeleteNotebook: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var newName by remember { mutableStateOf("") }
+    var newColor by remember { mutableStateOf(MorandiPalette[1].hex(colors.isDark)) }
+    var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
+    var pendingDelete by remember { mutableStateOf<Notebook?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.bgSurface,
+        shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("笔记本管理", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                notebooks.forEach { nb ->
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.card),
+                        color = colors.bgInset,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(parseHexColor(nb.color, colors.accent)),
+                                )
+                                Text(
+                                    text = nb.name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row {
+                                IconButton(onClick = { editingNotebook = nb }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Edit,
+                                        contentDescription = "编辑",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                IconButton(onClick = { pendingDelete = nb }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = "删除",
+                                        tint = colors.danger,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text("新建笔记本", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+            OutlinedTextField(
+                value = newName,
+                onValueChange = { newName = it },
+                placeholder = { Text("笔记本名称", color = colors.textMuted) },
+                singleLine = true,
+                shape = RoundedCornerShape(RunNoteRadii.sm),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            MorandiColorRow(
+                selectedHex = newColor,
+                onSelectHex = { newColor = it },
+            )
+            Button(
+                onClick = {
+                    val clean = newName.trim()
+                    if (clean.isNotEmpty()) {
+                        onAddNotebook(clean, newColor)
+                        newName = ""
+                    }
+                },
+                enabled = newName.isNotBlank(),
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.accent,
+                    contentColor = colors.onAccent,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("创建")
+            }
+        }
+    }
+
+    editingNotebook?.let { target ->
+        var editName by remember(target.id) { mutableStateOf(target.name) }
+        var editColor by remember(target.id) { mutableStateOf(target.color) }
+        AlertDialog(
+            onDismissRequest = { editingNotebook = null },
+            containerColor = colors.bgSurface,
+            title = { Text("编辑笔记本", color = colors.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = editName,
+                        onValueChange = { editName = it },
+                        placeholder = { Text("笔记本名称", color = colors.textMuted) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    MorandiColorRow(
+                        selectedHex = editColor,
+                        onSelectHex = { editColor = it },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editName.isNotBlank(),
+                    onClick = {
+                        val clean = editName.trim()
+                        if (clean.isNotEmpty()) {
+                            onRenameNotebook(target.id, clean, editColor)
+                        }
+                        editingNotebook = null
+                    },
+                ) {
+                    Text("保存", color = colors.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingNotebook = null }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = colors.bgSurface,
+            title = { Text("删除笔记本", color = colors.textPrimary) },
+            text = { Text("删除「${target.name}」后，笔记将保留在未分类中。", color = colors.textSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDelete = null
+                        onDeleteNotebook(target.id)
+                    },
+                ) {
+                    Text("删除", color = colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
     }
 }
 
@@ -497,6 +964,9 @@ fun NoteListScreen(
 private fun NoteCard(
     summary: NoteSummary,
     snippet: String,
+    matchSource: String? = null,
+    selectedTag: String? = null,
+    onTagClick: (String) -> Unit = {},
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onQuickShare: () -> Unit,
@@ -528,6 +998,19 @@ private fun NoteCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     NoteTypeBadge(summary.type)
+                    if (matchSource == "ocr") {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            color = colors.info.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "识图",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.info,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     if (summary.pinned) {
                         Icon(
                             imageVector = Icons.Rounded.PushPin,
@@ -545,11 +1028,12 @@ private fun NoteCard(
                         )
                     }
                     if (summary.syncBadge != "none") {
+                        val dotColor = if (summary.syncBadge == "dirty") colors.amber else colors.success
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(colors.success),
+                                .background(dotColor),
                         )
                     }
                 }
@@ -599,10 +1083,16 @@ private fun NoteCard(
             if (summary.tags.isNotEmpty()) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                 ) {
                     summary.tags.take(4).forEach { tag ->
-                        TagChip(tag = tag)
+                        TagChip(
+                            tag = tag,
+                            selected = tag == selectedTag,
+                            onClick = { onTagClick(tag) },
+                        )
                     }
                 }
             }
@@ -614,7 +1104,6 @@ private fun NoteCard(
 private fun CreateTypeOption(
     icon: ImageVector,
     title: String,
-    subtitle: String,
     tint: Color,
     onClick: () -> Unit,
 ) {
@@ -642,10 +1131,7 @@ private fun CreateTypeOption(
                     Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
                 }
             }
-            Column {
-                Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
-            }
+            Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
         }
     }
 }
