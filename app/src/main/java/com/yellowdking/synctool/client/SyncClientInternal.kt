@@ -311,8 +311,14 @@ internal suspend fun delayWithRetryAfter(se: SyncError, defaultMs: Long) {
 
 internal fun parseRoomInput(pairInput: String): Pair<String, ByteArray> {
     val trimmed = pairInput.trim()
-    if (trimmed.lowercase().startsWith("synctool://")) {
-        val offer = SyncUri.parsePairUri(trimmed)
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("synctool://")) {
+        val normalized = if (lower.startsWith("synctool://oneshot")) {
+            "synctool://pair" + trimmed.substring("synctool://oneshot".length)
+        } else {
+            trimmed
+        }
+        val offer = SyncUri.parsePairUri(normalized)
         return offer.roomId to offer.oobSecret
     }
     val roomId = try {
