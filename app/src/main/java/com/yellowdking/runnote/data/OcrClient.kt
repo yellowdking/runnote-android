@@ -19,6 +19,8 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -61,8 +63,55 @@ private data class CachedOhpSession(
  * Requires ONLY host (IP or domain) and port (default 18620). Caps response reads at 4 MiB.
  */
 object OcrClient {
-    const val BUILTIN_OCR_HOST: String = "43.155.231.14"
     const val BUILTIN_OCR_PORT: Int = 18620
+    private val BUILTIN_OCR_APP_ID: ByteArray = "com.yellowdking.runnote".toByteArray(Charsets.UTF_8)
+    private val BUILTIN_OCR_DOMAIN: ByteArray = "runnote:builtin-ocr:v1".toByteArray(Charsets.UTF_8)
+    private const val BUILTIN_OCR_SEALED_HEX: String = "3ad98c232d070dc6f1166478614fb609d2ddd4"
+
+    fun unsealBuiltinEndpoint(): Pair<String, Int> {
+        val sealedHex = BUILTIN_OCR_SEALED_HEX.trim()
+        if (sealedHex.isEmpty() || sealedHex.length % 2 != 0) return "" to DEFAULT_OCR_PORT
+        return try {
+            val raw = ByteArray(sealedHex.length / 2) { idx ->
+                val hi = Character.digit(sealedHex[idx * 2], 16)
+                val lo = Character.digit(sealedHex[idx * 2 + 1], 16)
+                require(hi >= 0 && lo >= 0)
+                ((hi shl 4) or lo).toByte()
+            }
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(BUILTIN_OCR_APP_ID, "HmacSHA256"))
+            val stream = ByteArray(raw.size)
+            var offset = 0
+            var ctr = 0
+            val ctrBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+            while (offset < raw.size) {
+                mac.reset()
+                mac.update(BUILTIN_OCR_DOMAIN)
+                ctrBuf.clear()
+                ctrBuf.putInt(ctr)
+                mac.update(ctrBuf.array())
+                val block = mac.doFinal()
+                val take = minOf(block.size, raw.size - offset)
+                System.arraycopy(block, 0, stream, offset, take)
+                offset += take
+                ctr++
+            }
+            val plain = ByteArray(raw.size) { i -> (raw[i].toInt() xor stream[i].toInt()).toByte() }
+            val unsealed = String(plain, Charsets.UTF_8).trim()
+            plain.fill(0)
+            stream.fill(0)
+            val sep = unsealed.lastIndexOf(':')
+            if (sep <= 0) {
+                "" to DEFAULT_OCR_PORT
+            } else {
+                val h = unsealed.substring(0, sep).trim()
+                val p = unsealed.substring(sep + 1).trim().toIntOrNull() ?: DEFAULT_OCR_PORT
+                if (h.isEmpty()) "" to DEFAULT_OCR_PORT else h to p
+            }
+        } catch (_: Exception) {
+            "" to DEFAULT_OCR_PORT
+        }
+    }
     const val OCR_DEPLOY_CMD: String =
         "# 1. 启动文字识别服务（放行 TCP 18620）\n" +
             "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n" +
