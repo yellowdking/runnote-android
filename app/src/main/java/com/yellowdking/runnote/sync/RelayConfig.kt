@@ -1,7 +1,9 @@
 package com.yellowdking.runnote.sync
 
 import com.yellowdking.synctool.client.SyncClient
+import com.yellowdking.synctool.crypto.KeysAndAuth
 import com.yellowdking.synctool.envelope.ErrorCode
+import com.yellowdking.synctool.envelope.RelayProfile
 import com.yellowdking.synctool.envelope.SyncError
 import com.yellowdking.synctool.envelope.SyncUri
 import java.nio.ByteBuffer
@@ -51,7 +53,7 @@ object RelayConfig {
         RegexOption.IGNORE_CASE,
     )
     private val PAIR_URI_EXTRACT_RE = Regex(
-        """synctool://pair[^\s"'`<>|;]+""",
+        """synctool://(?:pair|oneshot)[^\s"'`<>|;]+""",
         RegexOption.IGNORE_CASE,
     )
     private val SECRET_FRAG_RE = Regex(
@@ -144,6 +146,41 @@ object RelayConfig {
         }
     }
 
+    /**
+     * Extracts an embedded [RelayProfile] when a `synctool://pair` (or `oneshot`) URI was generated
+     * with `--include-relay` (`u=...` and `#k=...`). Always zeros any OOB secret immediately.
+     */
+    fun extractEmbeddedRelayProfile(rawPairInput: String?): RelayProfile? {
+        val clean = extractPairInput(rawPairInput)
+        val lower = clean.lowercase()
+        if (!lower.startsWith("synctool://")) return null
+        val normalized = if (lower.startsWith("synctool://oneshot")) {
+            "synctool://pair" + clean.substring("synctool://oneshot".length)
+        } else {
+            clean
+        }
+        return try {
+            val offer = SyncUri.parsePairUri(normalized)
+            try {
+                if (offer.endpoint.isBlank() || offer.accessKey.length < 32) {
+                    null
+                } else {
+                    val canon = KeysAndAuth.canonicalRelayOrigin(offer.endpoint)
+                    RelayProfile(
+                        endpoint = canon,
+                        accessKey = offer.accessKey,
+                        spkiPins = offer.spkiPins,
+                        relayId = KeysAndAuth.deriveRelayId(canon),
+                    )
+                }
+            } finally {
+                offer.zeroSecrets()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun pingRelay(relayUri: String): RelayPingResult = withContext(Dispatchers.IO) {
         val clean = relayUri.trim()
         if (clean.isEmpty()) {
@@ -172,10 +209,13 @@ object RelayConfig {
     fun mapSyncError(err: Throwable?, fallback: String = "同步操作失败"): String {
         if (err is SyncError) {
             return when (err.code) {
-                ErrorCode.ERR_URI_INVALID -> "链接格式无效"
-                ErrorCode.ERR_SAS_MISMATCH -> "配对验证码不一致"
-                ErrorCode.ERR_NOT_FOUND, ErrorCode.ERR_ROOM_BURNED -> "配对会话已过期，请重试"
-                ErrorCode.ERR_DEVICE_UNTRUSTED -> "设备未配对或已被撤销"
+                ErrorCode.ERR_URI_INVALID -> "配对码或链接无效（扫码模式请复制完整链接）"
+                ErrorCode.ERR_SAS_MISMATCH -> "验证码不一致，请重新发起"
+                ErrorCode.ERR_NOT_FOUND, ErrorCode.ERR_ROOM_BURNED -> "会话已过期或已关闭，请重试"
+                ErrorCode.ERR_INVALID_STATE -> "配对与接收模式不匹配，请重试"
+                ErrorCode.ERR_AUTH_FAILED -> "中继访问密钥无效"
+                ErrorCode.ERR_TLS_PIN_MISMATCH, ErrorCode.ERR_TLS_CERT_INVALID -> "中继证书校验失败"
+                ErrorCode.ERR_DEVICE_UNTRUSTED -> "设备未配对或已被移除"
                 ErrorCode.ERR_SPOOL_DISABLED -> "中继未开启离线暂存"
                 ErrorCode.ERR_OFFLINE_QUOTA_EXCEEDED -> "超出中继离线暂存配额"
                 ErrorCode.ERR_CANCELLED -> "已取消"

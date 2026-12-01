@@ -321,16 +321,25 @@ object ParcelCodec {
 
     fun importReceivedParcel(vault: VaultManager, received: ReceivedParcel): IncomingMergeResult? {
         val decoded = decodeReceivedParcel(received) ?: return null
+        val savedAssets = LinkedHashMap<String, Pair<String, String>>()
         for (asset in decoded.assets) {
-            vault.saveAsset(asset.rawBytes, asset.mime)
+            val (aid, resolvedMime) = vault.saveAsset(asset.rawBytes, asset.mime)
+            savedAssets[aid] = resolvedMime to asset.fileName
         }
+
+        val normalizedNote = if (decoded.note.type == "text") {
+            backfillTextEmbeds(decoded.note, savedAssets, decoded.inlineMeta.assets)
+        } else {
+            decoded.note
+        }
+
         val sender = received.manifest.sender
         val senderId = sender.deviceId.ifBlank { decoded.inlineMeta.originDeviceId }.trim()
         val senderLabel = sender.label.ifBlank { "已配对设备" }.trim()
         val senderPlatform = sender.platform.orEmpty().ifBlank { decoded.inlineMeta.originPlatform }.trim()
 
         return vault.applyIncomingSyncNote(
-            incomingNote = decoded.note,
+            incomingNote = normalizedNote,
             senderId = senderId,
             senderLabel = senderLabel,
             senderPlatform = senderPlatform,
@@ -340,5 +349,49 @@ object ParcelCodec {
             incomingOcrText = decoded.inlineMeta.ocrText,
             incomingOcrAssetIds = decoded.inlineMeta.ocrAssetIds,
         )
+    }
+
+    private fun backfillTextEmbeds(
+        note: Note,
+        savedAssets: Map<String, Pair<String, String>>,
+        parcelAssets: List<ParcelAssetMeta>,
+    ): Note {
+        val referencedIds = collectNoteAssetIds(note)
+        if (referencedIds.isEmpty()) return note
+
+        val existingEmbeds = (note.content["embeds"] as? JsonArray)?.toMutableList() ?: mutableListOf()
+        val existingIds = HashSet<String>()
+        for (el in existingEmbeds) {
+            val obj = el as? JsonObject ?: continue
+            val aid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            if (aid.isNotEmpty()) existingIds.add(aid)
+        }
+
+        var changed = false
+        for (aid in referencedIds) {
+            if (aid in existingIds) continue
+            val saved = savedAssets[aid]
+            val meta = parcelAssets.firstOrNull { it.assetId.equals(aid, ignoreCase = true) }
+            val mime = saved?.first ?: meta?.mime ?: "image/png"
+            val name = meta?.fileName?.ifBlank { null } ?: saved?.second?.ifBlank { null } ?: "image"
+            existingEmbeds.add(
+                buildJsonObject {
+                    put("assetId", aid)
+                    put("mime", mime)
+                    put("name", name)
+                }
+            )
+            existingIds.add(aid)
+            changed = true
+        }
+        if (!changed) return note
+
+        val updatedContent = buildJsonObject {
+            for ((k, v) in note.content) {
+                if (k != "embeds") put(k, v)
+            }
+            put("embeds", buildJsonArray { existingEmbeds.forEach { add(it) } })
+        }
+        return note.copy(content = updatedContent)
     }
 }
