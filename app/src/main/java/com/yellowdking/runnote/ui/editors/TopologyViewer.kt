@@ -1,19 +1,17 @@
 package com.yellowdking.runnote.ui.editors
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,16 +23,18 @@ import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -55,28 +56,17 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yellowdking.runnote.data.LanDevice
 import com.yellowdking.runnote.data.LanScanner
 import com.yellowdking.runnote.data.LanSubnetInfo
@@ -90,40 +80,34 @@ import com.yellowdking.runnote.data.TopologyNode
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
-import com.yellowdking.runnote.ui.theme.parseHexColor
 import java.util.UUID
-import kotlin.math.hypot
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-
 
 private data class TopologySnapshot(
     val groups: List<TopologyGroup>,
     val nodes: List<TopologyNode>,
     val links: List<TopologyLink>,
     val gridSnap: Boolean,
+    val showGrid: Boolean,
 )
 
 
-private sealed class DragTarget {
-    data object Canvas : DragTarget()
-    data class Node(val id: String) : DragTarget()
-    data class Group(val id: String) : DragTarget()
-    data class GroupResize(val id: String) : DragTarget()
-}
 
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TopologyViewer(
     note: Note,
@@ -137,16 +121,22 @@ fun TopologyViewer(
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current.density
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var currentMetaNote by remember(note.id) { mutableStateOf(note) }
-    var saveStatus by remember { mutableStateOf("") }
+    var saveStatus by remember(note.id) { mutableStateOf("") }
+    var hasPendingChanges by remember(note.id) { mutableStateOf(false) }
+    var hasViewportChanges by remember(note.id) { mutableStateOf(false) }
     var viewMode by remember(note.id) { mutableStateOf("canvas") }
     var listTab by remember { mutableStateOf("nodes") }
 
     var gridSnap by remember(note.id) {
         mutableStateOf(note.content["gridSnap"]?.jsonPrimitive?.booleanOrNull ?: true)
+    }
+    var showGrid by remember(note.id) {
+        mutableStateOf(note.content["showGrid"]?.jsonPrimitive?.booleanOrNull ?: true)
     }
 
     val groups = remember(note.id) {
@@ -175,15 +165,34 @@ fun TopologyViewer(
     val undoStack = remember(note.id) { mutableStateListOf<TopologySnapshot>() }
     val redoStack = remember(note.id) { mutableStateListOf<TopologySnapshot>() }
 
+    val savedViewport = remember(note.id) {
+        val vp = note.content["viewport"] as? JsonObject
+        val vx = vp?.get("x")?.jsonPrimitive?.doubleOrNull
+        val vy = vp?.get("y")?.jsonPrimitive?.doubleOrNull
+        val vz = vp?.get("zoom")?.jsonPrimitive?.doubleOrNull
+        if (vp != null && vx != null && vy != null && vz != null &&
+            (abs(vx) > 0.001 || abs(vy) > 0.001 || abs(vz - 1.0) > 0.001)
+        ) {
+            Triple(vx.toFloat(), vy.toFloat(), vz.toFloat().coerceIn(0.3f, 2.8f))
+        } else {
+            null
+        }
+    }
+
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    var hasInitialFit by remember(note.id) { mutableStateOf(false) }
-    var panPx by remember(note.id) { mutableStateOf(Offset.Zero) }
-    var zoom by remember(note.id) { mutableFloatStateOf(1f) }
+    var hasInitialFit by remember(note.id) { mutableStateOf(savedViewport != null) }
+    var panPx by remember(note.id) {
+        mutableStateOf(
+            savedViewport?.let { Offset(it.first * density, it.second * density) } ?: Offset.Zero
+        )
+    }
+    var zoom by remember(note.id) { mutableFloatStateOf(savedViewport?.third ?: 1f) }
 
     var selectedNodeId by remember(note.id) { mutableStateOf<String?>(null) }
     var selectedLinkId by remember(note.id) { mutableStateOf<String?>(null) }
     var selectedGroupId by remember(note.id) { mutableStateOf<String?>(null) }
     var linkingFromNodeId by remember(note.id) { mutableStateOf<String?>(null) }
+    var linkingFromPort by remember(note.id) { mutableStateOf("auto") }
 
     var editingNode by remember { mutableStateOf<TopologyNode?>(null) }
     var editingLink by remember { mutableStateOf<TopologyLink?>(null) }
@@ -193,6 +202,7 @@ fun TopologyViewer(
     var showScanDialog by remember { mutableStateOf(false) }
     var showTemplateDialog by remember { mutableStateOf(false) }
     var showProbeReport by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
     var isProbing by remember { mutableStateOf(false) }
 
     fun captureSnapshot(): TopologySnapshot = TopologySnapshot(
@@ -200,6 +210,7 @@ fun TopologyViewer(
         nodes = nodes.toList(),
         links = links.toList(),
         gridSnap = gridSnap,
+        showGrid = showGrid,
     )
 
     fun pushUndo() {
@@ -218,6 +229,7 @@ fun TopologyViewer(
         links.clear()
         links.addAll(snap.links)
         gridSnap = snap.gridSnap
+        showGrid = snap.showGrid
         selectedNodeId = null
         selectedLinkId = null
         selectedGroupId = null
@@ -225,9 +237,9 @@ fun TopologyViewer(
 
     fun buildUpdatedNote(base: Note = currentMetaNote): Note {
         val viewport = buildJsonObject {
-            put("x", (panPx.x / (density * zoom)).roundToInt())
-            put("y", (panPx.y / (density * zoom)).roundToInt())
-            put("zoom", zoom.toDouble())
+            put("x", ((panPx.x / density) * 100f).roundToInt() / 100.0)
+            put("y", ((panPx.y / density) * 100f).roundToInt() / 100.0)
+            put("zoom", ((zoom * 1000f).roundToInt() / 1000.0))
         }
         val groupsJson = buildJsonArray {
             for (g in groups) {
@@ -246,6 +258,7 @@ fun TopologyViewer(
         }
         val newContent = buildJsonObject {
             put("gridSnap", gridSnap)
+            put("showGrid", showGrid)
             put("viewport", viewport)
             put("groups", groupsJson)
             put("nodes", nodesJson)
@@ -257,8 +270,52 @@ fun TopologyViewer(
     fun commitSave(base: Note = currentMetaNote, statusMsg: String = "已保存") {
         val updated = buildUpdatedNote(base)
         currentMetaNote = updated
+        hasPendingChanges = false
+        hasViewportChanges = false
         onSaveNote(updated)
         saveStatus = statusMsg
+    }
+
+    LaunchedEffect(title) {
+        if (title != currentMetaNote.title) {
+            hasPendingChanges = true
+            saveStatus = "未保存"
+            delay(600)
+            commitSave()
+        }
+    }
+
+    val latestTitle by rememberUpdatedState(title)
+    val latestMeta by rememberUpdatedState(currentMetaNote)
+    val latestPending by rememberUpdatedState(hasPendingChanges)
+    val latestViewportDirty by rememberUpdatedState(hasViewportChanges)
+
+    fun flushPendingIfNeeded() {
+        if (latestPending || latestViewportDirty || latestTitle != latestMeta.title) {
+            val updated = buildUpdatedNote(latestMeta).copy(title = latestTitle)
+            currentMetaNote = updated
+            hasPendingChanges = false
+            hasViewportChanges = false
+            onSaveNote(updated)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, note.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                flushPendingIfNeeded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            flushPendingIfNeeded()
+        }
+    }
+
+    BackHandler {
+        flushPendingIfNeeded()
+        onBack()
     }
 
     fun snapValue(v: Double): Double {
@@ -315,6 +372,41 @@ fun TopologyViewer(
         }
     }
 
+    fun findFreeNodePosition(startX: Double, startY: Double): Pair<Double, Double> {
+        var cx = snapValue(startX)
+        var cy = snapValue(startY)
+        var attempts = 0
+        while (attempts < 48) {
+            val collides = nodes.any { n ->
+                abs(n.x - cx) < (CARD_W_WORLD + 20f) && abs(n.y - cy) < (CARD_H_WORLD + 20f)
+            }
+            if (!collides) return cx to cy
+            attempts++
+            cx = snapValue(startX + (attempts % 3) * 216.0)
+            cy = snapValue(startY + (attempts / 3) * 128.0)
+        }
+        return cx to cy
+    }
+
+    fun inferNextSubnetIp(specId: String): String {
+        if (specId == "cloud") return ""
+        val groupPrefix = groups.firstNotNullOfOrNull { g ->
+            val raw = g.subnet.substringBefore('/').trim()
+            if (raw.count { it == '.' } == 3) raw.substringBeforeLast('.') else null
+        }
+        val nodePrefix = nodes.firstNotNullOfOrNull { n ->
+            val raw = n.ip.trim()
+            if (raw.count { it == '.' } == 3) raw.substringBeforeLast('.') else null
+        }
+        val prefix = groupPrefix ?: nodePrefix ?: return ""
+        val usedIps = nodes.map { it.ip.trim() }.toSet()
+        for (host in 10..250) {
+            val candidate = "$prefix.$host"
+            if (candidate !in usedIps) return candidate
+        }
+        return ""
+    }
+
     fun addDeviceOfType(typeId: String) {
         pushUndo()
         val spec = deviceTypeSpec(typeId)
@@ -329,16 +421,16 @@ fun TopologyViewer(
         } else {
             96f + (idx / 2) * 120f
         }
-        val ipOctet = (10 + idx).coerceAtMost(254)
+        val (nx, ny) = findFreeNodePosition(centerWorldX.toDouble(), centerWorldY.toDouble())
         val newNode = TopologyNode(
             id = "dev_${UUID.randomUUID().toString().take(8)}",
             deviceType = spec.id,
             name = "${spec.label} ${idx + 1}",
-            ip = if (spec.id == "cloud") "" else "192.168.1.$ipOctet",
+            ip = inferNextSubnetIp(spec.id),
             role = spec.defaultRole,
             status = "online",
-            x = snapValue(centerWorldX.toDouble()),
-            y = snapValue(centerWorldY.toDouble()),
+            x = nx,
+            y = ny,
             color = spec.defaultColor,
         )
         nodes.add(newNode)
@@ -397,7 +489,7 @@ fun TopologyViewer(
                 curY += rowsUsed * stepY
             }
         }
-        // Re-optimize link ports after layout
+        // Re-optimize auto ports after layout
         for (i in links.indices) {
             val l = links[i]
             val fromN = nodes.firstOrNull { it.id == l.from }
@@ -411,10 +503,14 @@ fun TopologyViewer(
         fitToCanvas()
     }
 
-    fun createLinkBetween(fromNode: TopologyNode, toNode: TopologyNode) {
+    fun createLinkBetween(
+        fromNode: TopologyNode,
+        toNode: TopologyNode,
+        fromPort: String = "auto",
+        toPort: String = "auto",
+    ) {
         if (fromNode.id == toNode.id) return
         pushUndo()
-        val (fromPort, toPort) = chooseBestPorts(fromNode, toNode)
         val newLink = TopologyLink(
             id = "lnk_${UUID.randomUUID().toString().take(8)}",
             from = fromNode.id,
@@ -466,49 +562,84 @@ fun TopologyViewer(
         }
     }
 
-    fun importScannedDevices(subnet: LanSubnetInfo, selected: List<LanDevice>) {
+    fun buildScannedNotes(dev: LanDevice): String =
+        listOfNotNull(
+            dev.vendor.takeIf { it.isNotBlank() },
+            dev.services.takeIf { it.isNotEmpty() }?.take(5)?.joinToString(", "),
+        ).joinToString(" · ")
+
+    fun importScannedDevices(subnet: LanSubnetInfo, selected: List<LanDevice>, importMode: String = "merge") {
         if (selected.isEmpty()) return
         pushUndo()
-        // Ensure subnet group exists
-        val existingGrpIdx = groups.indexOfFirst { it.subnet == subnet.cidr }
+        if (importMode == "replace") {
+            groups.clear()
+            nodes.clear()
+            links.clear()
+            liveLatencies.clear()
+            selectedNodeId = null
+            selectedLinkId = null
+            selectedGroupId = null
+        }
+
         val cols = min(3, max(1, selected.size))
         val groupW = max(384.0, cols * 216.0 + 48.0)
         val nonGw = selected.filter { !it.isGateway }
         val rows = 1 + ((nonGw.size + cols - 1) / cols)
         val groupH = max(224.0, rows * 128.0 + 72.0)
 
+        val existingGrpIdx = groups.indexOfFirst { it.subnet == subnet.cidr }
+        val baseX: Double
+        val baseY: Double
         if (existingGrpIdx < 0) {
+            val offsetGroupY = if (groups.isEmpty()) 32.0 else (groups.maxOf { it.y + it.h } + 40.0)
+            baseX = 32.0
+            baseY = offsetGroupY
             groups.add(
                 TopologyGroup(
                     id = "grp_${UUID.randomUUID().toString().take(8)}",
                     title = "局域网",
                     subnet = subnet.cidr,
-                    x = 32.0,
-                    y = 32.0,
+                    x = baseX,
+                    y = baseY,
                     w = groupW,
                     h = groupH,
                     color = "#4B8B78",
                 )
             )
+        } else {
+            val existingGrp = groups[existingGrpIdx]
+            baseX = existingGrp.x
+            baseY = existingGrp.y
         }
 
         val gwDev = selected.firstOrNull { it.isGateway } ?: selected.first()
-        var gwNodeId = nodes.firstOrNull { it.ip == gwDev.ip }?.id
-        val gwX = snapValue(32.0 + groupW / 2.0 - CARD_W_WORLD / 2.0)
-        val gwY = snapValue(80.0)
-
-        if (gwNodeId == null) {
+        val gwExistingIdx = nodes.indexOfFirst { it.ip == gwDev.ip }
+        val gwDisplayName = gwDev.hostname.takeIf { it.isNotBlank() && gwDev.name.startsWith("设备 ") } ?: gwDev.name
+        val gwNotes = buildScannedNotes(gwDev)
+        var gwNodeId: String
+        if (gwExistingIdx >= 0) {
+            val existing = nodes[gwExistingIdx]
+            gwNodeId = existing.id
+            nodes[gwExistingIdx] = existing.copy(
+                mac = existing.mac.ifBlank { gwDev.mac },
+                status = "online",
+                notes = existing.notes.ifBlank { gwNotes },
+            )
+        } else {
             gwNodeId = "dev_${UUID.randomUUID().toString().take(8)}"
+            val (gx, gy) = findFreeNodePosition(baseX + groupW / 2.0 - CARD_W_WORLD / 2.0, baseY + 48.0)
             nodes.add(
                 TopologyNode(
                     id = gwNodeId,
                     deviceType = gwDev.deviceType,
-                    name = gwDev.name,
+                    name = gwDisplayName,
                     ip = gwDev.ip,
+                    mac = gwDev.mac,
                     role = gwDev.role,
                     status = "online",
-                    x = gwX,
-                    y = gwY,
+                    notes = gwNotes,
+                    x = gx,
+                    y = gy,
                     color = deviceTypeSpec(gwDev.deviceType).defaultColor,
                 )
             )
@@ -519,19 +650,31 @@ fun TopologyViewer(
         for ((idx, dev) in others.withIndex()) {
             val col = idx % cols
             val row = idx / cols
-            val nx = snapValue(56.0 + col * 216.0)
-            val ny = snapValue(208.0 + row * 128.0)
-            var nodeId = nodes.firstOrNull { it.ip == dev.ip }?.id
-            if (nodeId == null) {
+            val existingIdx = nodes.indexOfFirst { it.ip == dev.ip }
+            val devDisplayName = dev.hostname.takeIf { it.isNotBlank() && dev.name.startsWith("设备 ") } ?: dev.name
+            val devNotes = buildScannedNotes(dev)
+            val nodeId: String
+            if (existingIdx >= 0) {
+                val existing = nodes[existingIdx]
+                nodeId = existing.id
+                nodes[existingIdx] = existing.copy(
+                    mac = existing.mac.ifBlank { dev.mac },
+                    status = "online",
+                    notes = existing.notes.ifBlank { devNotes },
+                )
+            } else {
                 nodeId = "dev_${UUID.randomUUID().toString().take(8)}"
+                val (nx, ny) = findFreeNodePosition(baseX + 24.0 + col * 216.0, baseY + 176.0 + row * 128.0)
                 nodes.add(
                     TopologyNode(
                         id = nodeId,
                         deviceType = dev.deviceType,
-                        name = dev.name,
+                        name = devDisplayName,
                         ip = dev.ip,
+                        mac = dev.mac,
                         role = dev.role,
                         status = "online",
+                        notes = devNotes,
                         x = nx,
                         y = ny,
                         color = deviceTypeSpec(dev.deviceType).defaultColor,
@@ -542,17 +685,15 @@ fun TopologyViewer(
             val alreadyLinked = links.any {
                 (it.from == gwNodeId && it.to == nodeId) || (it.from == nodeId && it.to == gwNodeId)
             }
-            if (!alreadyLinked) {
+            if (!alreadyLinked && nodeId != gwNodeId) {
                 val gwNode = nodes.first { it.id == gwNodeId }
-                val childNode = nodes.first { it.id == nodeId }
-                val (fp, tp) = chooseBestPorts(gwNode, childNode)
                 links.add(
                     TopologyLink(
                         id = "lnk_${UUID.randomUUID().toString().take(8)}",
                         from = gwNodeId,
-                        fromPort = fp,
+                        fromPort = "auto",
                         to = nodeId,
-                        toPort = tp,
+                        toPort = "auto",
                         style = "orthogonal",
                         bandwidth = "1G",
                         color = gwNode.color,
@@ -580,43 +721,38 @@ fun TopologyViewer(
         fitToCanvas()
     }
 
-    val latestNodes by rememberUpdatedState(nodes.toList())
-    val latestGroups by rememberUpdatedState(groups.toList())
-    val latestLinks by rememberUpdatedState(links.toList())
-    val latestGridSnap by rememberUpdatedState(gridSnap)
-    val latestLinkingFrom by rememberUpdatedState(linkingFromNodeId)
-    val latestSelectedNodeId by rememberUpdatedState(selectedNodeId)
-    val latestSelectedGroupId by rememberUpdatedState(selectedGroupId)
-    val latestZoom by rememberUpdatedState(zoom)
-    val latestPanPx by rememberUpdatedState(panPx)
-
     val selectedNode = nodes.firstOrNull { it.id == selectedNodeId }
+    val selectedLink = links.firstOrNull { it.id == selectedLinkId }
+    val selectedGroup = groups.firstOrNull { it.id == selectedGroupId }
 
     Scaffold(
         containerColor = colors.bgApp,
+        modifier = Modifier.imePadding(),
         topBar = {
             EditorTopBar(
                 note = currentMetaNote,
                 notebooks = notebooks,
                 saveStatusText = saveStatus,
                 onBack = {
-                    commitSave()
+                    flushPendingIfNeeded()
                     onBack()
                 },
                 onShare = {
-                    commitSave()
+                    flushPendingIfNeeded()
                     onShare()
                 },
                 onUpdateNoteMeta = { commitSave(it) },
                 onDeleteNote = onDeleteNote,
+                onFlushPending = { flushPendingIfNeeded() },
             )
         },
         bottomBar = {
+            val compactBtnPad = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.sheet),
@@ -626,147 +762,325 @@ fun TopologyViewer(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     if (viewMode == "canvas" && selectedNode != null && linkingFromNodeId == null) {
-                        FlowRow(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            TextButton(onClick = { editingNode = selectedNode }) {
-                                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.accent)
-                                Spacer(Modifier.width(4.dp))
-                                Text("编辑", color = colors.textPrimary)
+                            TextButton(onClick = { editingNode = selectedNode }, contentPadding = compactBtnPad) {
+                                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.accent)
+                                Spacer(Modifier.width(3.dp))
+                                Text("编辑", color = colors.textPrimary, maxLines = 1)
                             }
-                            TextButton(onClick = {
-                                linkingFromNodeId = selectedNode.id
-                                selectedNodeId = null
-                            }) {
-                                Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.info)
-                                Spacer(Modifier.width(4.dp))
-                                Text("连线", color = colors.textPrimary)
+                            TextButton(
+                                onClick = {
+                                    linkingFromNodeId = selectedNode.id
+                                    linkingFromPort = "auto"
+                                    selectedNodeId = null
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.info)
+                                Spacer(Modifier.width(3.dp))
+                                Text("连线", color = colors.textPrimary, maxLines = 1)
                             }
-                            TextButton(onClick = {
-                                pushUndo()
-                                val copy = selectedNode.copy(
-                                    id = "dev_${UUID.randomUUID().toString().take(8)}",
-                                    name = "${selectedNode.name} 副本",
-                                    x = snapValue(selectedNode.x + 32.0),
-                                    y = snapValue(selectedNode.y + 32.0),
-                                )
-                                nodes.add(copy)
-                                selectedNodeId = copy.id
-                                commitSave()
-                            }) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.textSecondary)
-                                Spacer(Modifier.width(4.dp))
-                                Text("复制", color = colors.textPrimary)
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val (cx, cy) = findFreeNodePosition(selectedNode.x + 32.0, selectedNode.y + 32.0)
+                                    val copy = selectedNode.copy(
+                                        id = "dev_${UUID.randomUUID().toString().take(8)}",
+                                        name = "${selectedNode.name} 副本",
+                                        x = cx,
+                                        y = cy,
+                                    )
+                                    nodes.add(copy)
+                                    selectedNodeId = copy.id
+                                    commitSave()
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.textSecondary)
+                                Spacer(Modifier.width(3.dp))
+                                Text("复制", color = colors.textPrimary, maxLines = 1)
                             }
-                            TextButton(onClick = {
-                                pushUndo()
-                                val targetId = selectedNode.id
-                                nodes.removeAll { it.id == targetId }
-                                links.removeAll { it.from == targetId || it.to == targetId }
-                                selectedNodeId = null
-                                commitSave()
-                            }) {
-                                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.danger)
-                                Spacer(Modifier.width(4.dp))
-                                Text("删除", color = colors.danger)
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val targetId = selectedNode.id
+                                    nodes.removeAll { it.id == targetId }
+                                    links.removeAll { it.from == targetId || it.to == targetId }
+                                    selectedNodeId = null
+                                    commitSave()
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.danger)
+                                Spacer(Modifier.width(3.dp))
+                                Text("删除", color = colors.danger, maxLines = 1)
                             }
-                            IconButton(onClick = { selectedNodeId = null }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "取消选中", tint = colors.textMuted)
+                            IconButton(onClick = { selectedNodeId = null }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "取消选中", tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    } else if (viewMode == "canvas" && selectedLink != null && linkingFromNodeId == null) {
+                        val nextStyle = when (selectedLink.style) {
+                            "orthogonal" -> "curved"
+                            "curved" -> "straight"
+                            else -> "orthogonal"
+                        }
+                        val styleLabel = when (selectedLink.style) {
+                            "curved" -> "曲线"
+                            "straight" -> "直线"
+                            else -> "折线"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            TextButton(onClick = { editingLink = selectedLink }, contentPadding = compactBtnPad) {
+                                Text("编辑", color = colors.accent, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val idx = links.indexOfFirst { it.id == selectedLink.id }
+                                    if (idx >= 0) {
+                                        links[idx] = selectedLink.copy(
+                                            from = selectedLink.to,
+                                            fromPort = selectedLink.toPort,
+                                            to = selectedLink.from,
+                                            toPort = selectedLink.fromPort,
+                                        )
+                                        commitSave()
+                                    }
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text("调换", color = colors.textPrimary, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val idx = links.indexOfFirst { it.id == selectedLink.id }
+                                    if (idx >= 0) {
+                                        links[idx] = selectedLink.copy(style = nextStyle)
+                                        commitSave()
+                                    }
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text(styleLabel, color = colors.textPrimary, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val idx = links.indexOfFirst { it.id == selectedLink.id }
+                                    if (idx >= 0) {
+                                        links[idx] = selectedLink.copy(dashed = !selectedLink.dashed)
+                                        commitSave()
+                                    }
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text(if (selectedLink.dashed) "实线" else "虚线", color = colors.textPrimary, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    links.removeAll { it.id == selectedLink.id }
+                                    selectedLinkId = null
+                                    commitSave()
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text("删除", color = colors.danger, maxLines = 1)
+                            }
+                            IconButton(onClick = { selectedLinkId = null }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "取消选中", tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    } else if (viewMode == "canvas" && selectedGroup != null && linkingFromNodeId == null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            TextButton(onClick = { editingGroup = selectedGroup }, contentPadding = compactBtnPad) {
+                                Text("编辑", color = colors.accent, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val idx = groups.indexOfFirst { it.id == selectedGroup.id }
+                                    if (idx >= 0) {
+                                        groups[idx] = selectedGroup.copy(
+                                            w = (selectedGroup.w + 48.0).coerceAtMost(2000.0),
+                                            h = (selectedGroup.h + 32.0).coerceAtMost(2000.0),
+                                        )
+                                        commitSave()
+                                    }
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text("放大", color = colors.textPrimary, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    val idx = groups.indexOfFirst { it.id == selectedGroup.id }
+                                    if (idx >= 0) {
+                                        groups[idx] = selectedGroup.copy(
+                                            w = (selectedGroup.w - 48.0).coerceAtLeast(160.0),
+                                            h = (selectedGroup.h - 32.0).coerceAtLeast(120.0),
+                                        )
+                                        commitSave()
+                                    }
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text("缩小", color = colors.textPrimary, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = {
+                                    pushUndo()
+                                    groups.removeAll { it.id == selectedGroup.id }
+                                    selectedGroupId = null
+                                    commitSave()
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
+                                Text("删除", color = colors.danger, maxLines = 1)
+                            }
+                            IconButton(onClick = { selectedGroupId = null }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "取消选中", tint = colors.textMuted, modifier = Modifier.size(18.dp))
                             }
                         }
                     } else {
-                        FlowRow(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceEvenly,
                         ) {
-                            IconButton(
-                                enabled = undoStack.isNotEmpty(),
-                                onClick = {
-                                    val prev = undoStack.removeAt(undoStack.lastIndex)
-                                    redoStack.add(captureSnapshot())
-                                    restoreSnapshot(prev)
-                                    commitSave()
-                                },
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.Undo,
-                                    contentDescription = "撤销",
-                                    tint = if (undoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                                )
-                            }
-                            IconButton(
-                                enabled = redoStack.isNotEmpty(),
-                                onClick = {
-                                    val next = redoStack.removeAt(redoStack.lastIndex)
-                                    undoStack.add(captureSnapshot())
-                                    restoreSnapshot(next)
-                                    commitSave()
-                                },
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.Redo,
-                                    contentDescription = "重做",
-                                    tint = if (redoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                                )
-                            }
-                            if (viewMode == "canvas") {
-                                IconButton(onClick = { fitToCanvas() }) {
-                                    Icon(Icons.Rounded.CenterFocusStrong, contentDescription = "适应画布", tint = colors.textSecondary)
-                                }
-                                IconButton(onClick = { autoArrangeHierarchy() }) {
-                                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = "分层整理", tint = colors.textSecondary)
-                                }
-                            }
-                            TextButton(onClick = { showScanDialog = true }) {
-                                Icon(Icons.Rounded.Radar, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(2.dp))
-                                Text("扫描", color = colors.textPrimary)
+                            TextButton(onClick = { showScanDialog = true }, contentPadding = compactBtnPad) {
+                                Icon(Icons.Rounded.Radar, contentDescription = null, tint = colors.accent, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("扫描", color = colors.textPrimary, maxLines = 1)
                             }
                             TextButton(
                                 enabled = !isProbing,
                                 onClick = { runOnlineProbe() },
+                                contentPadding = compactBtnPad,
                             ) {
-                                Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = colors.info, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(2.dp))
-                                Text(if (isProbing) "检测中" else "检测", color = colors.textPrimary)
+                                Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = colors.info, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text(if (isProbing) "检测中" else "检测", color = colors.textPrimary, maxLines = 1)
                             }
-                            TextButton(onClick = { showTemplateDialog = true }) {
-                                Icon(Icons.Rounded.Dashboard, contentDescription = null, tint = colors.amber, modifier = Modifier.size(18.dp))
+                            TextButton(onClick = { showDevicePicker = true }, contentPadding = compactBtnPad) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = colors.accent, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(2.dp))
-                                Text("模板", color = colors.textPrimary)
+                                Text("设备", color = colors.textPrimary, maxLines = 1)
                             }
-                            TextButton(onClick = { showDevicePicker = true }) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(2.dp))
-                                Text("设备", color = colors.textPrimary)
-                            }
-                            TextButton(onClick = {
-                                if (viewMode == "list") {
-                                    showNewLinkDialog = true
-                                } else {
-                                    linkingFromNodeId = if (linkingFromNodeId != null) null else ""
-                                }
-                            }) {
+                            TextButton(
+                                onClick = {
+                                    if (viewMode == "list") {
+                                        showNewLinkDialog = true
+                                    } else {
+                                        if (linkingFromNodeId != null) {
+                                            linkingFromNodeId = null
+                                            linkingFromPort = "auto"
+                                        } else {
+                                            linkingFromNodeId = ""
+                                            linkingFromPort = "auto"
+                                        }
+                                    }
+                                },
+                                contentPadding = compactBtnPad,
+                            ) {
                                 Icon(
                                     Icons.Rounded.Timeline,
                                     contentDescription = null,
                                     tint = if (linkingFromNodeId != null) colors.info else colors.textSecondary,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(17.dp),
                                 )
                                 Spacer(Modifier.width(2.dp))
-                                Text("连线", color = if (linkingFromNodeId != null) colors.info else colors.textPrimary)
+                                Text("连线", color = if (linkingFromNodeId != null) colors.info else colors.textPrimary, maxLines = 1)
                             }
-                            TextButton(onClick = { addNewGroup() }) {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(2.dp))
-                                Text("分组", color = colors.textPrimary)
+                            Box {
+                                TextButton(onClick = { showMoreMenu = true }, contentPadding = compactBtnPad) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "更多", tint = colors.textSecondary, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(2.dp))
+                                    Text("更多", color = colors.textPrimary, maxLines = 1)
+                                }
+                                DropdownMenu(
+                                    expanded = showMoreMenu,
+                                    onDismissRequest = { showMoreMenu = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("新建分组") },
+                                        leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            addNewGroup()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("分层整理") },
+                                        enabled = nodes.isNotEmpty(),
+                                        leadingIcon = { Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            autoArrangeHierarchy()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("套用模板") },
+                                        leadingIcon = { Icon(Icons.Rounded.Dashboard, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            showTemplateDialog = true
+                                        },
+                                    )
+                                    if (viewMode == "list") {
+                                        DropdownMenuItem(
+                                            text = { Text("撤销") },
+                                            enabled = undoStack.isNotEmpty(),
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                showMoreMenu = false
+                                                if (undoStack.isNotEmpty()) {
+                                                    val prev = undoStack.removeAt(undoStack.lastIndex)
+                                                    redoStack.add(captureSnapshot())
+                                                    restoreSnapshot(prev)
+                                                    commitSave()
+                                                }
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("重做") },
+                                            enabled = redoStack.isNotEmpty(),
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                showMoreMenu = false
+                                                if (redoStack.isNotEmpty()) {
+                                                    val next = redoStack.removeAt(redoStack.lastIndex)
+                                                    undoStack.add(captureSnapshot())
+                                                    restoreSnapshot(next)
+                                                    commitSave()
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -790,6 +1104,7 @@ fun TopologyViewer(
                     value = title,
                     onValueChange = {
                         title = it
+                        hasPendingChanges = true
                         saveStatus = "未保存"
                     },
                     textStyle = MaterialTheme.typography.titleMedium.copy(color = colors.textPrimary),
@@ -809,6 +1124,7 @@ fun TopologyViewer(
                     onSelect = {
                         viewMode = it
                         linkingFromNodeId = null
+                        linkingFromPort = "auto"
                     },
                     modifier = Modifier.width(136.dp),
                 )
@@ -829,10 +1145,11 @@ fun TopologyViewer(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         val prompt = if (linkingFromNodeId.isNullOrEmpty()) {
-                            "点击起点设备"
+                            "点击起点设备或端口"
                         } else {
                             val fromName = nodes.firstOrNull { it.id == linkingFromNodeId }?.name ?: "起点"
-                            "起点：$fromName · 点击目标设备完成连线"
+                            val portSuffix = if (linkingFromPort != "auto") " (${portLabel(linkingFromPort)})" else ""
+                            "起点：$fromName$portSuffix · 点击目标设备或端口"
                         }
                         Text(
                             text = prompt,
@@ -842,7 +1159,10 @@ fun TopologyViewer(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        TextButton(onClick = { linkingFromNodeId = null }) {
+                        TextButton(onClick = {
+                            linkingFromNodeId = null
+                            linkingFromPort = "auto"
+                        }) {
                             Text("取消", color = colors.info)
                         }
                     }
@@ -850,515 +1170,78 @@ fun TopologyViewer(
             }
 
             if (viewMode == "canvas") {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 12.dp),
-                    shape = RoundedCornerShape(RunNoteRadii.card),
-                    color = colors.bgSurface,
-                    border = BorderStroke(1.dp, colors.borderSubtle),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clipToBounds()
-                            .onSizeChanged { canvasSize = it }
-                            .pointerInput(density) {
-                                val touchSlop = viewConfiguration.touchSlop
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val startPos = down.position
-                                    val curZoom = latestZoom
-                                    val curPan = latestPanPx
-                                    val startWorld = Offset(
-                                        x = (startPos.x - curPan.x) / (density * curZoom),
-                                        y = (startPos.y - curPan.y) / (density * curZoom),
-                                    )
-
-                                    var target: DragTarget = DragTarget.Canvas
-                                    if (latestLinkingFrom == null) {
-                                        val selGrp = latestSelectedGroupId?.let { id ->
-                                            latestGroups.firstOrNull { it.id == id }
-                                        }
-                                        if (selGrp != null && hitTestGroupResizeHandle(selGrp, startWorld.x, startWorld.y)) {
-                                            target = DragTarget.GroupResize(selGrp.id)
-                                        } else {
-                                            val hitNode = hitTestNode(latestNodes, startWorld.x, startWorld.y)
-                                            if (hitNode != null) {
-                                                target = DragTarget.Node(hitNode.id)
-                                            } else {
-                                                val hitGrpHdr = hitTestGroupHeader(latestGroups, startWorld.x, startWorld.y)
-                                                if (hitGrpHdr != null) {
-                                                    target = DragTarget.Group(hitGrpHdr.id)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    var isDragging = false
-                                    var multiTouchUsed = false
-                                    var undoPushedForDrag = false
-                                    var lastCentroid = startPos
-                                    var lastSpan = 0f
-
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val pressed = event.changes.filter { it.pressed }
-                                        if (pressed.isEmpty()) break
-
-                                        if (pressed.size >= 2) {
-                                            multiTouchUsed = true
-                                            isDragging = true
-                                            val p0 = pressed[0].position
-                                            val p1 = pressed[1].position
-                                            val centroid = Offset((p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
-                                            val span = hypot(p1.x - p0.x, p1.y - p0.y)
-                                            if (lastSpan > 0f && span > 0f) {
-                                                val zoomChange = span / lastSpan
-                                                val oldZoom = zoom
-                                                val newZoom = (oldZoom * zoomChange).coerceIn(0.3f, 2.8f)
-                                                val factor = newZoom / oldZoom
-                                                val panDelta = centroid - lastCentroid
-                                                panPx = centroid - (centroid - panPx) * factor + panDelta
-                                                zoom = newZoom
-                                            }
-                                            lastCentroid = centroid
-                                            lastSpan = span
-                                            for (c in pressed) {
-                                                if (c.positionChanged()) c.consume()
-                                            }
-                                        } else if (!multiTouchUsed) {
-                                            val ch = pressed[0]
-                                            val curPos = ch.position
-                                            val totalDist = hypot(curPos.x - startPos.x, curPos.y - startPos.y)
-                                            if (!isDragging && totalDist > touchSlop) {
-                                                isDragging = true
-                                            }
-                                            if (isDragging) {
-                                                val deltaPx = curPos - ch.previousPosition
-                                                val z = zoom
-                                                when (val t = target) {
-                                                    is DragTarget.Node -> {
-                                                        if (!undoPushedForDrag) {
-                                                            pushUndo()
-                                                            undoPushedForDrag = true
-                                                            selectedNodeId = t.id
-                                                            selectedLinkId = null
-                                                            selectedGroupId = null
-                                                        }
-                                                        val idx = nodes.indexOfFirst { it.id == t.id }
-                                                        if (idx >= 0) {
-                                                            val n = nodes[idx]
-                                                            nodes[idx] = n.copy(
-                                                                x = n.x + deltaPx.x / (density * z),
-                                                                y = n.y + deltaPx.y / (density * z),
-                                                            )
-                                                        }
-                                                    }
-                                                    is DragTarget.Group -> {
-                                                        if (!undoPushedForDrag) {
-                                                            pushUndo()
-                                                            undoPushedForDrag = true
-                                                            selectedGroupId = t.id
-                                                            selectedNodeId = null
-                                                            selectedLinkId = null
-                                                        }
-                                                        val idx = groups.indexOfFirst { it.id == t.id }
-                                                        if (idx >= 0) {
-                                                            val g = groups[idx]
-                                                            groups[idx] = g.copy(
-                                                                x = g.x + deltaPx.x / (density * z),
-                                                                y = g.y + deltaPx.y / (density * z),
-                                                            )
-                                                        }
-                                                    }
-                                                    is DragTarget.GroupResize -> {
-                                                        if (!undoPushedForDrag) {
-                                                            pushUndo()
-                                                            undoPushedForDrag = true
-                                                        }
-                                                        val idx = groups.indexOfFirst { it.id == t.id }
-                                                        if (idx >= 0) {
-                                                            val g = groups[idx]
-                                                            groups[idx] = g.copy(
-                                                                w = (g.w + deltaPx.x / (density * z)).coerceIn(160.0, 2000.0),
-                                                                h = (g.h + deltaPx.y / (density * z)).coerceIn(120.0, 2000.0),
-                                                            )
-                                                        }
-                                                    }
-                                                    DragTarget.Canvas -> {
-                                                        panPx += deltaPx
-                                                    }
-                                                }
-                                                ch.consume()
-                                            }
-                                        }
-                                    }
-
-                                    if (isDragging) {
-                                        if (undoPushedForDrag) {
-                                            when (val t = target) {
-                                                is DragTarget.Node -> {
-                                                    val idx = nodes.indexOfFirst { it.id == t.id }
-                                                    if (idx >= 0 && latestGridSnap) {
-                                                        val n = nodes[idx]
-                                                        nodes[idx] = n.copy(x = snapValue(n.x), y = snapValue(n.y))
-                                                    }
-                                                }
-                                                is DragTarget.Group -> {
-                                                    val idx = groups.indexOfFirst { it.id == t.id }
-                                                    if (idx >= 0 && latestGridSnap) {
-                                                        val g = groups[idx]
-                                                        groups[idx] = g.copy(x = snapValue(g.x), y = snapValue(g.y))
-                                                    }
-                                                }
-                                                is DragTarget.GroupResize -> {
-                                                    val idx = groups.indexOfFirst { it.id == t.id }
-                                                    if (idx >= 0 && latestGridSnap) {
-                                                        val g = groups[idx]
-                                                        groups[idx] = g.copy(
-                                                            w = snapValue(g.w).coerceAtLeast(160.0),
-                                                            h = snapValue(g.h).coerceAtLeast(120.0),
-                                                        )
-                                                    }
-                                                }
-                                                DragTarget.Canvas -> Unit
-                                            }
-                                            commitSave()
-                                        }
-                                    } else {
-                                        val hitNode = hitTestNode(latestNodes, startWorld.x, startWorld.y)
-                                        val curLinkFrom = latestLinkingFrom
-                                        if (curLinkFrom != null) {
-                                            if (hitNode != null) {
-                                                if (curLinkFrom.isEmpty()) {
-                                                    linkingFromNodeId = hitNode.id
-                                                } else if (curLinkFrom != hitNode.id) {
-                                                    val fromNode = latestNodes.firstOrNull { it.id == curLinkFrom }
-                                                    if (fromNode != null) {
-                                                        createLinkBetween(fromNode, hitNode)
-                                                    }
-                                                    linkingFromNodeId = null
-                                                }
-                                            } else {
-                                                linkingFromNodeId = null
-                                            }
-                                        } else if (hitNode != null) {
-                                            if (latestSelectedNodeId == hitNode.id) {
-                                                editingNode = hitNode
-                                            } else {
-                                                selectedNodeId = hitNode.id
-                                                selectedLinkId = null
-                                                selectedGroupId = null
-                                            }
-                                        } else {
-                                            val hitLink = hitTestLink(latestLinks, latestNodes, startWorld.x, startWorld.y)
-                                            if (hitLink != null) {
-                                                selectedLinkId = hitLink.id
-                                                selectedNodeId = null
-                                                selectedGroupId = null
-                                                editingLink = hitLink
-                                            } else {
-                                                val hitGroup = hitTestGroup(latestGroups, startWorld.x, startWorld.y)
-                                                if (hitGroup != null) {
-                                                    if (latestSelectedGroupId == hitGroup.id) {
-                                                        editingGroup = hitGroup
-                                                    } else {
-                                                        selectedGroupId = hitGroup.id
-                                                        selectedNodeId = null
-                                                        selectedLinkId = null
-                                                    }
-                                                } else {
-                                                    selectedNodeId = null
-                                                    selectedLinkId = null
-                                                    selectedGroupId = null
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                    ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val scale = density * zoom
-
-                            // Subtle dot grid
-                            val stepPx = 24f * scale
-                            if (stepPx >= 10f) {
-                                val dotColor = colors.borderSubtle.copy(alpha = 0.65f)
-                                val offsetX = ((panPx.x % stepPx) + stepPx) % stepPx
-                                val offsetY = ((panPx.y % stepPx) + stepPx) % stepPx
-                                var gx = offsetX
-                                while (gx < size.width) {
-                                    var gy = offsetY
-                                    while (gy < size.height) {
-                                        drawCircle(color = dotColor, radius = 1.2f * density, center = Offset(gx, gy))
-                                        gy += stepPx
-                                    }
-                                    gx += stepPx
-                                }
-                            }
-
-                            // 1. Groups
-                            for (g in groups) {
-                                val gColor = parseHexColor(g.color, colors.accent)
-                                val isSel = g.id == selectedGroupId
-                                val gx = g.x.toFloat() * scale + panPx.x
-                                val gy = g.y.toFloat() * scale + panPx.y
-                                val gw = g.w.toFloat() * scale
-                                val gh = g.h.toFloat() * scale
-
-                                drawRoundRect(
-                                    color = gColor.copy(alpha = if (isSel) 0.12f else 0.06f),
-                                    topLeft = Offset(gx, gy),
-                                    size = Size(gw, gh),
-                                    cornerRadius = CornerRadius(14f * scale, 14f * scale),
-                                )
-                                drawRoundRect(
-                                    color = if (isSel) gColor else gColor.copy(alpha = 0.45f),
-                                    topLeft = Offset(gx, gy),
-                                    size = Size(gw, gh),
-                                    cornerRadius = CornerRadius(14f * scale, 14f * scale),
-                                    style = Stroke(
-                                        width = (if (isSel) 2f else 1.2f) * density,
-                                        pathEffect = if (isSel) null else PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f),
-                                    ),
-                                )
-                                val groupHeader = listOf(g.title, g.subnet).filter { it.isNotBlank() }.joinToString(" · ")
-                                if (groupHeader.isNotBlank()) {
-                                    val labelRes = textMeasurer.measure(
-                                        text = groupHeader,
-                                        style = TextStyle(
-                                            color = gColor,
-                                            fontSize = (11f * zoom).coerceIn(9f, 15f).sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        constraints = Constraints(maxWidth = max(40, (gw - 16f * scale).toInt())),
-                                    )
-                                    drawText(labelRes, topLeft = Offset(gx + 10f * scale, gy + 7f * scale))
-                                }
-
-                                if (isSel) {
-                                    val hSize = 10f * scale
-                                    drawRoundRect(
-                                        color = gColor,
-                                        topLeft = Offset(gx + gw - hSize - 3f * scale, gy + gh - hSize - 3f * scale),
-                                        size = Size(hSize, hSize),
-                                        cornerRadius = CornerRadius(3f * scale, 3f * scale),
-                                    )
-                                }
-                            }
-
-                            // 2. Links
-                            for (link in links) {
-                                val fromNode = nodes.firstOrNull { it.id == link.from }
-                                val toNode = nodes.firstOrNull { it.id == link.to }
-                                if (fromNode != null && toNode != null) {
-                                    val p1 = portOffsetPx(fromNode, link.fromPort, scale, panPx)
-                                    val p2 = portOffsetPx(toNode, link.toPort, scale, panPx)
-                                    val lColor = parseHexColor(link.color, colors.accent)
-                                    val isSel = link.id == selectedLinkId
-                                    val strokeW = (if (isSel) 3.4f else 2.2f) * density
-                                    val dash = if (link.dashed) {
-                                        PathEffect.dashPathEffect(floatArrayOf(10f * density, 7f * density), 0f)
-                                    } else {
-                                        null
-                                    }
-
-                                    val pts = buildLinkPoints(p1, p2, link.fromPort, link.toPort, link.style)
-                                    val path = Path().apply {
-                                        moveTo(pts.first().x, pts.first().y)
-                                        for (i in 1 until pts.size) {
-                                            lineTo(pts[i].x, pts[i].y)
-                                        }
-                                    }
-                                    drawPath(
-                                        path = path,
-                                        color = lColor,
-                                        style = Stroke(width = strokeW, pathEffect = dash),
-                                    )
-                                    drawCircle(color = lColor, radius = 3.5f * density, center = p1)
-                                    drawCircle(color = lColor, radius = 3.5f * density, center = p2)
-
-                                    val badgeText = listOfNotNull(
-                                        link.label,
-                                        link.bandwidth,
-                                        link.vlan.takeIf { it.isNotBlank() }?.let { "VLAN $it" },
-                                    ).filter { it.isNotBlank() }.joinToString(" · ")
-
-                                    if (badgeText.isNotBlank()) {
-                                        val mid = polylineMidpoint(pts)
-                                        val res = textMeasurer.measure(
-                                            text = badgeText,
-                                            style = TextStyle(
-                                                color = lColor,
-                                                fontSize = (10f * zoom).coerceIn(8f, 13f).sp,
-                                                fontWeight = FontWeight.Medium,
-                                            ),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        val padX = 6f * density
-                                        val padY = 2.5f * density
-                                        val bw = res.size.width + padX * 2
-                                        val bh = res.size.height + padY * 2
-                                        drawRoundRect(
-                                            color = colors.bgSurface,
-                                            topLeft = Offset(mid.x - bw / 2f, mid.y - bh / 2f),
-                                            size = Size(bw, bh),
-                                            cornerRadius = CornerRadius(6f * density, 6f * density),
-                                        )
-                                        drawRoundRect(
-                                            color = lColor.copy(alpha = 0.45f),
-                                            topLeft = Offset(mid.x - bw / 2f, mid.y - bh / 2f),
-                                            size = Size(bw, bh),
-                                            cornerRadius = CornerRadius(6f * density, 6f * density),
-                                            style = Stroke(width = 1f * density),
-                                        )
-                                        drawText(
-                                            res,
-                                            topLeft = Offset(mid.x - res.size.width / 2f, mid.y - res.size.height / 2f),
-                                        )
-                                    }
-                                }
-                            }
-
-                            // 3. Device Nodes
-                            for (n in nodes) {
-                                val nColor = parseHexColor(n.color, colors.accent)
-                                val isSel = n.id == selectedNodeId || n.id == linkingFromNodeId
-                                val nx = n.x.toFloat() * scale + panPx.x
-                                val ny = n.y.toFloat() * scale + panPx.y
-                                val nw = CARD_W_WORLD * scale
-                                val nh = CARD_H_WORLD * scale
-
-                                drawRoundRect(
-                                    color = colors.bgSurface,
-                                    topLeft = Offset(nx, ny),
-                                    size = Size(nw, nh),
-                                    cornerRadius = CornerRadius(12f * scale, 12f * scale),
-                                )
-                                drawRoundRect(
-                                    color = if (isSel) nColor else colors.border,
-                                    topLeft = Offset(nx, ny),
-                                    size = Size(nw, nh),
-                                    cornerRadius = CornerRadius(12f * scale, 12f * scale),
-                                    style = Stroke(width = (if (isSel) 2.4f else 1.1f) * density),
-                                )
-
-                                // Left accent bar
-                                drawRoundRect(
-                                    color = nColor,
-                                    topLeft = Offset(nx + 6f * scale, ny + 10f * scale),
-                                    size = Size(3.5f * scale, nh - 20f * scale),
-                                    cornerRadius = CornerRadius(2f * scale, 2f * scale),
-                                )
-
-                                // Vector device icon badge
-                                val iconBoxSize = 20f * scale
-                                val iconCx = nx + 24f * scale
-                                val iconCy = ny + 19f * scale
-                                drawRoundRect(
-                                    color = nColor.copy(alpha = 0.12f),
-                                    topLeft = Offset(iconCx - iconBoxSize / 2f, iconCy - iconBoxSize / 2f),
-                                    size = Size(iconBoxSize, iconBoxSize),
-                                    cornerRadius = CornerRadius(6f * scale, 6f * scale),
-                                )
-                                drawDeviceVectorIcon(
-                                    deviceType = n.deviceType,
-                                    center = Offset(iconCx, iconCy),
-                                    sizePx = 13f * scale,
-                                    color = nColor,
-                                    strokeW = 1.5f * scale,
-                                )
-
-                                // Type label next to icon
-                                val typeRes = textMeasurer.measure(
-                                    text = deviceTypeLabel(n.deviceType),
-                                    style = TextStyle(
-                                        color = colors.textMuted,
-                                        fontSize = (9.5f * zoom).coerceIn(7.5f, 12f).sp,
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                    maxLines = 1,
-                                )
-                                drawText(typeRes, topLeft = Offset(nx + 38f * scale, ny + 13f * scale))
-
-                                // Live latency / status badge
-                                val statusColor = when (n.status) {
-                                    "warn" -> colors.amber
-                                    "offline" -> colors.danger
-                                    else -> colors.success
-                                }
-                                val probe = liveLatencies[n.ip.trim()]
-                                if (probe != null) {
-                                    val latText = if (probe.online) "${probe.latencyMs}ms" else "离线"
-                                    val latRes = textMeasurer.measure(
-                                        text = latText,
-                                        style = TextStyle(
-                                            color = statusColor,
-                                            fontSize = (8.5f * zoom).coerceIn(7f, 11f).sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        maxLines = 1,
-                                    )
-                                    drawText(
-                                        latRes,
-                                        topLeft = Offset(nx + nw - 22f * scale - latRes.size.width, ny + 12.5f * scale),
-                                    )
-                                }
-                                drawCircle(
-                                    color = statusColor,
-                                    radius = 4f * scale,
-                                    center = Offset(nx + nw - 13f * scale, ny + 18f * scale),
-                                )
-
-                                // Name
-                                val textMaxW = max(24, (nw - 28f * scale).toInt())
-                                val nameRes = textMeasurer.measure(
-                                    text = n.name.ifBlank { deviceTypeLabel(n.deviceType) },
-                                    style = TextStyle(
-                                        color = colors.textPrimary,
-                                        fontSize = (13f * zoom).coerceIn(10f, 16f).sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    constraints = Constraints(maxWidth = textMaxW),
-                                )
-                                drawText(nameRes, topLeft = Offset(nx + 14f * scale, ny + 33f * scale))
-
-                                // IP / Role subtitle
-                                val sub = listOf(n.ip, n.role).filter { it.isNotBlank() }.joinToString(" · ")
-                                if (sub.isNotBlank()) {
-                                    val subRes = textMeasurer.measure(
-                                        text = sub,
-                                        style = TextStyle(
-                                            color = colors.textSecondary,
-                                            fontSize = (10.5f * zoom).coerceIn(8f, 13f).sp,
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        constraints = Constraints(maxWidth = textMaxW),
-                                    )
-                                    drawText(subRes, topLeft = Offset(nx + 14f * scale, ny + 54f * scale))
-                                }
-
-                                // Connection anchor dots when selected or linking
-                                if (isSel || linkingFromNodeId != null) {
-                                    val portNames = listOf("top", "right", "bottom", "left")
-                                    for (pName in portNames) {
-                                        val pt = portOffsetPx(n, pName, scale, panPx)
-                                        drawCircle(color = colors.bgSurface, radius = 4.5f * density, center = pt)
-                                        drawCircle(color = nColor, radius = 3.2f * density, center = pt)
-                                    }
-                                }
-                            }
+                TopologyCanvasStage(
+                    groups = groups,
+                    nodes = nodes,
+                    links = links,
+                    liveLatencies = liveLatencies,
+                    undoAvailable = undoStack.isNotEmpty(),
+                    redoAvailable = redoStack.isNotEmpty(),
+                    showGrid = showGrid,
+                    gridSnap = gridSnap,
+                    canvasSize = canvasSize,
+                    panPx = panPx,
+                    zoom = zoom,
+                    selectedNodeId = selectedNodeId,
+                    selectedLinkId = selectedLinkId,
+                    selectedGroupId = selectedGroupId,
+                    linkingFromNodeId = linkingFromNodeId,
+                    linkingFromPort = linkingFromPort,
+                    onCanvasSizeChange = { canvasSize = it },
+                    onTransformChange = { nextPan, nextZoom ->
+                        panPx = nextPan
+                        zoom = nextZoom
+                        hasViewportChanges = true
+                    },
+                    onSelectionChange = { nextNode, nextLink, nextGrp ->
+                        selectedNodeId = nextNode
+                        selectedLinkId = nextLink
+                        selectedGroupId = nextGrp
+                    },
+                    onLinkingChange = { nextFromId, nextPort ->
+                        linkingFromNodeId = nextFromId
+                        linkingFromPort = nextPort
+                    },
+                    onPushUndo = { pushUndo() },
+                    onUndo = {
+                        if (undoStack.isNotEmpty()) {
+                            val prev = undoStack.removeAt(undoStack.lastIndex)
+                            redoStack.add(captureSnapshot())
+                            restoreSnapshot(prev)
+                            commitSave()
                         }
-                    }
-                }
+                    },
+                    onRedo = {
+                        if (redoStack.isNotEmpty()) {
+                            val next = redoStack.removeAt(redoStack.lastIndex)
+                            undoStack.add(captureSnapshot())
+                            restoreSnapshot(next)
+                            commitSave()
+                        }
+                    },
+                    onFitToCanvas = {
+                        fitToCanvas()
+                        hasViewportChanges = true
+                    },
+                    onToggleShowGrid = {
+                        pushUndo()
+                        showGrid = !showGrid
+                        commitSave()
+                    },
+                    onToggleGridSnap = {
+                        pushUndo()
+                        gridSnap = !gridSnap
+                        commitSave()
+                    },
+                    onSnapValue = { snapValue(it) },
+                    onCommitSave = { commitSave() },
+                    onCreateLink = { fNode, tNode, fPort, tPort ->
+                        createLinkBetween(fNode, tNode, fPort, tPort)
+                    },
+                    onEditNode = { editingNode = it },
+                    onEditLink = { editingLink = it },
+                    onEditGroup = { editingGroup = it },
+                )
             } else {
                 // List view: Devices / Links / Groups
                 TopologyListView(
@@ -1371,6 +1254,9 @@ fun TopologyViewer(
                     onEditNode = { editingNode = it },
                     onEditLink = { editingLink = it },
                     onEditGroup = { editingGroup = it },
+                    onAddDevice = { showDevicePicker = true },
+                    onAddLink = { showNewLinkDialog = true },
+                    onAddGroup = { addNewGroup() },
                 )
             }
         }
@@ -1390,9 +1276,9 @@ fun TopologyViewer(
         LanScanDialog(
             context = context,
             onDismiss = { showScanDialog = false },
-            onImport = { subnet, selected ->
+            onImport = { subnet, selected, importMode ->
                 showScanDialog = false
-                importScannedDevices(subnet, selected)
+                importScannedDevices(subnet, selected, importMode)
             },
         )
     }
@@ -1521,8 +1407,8 @@ fun TopologyViewer(
         NewLinkDialog(
             nodes = nodes,
             onDismiss = { showNewLinkDialog = false },
-            onCreate = { fromNode, toNode ->
-                createLinkBetween(fromNode, toNode)
+            onCreate = { fromNode, fromPort, toNode, toPort ->
+                createLinkBetween(fromNode, toNode, fromPort, toPort)
                 showNewLinkDialog = false
             },
         )
