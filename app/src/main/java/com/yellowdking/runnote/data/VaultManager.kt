@@ -4,9 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -26,9 +24,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
-import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
 import kotlin.concurrent.withLock
 
 @Serializable
@@ -66,6 +62,7 @@ class VaultManager(
     val syncStateFile: File = File(dataDir, "sync_state.enc")
 
     private var dek: ByteArray? = null
+    private var pendingSyncStateMigration: ByteArray? = null
     private var manifest: VaultManifest? = null
     private var config: AppConfig = AppConfig()
     private val index: MutableMap<String, NoteSummary> = LinkedHashMap()
@@ -241,8 +238,7 @@ class VaultManager(
         val kek = when (mf.authMode) {
             "password" -> {
                 val kdf = mf.kdf ?: throw VaultCorruptionException("缺少密钥参数")
-                val salt = VaultCrypto.b64Decode(kdf.salt)
-                VaultCrypto.deriveKek(password, salt, iterations = kdf.iterations, keyLen = kdf.keyLen)
+                VaultCrypto.deriveKek(password, kdf)
             }
             "local" -> {
                 val lk = mf.localKey ?: throw VaultCorruptionException("缺少本地密钥")
@@ -260,6 +256,21 @@ class VaultManager(
         manifest = mf
         VaultCrypto.zeroBytes(dek)
         dek = unwrapped
+        pendingSyncStateMigration?.let { migrated ->
+            try {
+                val reEncrypted = VaultCrypto.encryptEnvelope(
+                    migrated,
+                    unwrapped,
+                    VaultCrypto.KIND_SYNC_STATE,
+                    "sync_state",
+                    compress = true,
+                )
+                VaultCrypto.atomicWriteBytes(syncStateFile, reEncrypted)
+            } finally {
+                VaultCrypto.zeroBytes(migrated)
+                pendingSyncStateMigration = null
+            }
+        }
         lastSnapshotMeta.clear()
 
         config = if (configFile.isFile) {
@@ -332,6 +343,8 @@ class VaultManager(
     fun forceClearMemory() = lock.withLock {
         VaultCrypto.zeroBytes(dek)
         dek = null
+        VaultCrypto.zeroBytes(pendingSyncStateMigration)
+        pendingSyncStateMigration = null
         index.clear()
         config = AppConfig()
         manifest = null
@@ -347,12 +360,7 @@ class VaultManager(
 
         if (mf.authMode == "password") {
             val kdf = mf.kdf ?: throw VaultCorruptionException("缺少密钥参数")
-            val curKek = VaultCrypto.deriveKek(
-                currentPassword,
-                VaultCrypto.b64Decode(kdf.salt),
-                iterations = kdf.iterations,
-                keyLen = kdf.keyLen,
-            )
+            val curKek = VaultCrypto.deriveKek(currentPassword, kdf)
             try {
                 VaultCrypto.unwrapDek(mf.wrappedDek, curKek, vaultId = mf.vaultId, authMode = "password", version = mf.formatVersion)
             } finally {
@@ -427,12 +435,7 @@ class VaultManager(
         }
 
         val kdf = mf.kdf ?: throw VaultCorruptionException("缺少密钥参数")
-        val curKek = VaultCrypto.deriveKek(
-            currentPassword,
-            VaultCrypto.b64Decode(kdf.salt),
-            iterations = kdf.iterations,
-            keyLen = kdf.keyLen,
-        )
+        val curKek = VaultCrypto.deriveKek(currentPassword, kdf)
         try {
             VaultCrypto.unwrapDek(
                 mf.wrappedDek,
@@ -852,65 +855,7 @@ class VaultManager(
 
     fun searchNotes(query: String): List<SearchResult> = lock.withLock {
         requireUnlocked()
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) {
-            return listNotes(trashed = false).take(20).map {
-                SearchResult(summary = it, snippet = it.excerpt, matchSource = "content")
-            }
-        }
-        val terms = q.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val scored = mutableListOf<Pair<Int, SearchResult>>()
-        for (entry in index.values) {
-            if (entry.trashed) continue
-            val titleL = entry.title.lowercase()
-            val tagsL = entry.tags.joinToString(" ").lowercase()
-            val bodyL = entry.searchText.lowercase()
-            val ocrL = entry.ocrText.lowercase()
-            val haystack = "$titleL\n$tagsL\n$bodyL\n$ocrL"
-            if (!terms.all { it in haystack }) continue
-
-            var score = 0
-            val inTitle = terms.any { it in titleL }
-            val inTags = terms.any { it in tagsL }
-            val inBody = terms.any { it in bodyL }
-            val inOcr = terms.any { it in ocrL }
-            for (t in terms) {
-                if (t in titleL) score += 10
-                if (t in tagsL) score += 5
-                if (t in bodyL) score += 2
-                if (t in ocrL) score += 2
-            }
-
-            val firstTerm = terms.first()
-            var snippet = entry.excerpt
-            val matchSource = when {
-                inOcr && !inTitle && !inTags && !inBody -> {
-                    val pos = ocrL.indexOf(firstTerm)
-                    if (pos >= 0) {
-                        val start = (pos - 20).coerceAtLeast(0)
-                        val end = (pos + firstTerm.length + 60).coerceAtMost(entry.ocrText.length)
-                        snippet = "${if (start > 0) "…" else ""}${entry.ocrText.substring(start, end)}${if (end < entry.ocrText.length) "…" else ""}"
-                    }
-                    "ocr"
-                }
-                inTitle -> "title"
-                inTags -> "tag"
-                else -> {
-                    val pos = bodyL.indexOf(firstTerm)
-                    if (pos >= 0) {
-                        val start = (pos - 24).coerceAtLeast(0)
-                        val end = (pos + firstTerm.length + 64).coerceAtMost(entry.searchText.length)
-                        snippet = "${if (start > 0) "…" else ""}${entry.searchText.substring(start, end)}${if (end < entry.searchText.length) "…" else ""}"
-                    }
-                    "content"
-                }
-            }
-            scored.add(score to SearchResult(summary = entry, snippet = snippet, matchSource = matchSource))
-        }
-        scored
-            .sortedWith(compareByDescending<Pair<Int, SearchResult>> { it.first }.thenByDescending { it.second.summary.updatedAt })
-            .take(50)
-            .map { it.second }
+        rankVaultSearchResults(query, index.values) { listNotes(trashed = false) }
     }
 
     // ---- OCR Indexing ----
@@ -1105,7 +1050,12 @@ class VaultManager(
     fun loadSyncState(): ByteArray? = lock.withLock {
         withDek { key ->
             if (!syncStateFile.isFile) return@withDek null
-            VaultCrypto.decryptEnvelope(syncStateFile.readBytes(), key, VaultCrypto.KIND_SYNC_STATE, "sync_state")
+            try {
+                VaultCrypto.decryptEnvelope(syncStateFile.readBytes(), key, VaultCrypto.KIND_SYNC_STATE, "sync_state")
+            } catch (_: VaultCryptoException) {
+                syncStateFile.delete()
+                null
+            }
         }
     }
 
@@ -1484,74 +1434,7 @@ class VaultManager(
 
     fun pruneOrphanAssets(): Int = lock.withLock {
         withDek { key ->
-            val assetFiles = assetsDir.listFiles { f -> f.isFile && f.extension == "rna" && ASSET_ID_REGEX.matches(f.nameWithoutExtension) }
-                ?.associateBy { it.nameWithoutExtension }
-                ?: return@withDek 0
-            if (assetFiles.isEmpty()) return@withDek 0
-
-            val knownIds = assetFiles.keys
-            val referenced = HashSet<String>()
-            val hexRe = Regex("[a-f0-9]{64}")
-
-            fun collect(el: JsonElement) {
-                when (el) {
-                    is JsonPrimitive -> {
-                        val s = el.contentOrNull ?: return
-                        if (s.length == 64 && s in knownIds) {
-                            referenced.add(s)
-                        } else if (s.length >= 64) {
-                            hexRe.findAll(s).forEach { m -> if (m.value in knownIds) referenced.add(m.value) }
-                        }
-                    }
-                    is JsonObject -> el.values.forEach(::collect)
-                    is JsonArray -> el.forEach(::collect)
-                }
-            }
-
-            fun collectSyncAssets(meta: SyncMeta) {
-                for (aid in meta.ocrAssetIds) {
-                    val clean = aid.trim().lowercase()
-                    if (clean in knownIds) referenced.add(clean)
-                }
-            }
-
-            val noteFiles = notesDir.listFiles { f -> f.isFile && f.extension == "rn" }.orEmpty()
-            for (file in noteFiles) {
-                val note = try {
-                    VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, file.nameWithoutExtension)
-                } catch (_: VaultCorruptionException) {
-                    return@withDek 0
-                }
-                collect(note.content)
-                collectSyncAssets(note.syncMeta)
-            }
-
-            val histDirs = historyDir.listFiles { f -> f.isDirectory && SAFE_ID_REGEX.matches(f.name) }.orEmpty()
-            for (dir in histDirs) {
-                val histFiles = dir.listFiles { f -> f.isFile && f.extension == "rnh" }.orEmpty()
-                for (file in histFiles) {
-                    val ver = try {
-                        VaultCrypto.decryptJson<NoteVersion>(
-                            file.readBytes(),
-                            key,
-                            VaultCrypto.KIND_HISTORY,
-                            "hist:${dir.name}:${file.nameWithoutExtension}",
-                        )
-                    } catch (_: VaultCorruptionException) {
-                        return@withDek 0
-                    }
-                    collect(ver.note.content)
-                    collectSyncAssets(ver.note.syncMeta)
-                }
-            }
-
-            var removed = 0
-            for ((aid, file) in assetFiles) {
-                if (aid !in referenced && file.delete()) {
-                    removed++
-                }
-            }
-            removed
+            pruneUnreferencedAssetFiles(notesDir, historyDir, assetsDir, key)
         }
     }
 
@@ -1574,39 +1457,7 @@ class VaultManager(
 
     fun exportBackup(outputStream: OutputStream): Int = lock.withLock {
         if (!exists) throw IllegalStateException("尚未初始化保险库")
-        var count = 0
-        val buf = ByteArray(16 * 1024)
-        ZipOutputStream(outputStream).use { zos ->
-            zos.setLevel(0) // Already encrypted/compressed envelopes
-            fun addFile(file: File, arcName: String) {
-                if (!file.isFile) return
-                zos.putNextEntry(ZipEntry(arcName))
-                FileInputStream(file).use { input ->
-                    var n = input.read(buf)
-                    while (n >= 0) {
-                        if (n > 0) zos.write(buf, 0, n)
-                        n = input.read(buf)
-                    }
-                }
-                zos.closeEntry()
-                count++
-            }
-            listOf("vault.json", "config.enc", "index.enc", "sync_state.enc").forEach { rel ->
-                addFile(File(dataDir, rel), rel)
-            }
-            notesDir.listFiles { f -> f.isFile && f.extension == "rn" }?.sortedBy { it.name }?.forEach { f ->
-                addFile(f, "notes/${f.name}")
-            }
-            assetsDir.listFiles { f -> f.isFile && f.extension == "rna" }?.sortedBy { it.name }?.forEach { f ->
-                addFile(f, "assets/${f.name}")
-            }
-            historyDir.listFiles { f -> f.isDirectory && SAFE_ID_REGEX.matches(f.name) }?.sortedBy { it.name }?.forEach { d ->
-                d.listFiles { f -> f.isFile && f.extension == "rnh" }?.sortedBy { it.name }?.forEach { f ->
-                    addFile(f, "history/${d.name}/${f.name}")
-                }
-            }
-        }
-        count
+        writeVaultBackupZip(dataDir, notesDir, assetsDir, historyDir, outputStream)
     }
 
     fun restoreBackup(srcFile: File): RestoreResult = lock.withLock {
@@ -1628,7 +1479,8 @@ class VaultManager(
                             throw VaultCorruptionException("备份包包含非法路径")
                         }
                         val parts = name.split("/")
-                        val allowed = name in setOf("vault.json", "config.enc", "index.enc", "sync_state.enc") ||
+                        // Skip sync_state.enc from .rnbak to isolate per-device sync identity across platforms
+                        val allowed = name in setOf("vault.json", "config.enc", "index.enc") ||
                             (parts.size == 2 && parts[0] == "notes" && parts[1].endsWith(".rn")) ||
                             (parts.size == 2 && parts[0] == "assets" && parts[1].endsWith(".rna")) ||
                             (parts.size == 3 && parts[0] == "history" && SAFE_ID_REGEX.matches(parts[1]) && parts[2].endsWith(".rnh"))
@@ -1675,17 +1527,37 @@ class VaultManager(
             exportBackup(File(backupsDir, "pre_restore_$ts.rnbak"))
         }
 
+        // Preserve local device sync identity across vault backup restores
+        val preservedSyncPlain: ByteArray? = dek?.let { curKey ->
+            if (syncStateFile.isFile) {
+                runCatching {
+                    VaultCrypto.decryptEnvelope(
+                        syncStateFile.readBytes(),
+                        curKey,
+                        VaultCrypto.KIND_SYNC_STATE,
+                        "sync_state",
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
+
         // Replace live data only AFTER full validation succeeded
         listOf(notesDir, assetsDir, historyDir).forEach { dir ->
             dir.listFiles()?.forEach { it.deleteRecursively() }
         }
-        listOf(configFile, indexFile, manifestFile, syncStateFile).forEach { it.delete() }
+        listOf(configFile, indexFile, manifestFile).forEach { it.delete() }
+        if (preservedSyncPlain != null) {
+            syncStateFile.delete()
+        }
 
         for ((rel, bytes) in staged) {
             VaultCrypto.atomicWriteBytes(File(dataDir, rel), bytes)
         }
 
         forceClearMemory()
+        pendingSyncStateMigration = preservedSyncPlain
         val st = status()
         if (st.authMode == "local") {
             unlock("")
