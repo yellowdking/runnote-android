@@ -7,8 +7,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,34 +17,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,23 +39,19 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.yellowdking.runnote.data.LanDevice
 import com.yellowdking.runnote.data.LanScanner
-import com.yellowdking.runnote.data.LanSubnetInfo
 import com.yellowdking.runnote.data.ProbeResult
 import com.yellowdking.runnote.data.TopologyGroup
 import com.yellowdking.runnote.data.TopologyLink
 import com.yellowdking.runnote.data.TopologyNode
-import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.runnote.ui.theme.parseHexColor
 import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.roundToInt
-import kotlinx.coroutines.launch
-
+import kotlin.math.max
+import kotlin.math.min
 
 internal data class DeviceTypeSpec(
     val id: String,
@@ -88,6 +61,8 @@ internal data class DeviceTypeSpec(
 )
 
 internal val DEVICE_TYPES = listOf(
+    DeviceTypeSpec("cloud", "外网", "互联网", "#4D7FA8"),
+    DeviceTypeSpec("modem", "光猫", "宽带接入", "#6C9A5E"),
     DeviceTypeSpec("router", "路由器", "网关", "#4B8B78"),
     DeviceTypeSpec("switch", "交换机", "核心交换", "#4E7FA8"),
     DeviceTypeSpec("firewall", "防火墙", "安全网关", "#C75D57"),
@@ -96,21 +71,35 @@ internal val DEVICE_TYPES = listOf(
     DeviceTypeSpec("ap", "无线AP", "无线覆盖", "#6C9A5E"),
     DeviceTypeSpec("pc", "电脑", "工作站", "#2B3530"),
     DeviceTypeSpec("phone", "手机", "移动终端", "#C88A52"),
+    DeviceTypeSpec("printer", "打印机", "网络打印", "#8F9994"),
     DeviceTypeSpec("iot", "物联网", "智能设备", "#8F9994"),
-    DeviceTypeSpec("cloud", "外网", "互联网", "#4D7FA8"),
 )
 
 internal fun deviceTypeLabel(type: String): String =
     DEVICE_TYPES.firstOrNull { it.id == type }?.label ?: "设备"
 
 internal fun deviceTypeSpec(type: String): DeviceTypeSpec =
-    DEVICE_TYPES.firstOrNull { it.id == type } ?: DEVICE_TYPES[6]
+    DEVICE_TYPES.firstOrNull { it.id == type }
+        ?: DEVICE_TYPES.firstOrNull { it.id == "pc" }
+        ?: DEVICE_TYPES.first()
 
 internal fun statusLabel(status: String): String = when (status) {
     "warn" -> "告警"
     "offline" -> "离线"
+    "none" -> "无"
     else -> "在线"
 }
+
+internal val PORT_OPTIONS = listOf(
+    "auto" to "自动",
+    "top" to "上",
+    "right" to "右",
+    "bottom" to "下",
+    "left" to "左",
+)
+
+internal fun portLabel(port: String): String =
+    PORT_OPTIONS.firstOrNull { it.first == port }?.second ?: "自动"
 
 
 internal data class TopologyTemplate(
@@ -129,987 +118,6 @@ internal const val GROUP_HEADER_WORLD = 28f
 internal const val GROUP_RESIZE_HANDLE_WORLD = 26f
 internal const val GRID_STEP_WORLD = 16.0
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun DeviceLibraryDialog(
-    onDismiss: () -> Unit,
-    onSelectType: (String) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    val density = LocalDensity.current.density
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("添加设备", color = colors.textPrimary) },
-        text = {
-            FlowRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                maxItemsInEachRow = 3,
-            ) {
-                for (spec in DEVICE_TYPES) {
-                    val tint = parseHexColor(spec.defaultColor, colors.accent)
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
-                        color = colors.bgInset,
-                        border = BorderStroke(1.dp, colors.borderSubtle),
-                        modifier = Modifier
-                            .width(86.dp)
-                            .clip(RoundedCornerShape(RunNoteRadii.sm))
-                            .clickable { onSelectType(spec.id) },
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Canvas(modifier = Modifier.size(24.dp)) {
-                                drawDeviceVectorIcon(
-                                    deviceType = spec.id,
-                                    center = Offset(size.width / 2f, size.height / 2f),
-                                    sizePx = size.minDimension * 0.85f,
-                                    color = tint,
-                                    strokeW = 1.6f * density,
-                                )
-                            }
-                            Text(
-                                text = spec.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = colors.textSecondary)
-            }
-        },
-    )
-}
-
-@Composable
-internal fun LanScanDialog(
-    context: android.content.Context,
-    onDismiss: () -> Unit,
-    onImport: (LanSubnetInfo, List<LanDevice>) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    val scope = rememberCoroutineScope()
-    var subnet by remember { mutableStateOf<LanSubnetInfo?>(null) }
-    var detectedBoundNetwork by remember { mutableStateOf<android.net.Network?>(null) }
-    var manualSubnetInput by remember { mutableStateOf("") }
-    var scanning by remember { mutableStateOf(true) }
-    var progress by remember { mutableFloatStateOf(0f) }
-    var errorMsg by remember { mutableStateOf("") }
-    var warningMsg by remember { mutableStateOf("") }
-    val found = remember { mutableStateListOf<LanDevice>() }
-    val checkedIps = remember { mutableStateMapOf<String, Boolean>() }
-
-    suspend fun runScanFor(target: LanSubnetInfo) {
-        subnet = target
-        scanning = true
-        progress = 0f
-        errorMsg = ""
-        warningMsg = ""
-        found.clear()
-        checkedIps.clear()
-        val outcome = LanScanner.scanSubnet(target) { done, total ->
-            progress = if (total > 0) done.toFloat() / total.toFloat() else 0f
-        }
-        warningMsg = outcome.warning
-        found.addAll(outcome.devices)
-        for (d in outcome.devices) {
-            checkedIps[d.ip] = true
-        }
-        scanning = false
-    }
-
-    LaunchedEffect(Unit) {
-        val detected = LanScanner.detectLocalSubnet(context)
-        detectedBoundNetwork = detected?.boundNetwork
-        if (detected == null) {
-            scanning = false
-            errorMsg = "未检测到物理局域网，请手动输入内网段"
-        } else {
-            manualSubnetInput = detected.cidr
-            runScanFor(detected)
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = {
-            Text(
-                text = subnet?.let { "局域网扫描 (${it.cidr})" } ?: "局域网扫描",
-                color = colors.textPrimary,
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OutlinedTextField(
-                        value = manualSubnetInput,
-                        onValueChange = { manualSubnetInput = it },
-                        placeholder = { Text("192.168.1.0/24") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedButton(
-                        enabled = !scanning,
-                        onClick = {
-                            scope.launch {
-                                val text = manualSubnetInput.trim()
-                                val target = if (text.isEmpty()) {
-                                    val redetected = LanScanner.detectLocalSubnet(context)
-                                    detectedBoundNetwork = redetected?.boundNetwork
-                                    if (redetected != null) {
-                                        manualSubnetInput = redetected.cidr
-                                    }
-                                    redetected
-                                } else {
-                                    LanScanner.parseManualSubnet(text, detectedBoundNetwork)
-                                }
-                                if (target == null) {
-                                    errorMsg = if (text.isEmpty()) {
-                                        "未检测到物理局域网，请手动输入内网段"
-                                    } else {
-                                        "网段格式无效，请输入私网段如 192.168.1.0/24"
-                                    }
-                                    warningMsg = ""
-                                    found.clear()
-                                    checkedIps.clear()
-                                } else {
-                                    runScanFor(target)
-                                }
-                            }
-                        },
-                    ) {
-                        Text("重新扫描")
-                    }
-                }
-
-                if (scanning) {
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = colors.accent,
-                        trackColor = colors.bgInset,
-                    )
-                    Text(
-                        text = "正在扫描… ${(progress * 100).roundToInt()}%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                    )
-                } else {
-                    if (warningMsg.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.xs),
-                            color = colors.amber.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, colors.amber.copy(alpha = 0.4f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = warningMsg,
-                                color = colors.amber,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            )
-                        }
-                    }
-                    if (errorMsg.isNotEmpty()) {
-                        Text(errorMsg, color = colors.danger, style = MaterialTheme.typography.bodyMedium)
-                    } else if (found.isEmpty() && warningMsg.isEmpty()) {
-                        Text("未发现可连接设备", color = colors.textSecondary, style = MaterialTheme.typography.bodyMedium)
-                    } else if (found.isNotEmpty()) {
-                        val allChecked = found.all { checkedIps[it.ip] == true }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "发现 ${found.size} 台设备",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.textSecondary,
-                            )
-                            TextButton(
-                                onClick = {
-                                    val nextVal = !allChecked
-                                    for (d in found) {
-                                        checkedIps[d.ip] = nextVal
-                                    }
-                                },
-                            ) {
-                                Text(if (allChecked) "全不选" else "全选", color = colors.accent)
-                            }
-                        }
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(240.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(found, key = { it.ip }) { dev ->
-                                val isChecked = checkedIps[dev.ip] ?: true
-                                Surface(
-                                    shape = RoundedCornerShape(RunNoteRadii.xs),
-                                    color = colors.bgInset,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(RunNoteRadii.xs))
-                                        .clickable { checkedIps[dev.ip] = !isChecked },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Checkbox(
-                                            checked = isChecked,
-                                            onCheckedChange = { checkedIps[dev.ip] = it },
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = dev.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = colors.textPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = "${dev.ip} · ${deviceTypeLabel(dev.deviceType)}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.textSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (dev.openPorts.isNotEmpty()) {
-                                                Text(
-                                                    text = "端口 ${dev.openPorts.take(6).joinToString(" · ")}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colors.textMuted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                        Text(
-                                            text = "${dev.latencyMs}ms",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.success,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            val activeSubnet = subnet
-            val selectedList = found.filter { checkedIps[it.ip] == true }
-            Button(
-                enabled = !scanning && activeSubnet != null && selectedList.isNotEmpty(),
-                onClick = {
-                    if (activeSubnet != null) {
-                        onImport(activeSubnet, selectedList)
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-            ) {
-                Text("导入画布", color = colors.onAccent)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", color = colors.textSecondary)
-            }
-        },
-    )
-}
-
-@Composable
-internal fun ProbeReportDialog(
-    nodes: List<TopologyNode>,
-    results: Map<String, ProbeResult>,
-    probing: Boolean,
-    onDismiss: () -> Unit,
-    onReprobe: () -> Unit,
-    onSelectNode: (TopologyNode) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    val ipNodes = nodes.filter { it.ip.trim().isNotEmpty() }
-    val onlineCount = ipNodes.count { results[it.ip.trim()]?.online == true }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("状态检测", color = colors.textPrimary) },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (probing) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = colors.accent,
-                        trackColor = colors.bgInset,
-                    )
-                    Text(
-                        text = "正在检测 ${ipNodes.size} 台设备…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                    )
-                } else if (ipNodes.isEmpty()) {
-                    Text(
-                        text = "暂无配置 IP 的设备",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textSecondary,
-                    )
-                } else {
-                    Text(
-                        text = "在线 $onlineCount / ${ipNodes.size}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (onlineCount == ipNodes.size) colors.success else colors.textSecondary,
-                    )
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(260.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(ipNodes, key = { it.id }) { n ->
-                            val ipKey = n.ip.trim()
-                            val res = results[ipKey]
-                            val effectiveStatus = when {
-                                res == null -> n.status
-                                !res.online -> "offline"
-                                res.latencyMs > 120 -> "warn"
-                                else -> "online"
-                            }
-                            val statusColor = when (effectiveStatus) {
-                                "warn" -> colors.amber
-                                "offline" -> colors.danger
-                                else -> colors.success
-                            }
-                            val rightLabel = when {
-                                res == null -> statusLabel(effectiveStatus)
-                                !res.online -> "离线"
-                                effectiveStatus == "warn" -> "告警 · ${res.latencyMs}ms"
-                                else -> "在线 · ${res.latencyMs}ms"
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(RunNoteRadii.xs),
-                                color = colors.bgInset,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(RunNoteRadii.xs))
-                                    .clickable { onSelectNode(n) },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(statusColor, CircleShape),
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = n.name.ifBlank { deviceTypeLabel(n.deviceType) },
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = ipKey,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.textSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (res != null && res.openPorts.isNotEmpty()) {
-                                            Text(
-                                                text = "端口 ${res.openPorts.take(6).joinToString(" · ")}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.textMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = rightLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = statusColor,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = !probing && ipNodes.isNotEmpty(),
-                onClick = onReprobe,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-            ) {
-                Text("重新检测", color = colors.onAccent)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", color = colors.textSecondary)
-            }
-        },
-    )
-}
-
-@Composable
-internal fun TemplatePickerDialog(
-    onDismiss: () -> Unit,
-    onSelectTemplate: (TopologyTemplate) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    val templates = remember { buildTopologyTemplates() }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("网络模板", color = colors.textPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (tpl in templates) {
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
-                        color = colors.bgInset,
-                        border = BorderStroke(1.dp, colors.borderSubtle),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(RunNoteRadii.sm))
-                            .clickable { onSelectTemplate(tpl) },
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(tpl.title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                            Spacer(Modifier.height(2.dp))
-                            Text(tpl.subtitle, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = colors.textSecondary)
-            }
-        },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun NodeEditDialog(
-    node: TopologyNode,
-    context: android.content.Context,
-    onDismiss: () -> Unit,
-    onStartLink: () -> Unit,
-    onDuplicate: () -> Unit,
-    onDelete: () -> Unit,
-    onProbeResult: (String, ProbeResult) -> Unit = { _, _ -> },
-    onSave: (TopologyNode) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    val scope = rememberCoroutineScope()
-    var name by remember(node.id) { mutableStateOf(node.name) }
-    var deviceType by remember(node.id) { mutableStateOf(node.deviceType) }
-    var ip by remember(node.id) { mutableStateOf(node.ip) }
-    var mac by remember(node.id) { mutableStateOf(node.mac) }
-    var role by remember(node.id) { mutableStateOf(node.role) }
-    var status by remember(node.id) { mutableStateOf(node.status) }
-    var notes by remember(node.id) { mutableStateOf(node.notes) }
-    var colorHex by remember(node.id) { mutableStateOf(node.color) }
-    var singleProbing by remember(node.id) { mutableStateOf(false) }
-    var probeFeedback by remember(node.id) { mutableStateOf("") }
-    var probeFeedbackOnline by remember(node.id) { mutableStateOf<Boolean?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("编辑设备", color = colors.textPrimary) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("设备类型", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    for (spec in DEVICE_TYPES) {
-                        FilterChip(
-                            selected = deviceType == spec.id,
-                            onClick = { deviceType = spec.id },
-                            label = { Text(spec.label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = colors.accentSoft,
-                                selectedLabelColor = colors.accent,
-                            ),
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = ip,
-                    onValueChange = { ip = it },
-                    label = { Text("IP 地址") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        enabled = !singleProbing && ip.trim().isNotEmpty(),
-                        onClick = {
-                            val targetIp = ip.trim()
-                            singleProbing = true
-                            probeFeedback = "检测中…"
-                            probeFeedbackOnline = null
-                            scope.launch {
-                                val res = LanScanner.probeSingleDevice(targetIp, context)
-                                singleProbing = false
-                                probeFeedbackOnline = res.online
-                                val nextStatus = when {
-                                    !res.online -> "offline"
-                                    res.latencyMs > 120 -> "warn"
-                                    else -> "online"
-                                }
-                                status = nextStatus
-                                onProbeResult(targetIp, res)
-                                probeFeedback = if (res.online) {
-                                    if (res.openPorts.isNotEmpty()) {
-                                        "在线 · ${res.latencyMs}ms · 端口 ${res.openPorts.take(5).joinToString(", ")}"
-                                    } else {
-                                        "在线 · ${res.latencyMs}ms"
-                                    }
-                                } else {
-                                    "离线"
-                                }
-                            }
-                        },
-                    ) {
-                        Text(if (singleProbing) "检测中…" else "测试连通")
-                    }
-                    if (probeFeedback.isNotEmpty()) {
-                        Text(
-                            text = probeFeedback,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = when (probeFeedbackOnline) {
-                                true -> colors.success
-                                false -> colors.danger
-                                null -> colors.textSecondary
-                            },
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = mac,
-                    onValueChange = { mac = it },
-                    label = { Text("MAC 地址") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = role,
-                    onValueChange = { role = it },
-                    label = { Text("角色 / 用途") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("状态", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (st in listOf("online", "warn", "offline")) {
-                        FilterChip(
-                            selected = status == st,
-                            onClick = { status = st },
-                            label = { Text(statusLabel(st)) },
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("备注") },
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                MorandiColorRow(
-                    selectedHex = colorHex,
-                    onSelectHex = { colorHex = it },
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(onClick = onStartLink, modifier = Modifier.weight(1f)) {
-                        Text("发起连线")
-                    }
-                    OutlinedButton(onClick = onDuplicate, modifier = Modifier.weight(1f)) {
-                        Text("复制")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onSave(
-                        node.copy(
-                            name = name.trim().ifBlank { deviceTypeLabel(deviceType) },
-                            deviceType = deviceType,
-                            ip = ip.trim(),
-                            mac = mac.trim(),
-                            role = role.trim(),
-                            status = status,
-                            notes = notes.trim(),
-                            color = colorHex,
-                        )
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-            ) {
-                Text("保存", color = colors.onAccent)
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onDelete) {
-                    Text("删除", color = colors.danger)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            }
-        },
-    )
-}
-
-@Composable
-internal fun LinkEditDialog(
-    link: TopologyLink,
-    fromName: String,
-    toName: String,
-    onDismiss: () -> Unit,
-    onDelete: () -> Unit,
-    onSave: (TopologyLink) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    var label by remember(link.id) { mutableStateOf(link.label) }
-    var bandwidth by remember(link.id) { mutableStateOf(link.bandwidth) }
-    var vlan by remember(link.id) { mutableStateOf(link.vlan) }
-    var style by remember(link.id) { mutableStateOf(link.style) }
-    var dashed by remember(link.id) { mutableStateOf(link.dashed) }
-    var colorHex by remember(link.id) { mutableStateOf(link.color) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("编辑连线", color = colors.textPrimary) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("$fromName ↔ $toName", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-                OutlinedTextField(
-                    value = label,
-                    onValueChange = { label = it },
-                    label = { Text("标签") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = bandwidth,
-                    onValueChange = { bandwidth = it },
-                    label = { Text("带宽") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (bw in listOf("1G", "2.5G", "10G")) {
-                        FilterChip(
-                            selected = bandwidth == bw,
-                            onClick = { bandwidth = bw },
-                            label = { Text(bw) },
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = vlan,
-                    onValueChange = { vlan = it },
-                    label = { Text("VLAN") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = style != "straight",
-                        onClick = { style = "orthogonal" },
-                        label = { Text("折线") },
-                    )
-                    FilterChip(
-                        selected = style == "straight",
-                        onClick = { style = "straight" },
-                        label = { Text("直线") },
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("虚线", color = colors.textPrimary)
-                    Switch(checked = dashed, onCheckedChange = { dashed = it })
-                }
-                MorandiColorRow(
-                    selectedHex = colorHex,
-                    onSelectHex = { colorHex = it },
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onSave(
-                        link.copy(
-                            label = label.trim(),
-                            bandwidth = bandwidth.trim(),
-                            vlan = vlan.trim(),
-                            style = style,
-                            dashed = dashed,
-                            color = colorHex,
-                        )
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-            ) {
-                Text("保存", color = colors.onAccent)
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onDelete) {
-                    Text("删除", color = colors.danger)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            }
-        },
-    )
-}
-
-@Composable
-internal fun GroupEditDialog(
-    group: TopologyGroup,
-    onDismiss: () -> Unit,
-    onDelete: () -> Unit,
-    onSave: (TopologyGroup) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    var title by remember(group.id) { mutableStateOf(group.title) }
-    var subnet by remember(group.id) { mutableStateOf(group.subnet) }
-    var widthStr by remember(group.id) { mutableStateOf(group.w.toInt().toString()) }
-    var heightStr by remember(group.id) { mutableStateOf(group.h.toInt().toString()) }
-    var colorHex by remember(group.id) { mutableStateOf(group.color) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("编辑分组", color = colors.textPrimary) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("分组名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = subnet,
-                    onValueChange = { subnet = it },
-                    label = { Text("子网 CIDR") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = widthStr,
-                        onValueChange = { widthStr = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("宽") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = heightStr,
-                        onValueChange = { heightStr = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("高") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                MorandiColorRow(
-                    selectedHex = colorHex,
-                    onSelectHex = { colorHex = it },
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val w = widthStr.toDoubleOrNull()?.coerceIn(160.0, 2000.0) ?: group.w
-                    val h = heightStr.toDoubleOrNull()?.coerceIn(120.0, 2000.0) ?: group.h
-                    onSave(
-                        group.copy(
-                            title = title.trim().ifBlank { "未命名分组" },
-                            subnet = subnet.trim(),
-                            w = w,
-                            h = h,
-                            color = colorHex,
-                        )
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-            ) {
-                Text("保存", color = colors.onAccent)
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onDelete) {
-                    Text("删除", color = colors.danger)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            }
-        },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun NewLinkDialog(
-    nodes: List<TopologyNode>,
-    onDismiss: () -> Unit,
-    onCreate: (TopologyNode, TopologyNode) -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    var fromId by remember { mutableStateOf(nodes.firstOrNull()?.id.orEmpty()) }
-    var toId by remember { mutableStateOf(nodes.getOrNull(1)?.id.orEmpty()) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.bgSurface,
-        title = { Text("新建连线", color = colors.textPrimary) },
-        text = {
-            if (nodes.size < 2) {
-                Text("至少需要 2 台设备才能建立连线", color = colors.textSecondary)
-            } else {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text("起点设备", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (n in nodes) {
-                            FilterChip(
-                                selected = fromId == n.id,
-                                onClick = { fromId = n.id },
-                                label = { Text(n.name.ifBlank { n.id }) },
-                            )
-                        }
-                    }
-                    Text("终点设备", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (n in nodes) {
-                            FilterChip(
-                                selected = toId == n.id,
-                                onClick = { toId = n.id },
-                                label = { Text(n.name.ifBlank { n.id }) },
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            val fromNode = nodes.firstOrNull { it.id == fromId }
-            val toNode = nodes.firstOrNull { it.id == toId }
-            Button(
-                enabled = fromNode != null && toNode != null && fromNode.id != toNode.id,
-                onClick = {
-                    if (fromNode != null && toNode != null) {
-                        onCreate(fromNode, toNode)
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-            ) {
-                Text("创建", color = colors.onAccent)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = colors.textSecondary)
-            }
-        },
-    )
-}
 
 internal fun DrawScope.drawDeviceVectorIcon(
     deviceType: String,
@@ -1121,6 +129,21 @@ internal fun DrawScope.drawDeviceVectorIcon(
     val half = sizePx / 2f
     val st = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
     when (deviceType) {
+        "modem" -> {
+            val boxH = sizePx * 0.44f
+            val boxTop = center.y + half * 0.1f
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(center.x - half * 0.85f, boxTop),
+                size = Size(sizePx * 0.85f, boxH),
+                cornerRadius = CornerRadius(sizePx * 0.14f, sizePx * 0.14f),
+                style = st,
+            )
+            drawLine(color, Offset(center.x + half * 0.45f, boxTop), Offset(center.x + half * 0.45f, center.y - half * 0.65f), strokeW)
+            drawCircle(color, radius = strokeW * 0.8f, center = Offset(center.x + half * 0.45f, center.y - half * 0.72f))
+            drawCircle(color, radius = strokeW * 0.65f, center = Offset(center.x - half * 0.4f, boxTop + boxH / 2f))
+            drawCircle(color, radius = strokeW * 0.65f, center = Offset(center.x - half * 0.05f, boxTop + boxH / 2f))
+        }
         "router" -> {
             val boxH = sizePx * 0.42f
             val boxTop = center.y + half * 0.15f
@@ -1228,6 +251,29 @@ internal fun DrawScope.drawDeviceVectorIcon(
                 style = st,
             )
             drawLine(color, Offset(center.x - half * 0.2f, center.y + half * 0.6f), Offset(center.x + half * 0.2f, center.y + half * 0.6f), strokeW)
+        }
+        "printer" -> {
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(center.x - half * 0.52f, center.y - half * 0.88f),
+                size = Size(sizePx * 0.52f, sizePx * 0.28f),
+                cornerRadius = CornerRadius(sizePx * 0.08f, sizePx * 0.08f),
+                style = st,
+            )
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(center.x - half * 0.9f, center.y - half * 0.34f),
+                size = Size(sizePx * 0.9f, sizePx * 0.44f),
+                cornerRadius = CornerRadius(sizePx * 0.12f, sizePx * 0.12f),
+                style = st,
+            )
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(center.x - half * 0.52f, center.y + half * 0.24f),
+                size = Size(sizePx * 0.52f, sizePx * 0.34f),
+                cornerRadius = CornerRadius(sizePx * 0.08f, sizePx * 0.08f),
+                style = st,
+            )
         }
         "iot" -> {
             val body = sizePx * 0.56f
@@ -1338,36 +384,85 @@ internal fun buildTopologyTemplates(): List<TopologyTemplate> = listOf(
     ),
 )
 
-internal fun hitTestNode(nodes: List<TopologyNode>, wx: Float, wy: Float): TopologyNode? {
+private val VALID_PORT_SET = setOf("top", "right", "bottom", "left")
+
+internal data class LinkGeometry(
+    val points: List<Offset>,
+    val control1: Offset? = null,
+    val control2: Offset? = null,
+    val isCurved: Boolean = false,
+    val midpoint: Offset = Offset.Zero,
+)
+
+internal fun hitTestNode(
+    nodes: List<TopologyNode>,
+    wx: Float,
+    wy: Float,
+    zoom: Float = 1f,
+): TopologyNode? {
+    val pad = (6f / zoom.coerceAtLeast(0.35f)).coerceIn(0f, 16f)
     for (i in nodes.indices.reversed()) {
         val n = nodes[i]
         val nx = n.x.toFloat()
         val ny = n.y.toFloat()
-        if (wx in nx..(nx + CARD_W_WORLD) && wy in ny..(ny + CARD_H_WORLD)) {
+        if (wx in (nx - pad)..(nx + CARD_W_WORLD + pad) && wy in (ny - pad)..(ny + CARD_H_WORLD + pad)) {
             return n
         }
     }
     return null
 }
 
-internal fun hitTestGroupHeader(groups: List<TopologyGroup>, wx: Float, wy: Float): TopologyGroup? {
+internal fun hitTestPort(
+    node: TopologyNode,
+    wx: Float,
+    wy: Float,
+    zoom: Float = 1f,
+): String? {
+    val radius = (14f / zoom.coerceAtLeast(0.35f)).coerceIn(8f, 28f)
+    var bestPort: String? = null
+    var bestDist = radius
+    for (p in listOf("top", "right", "bottom", "left")) {
+        val pt = portOffsetWorld(node, p)
+        val dist = hypot(wx - pt.x, wy - pt.y)
+        if (dist <= bestDist) {
+            bestDist = dist
+            bestPort = p
+        }
+    }
+    return bestPort
+}
+
+internal fun hitTestGroupHeader(
+    groups: List<TopologyGroup>,
+    wx: Float,
+    wy: Float,
+    zoom: Float = 1f,
+): TopologyGroup? {
+    val padY = (6f / zoom.coerceAtLeast(0.35f)).coerceIn(0f, 14f)
     for (i in groups.indices.reversed()) {
         val g = groups[i]
         val gx = g.x.toFloat()
         val gy = g.y.toFloat()
         val gw = g.w.toFloat()
-        if (wx in gx..(gx + gw) && wy in gy..(gy + GROUP_HEADER_WORLD)) {
+        if (wx in gx..(gx + gw) && wy in (gy - padY * 0.5f)..(gy + GROUP_HEADER_WORLD + padY)) {
             return g
         }
     }
     return null
 }
 
-internal fun hitTestGroupResizeHandle(g: TopologyGroup, wx: Float, wy: Float): Boolean {
+internal fun hitTestGroupResizeHandle(
+    g: TopologyGroup,
+    wx: Float,
+    wy: Float,
+    zoom: Float = 1f,
+): Boolean {
     val rx = (g.x + g.w).toFloat()
     val ry = (g.y + g.h).toFloat()
-    return wx in (rx - GROUP_RESIZE_HANDLE_WORLD)..(rx + 8f) &&
-        wy in (ry - GROUP_RESIZE_HANDLE_WORLD)..(ry + 8f)
+    val handleSize = (GROUP_RESIZE_HANDLE_WORLD / zoom.coerceAtLeast(0.45f)).coerceIn(22f, 44f)
+    val extraOut = (8f / zoom.coerceAtLeast(0.45f)).coerceIn(8f, 18f)
+    return wx in (rx - handleSize)..(rx + extraOut) &&
+        wy in (ry - handleSize)..(ry + extraOut)
 }
 
 internal fun hitTestGroup(groups: List<TopologyGroup>, wx: Float, wy: Float): TopologyGroup? {
@@ -1384,22 +479,42 @@ internal fun hitTestGroup(groups: List<TopologyGroup>, wx: Float, wy: Float): To
     return null
 }
 
+internal fun linkBadgeLabel(link: TopologyLink): String =
+    listOfNotNull(
+        link.label.takeIf { it.isNotBlank() },
+        link.bandwidth.takeIf { it.isNotBlank() },
+        link.vlan.takeIf { it.isNotBlank() }?.let { "VLAN $it" },
+    ).joinToString(" · ")
+
 internal fun hitTestLink(
     links: List<TopologyLink>,
     nodes: List<TopologyNode>,
     wx: Float,
     wy: Float,
+    zoom: Float = 1f,
 ): TopologyLink? {
     val tapPoint = Offset(wx, wy)
-    val threshold = 14f
+    val threshold = (14f / zoom.coerceAtLeast(0.35f)).coerceIn(9f, 34f)
     for (i in links.indices.reversed()) {
         val link = links[i]
         val fromNode = nodes.firstOrNull { it.id == link.from }
         val toNode = nodes.firstOrNull { it.id == link.to }
         if (fromNode != null && toNode != null) {
-            val p1 = portOffsetWorld(fromNode, link.fromPort)
-            val p2 = portOffsetWorld(toNode, link.toPort)
-            val pts = buildLinkPoints(p1, p2, link.fromPort, link.toPort, link.style)
+            val (fp, tp) = resolveAutoPorts(fromNode, link.fromPort, toNode, link.toPort)
+            val p1 = portOffsetWorld(fromNode, fp)
+            val p2 = portOffsetWorld(toNode, tp)
+            val geom = buildLinkGeometryWorld(p1, fp, p2, tp, link.style)
+            val badgeText = linkBadgeLabel(link)
+            if (badgeText.isNotEmpty()) {
+                val halfW = max(28f, badgeText.length * 4.5f + 10f) + threshold * 0.4f
+                val halfH = 12f + threshold * 0.4f
+                if (wx in (geom.midpoint.x - halfW)..(geom.midpoint.x + halfW) &&
+                    wy in (geom.midpoint.y - halfH)..(geom.midpoint.y + halfH)
+                ) {
+                    return link
+                }
+            }
+            val pts = geom.points
             for (j in 0 until pts.size - 1) {
                 if (pointToSegmentDist(tapPoint, pts[j], pts[j + 1]) <= threshold) {
                     return link
@@ -1431,6 +546,38 @@ internal fun chooseBestPorts(from: TopologyNode, to: TopologyNode): Pair<String,
     }
 }
 
+internal fun resolveAutoPorts(
+    fromNode: TopologyNode,
+    fromPort: String,
+    toNode: TopologyNode,
+    toPort: String,
+): Pair<String, String> {
+    val fRaw = fromPort.takeIf { it in VALID_PORT_SET || it == "auto" } ?: "auto"
+    val tRaw = toPort.takeIf { it in VALID_PORT_SET || it == "auto" } ?: "auto"
+    if (fRaw != "auto" && tRaw != "auto") return fRaw to tRaw
+    if (fRaw == "auto" && tRaw == "auto") return chooseBestPorts(fromNode, toNode)
+    if (fRaw == "auto") {
+        val targetPt = portOffsetWorld(toNode, tRaw)
+        val dx = targetPt.x - (fromNode.x.toFloat() + CARD_W_WORLD / 2f)
+        val dy = targetPt.y - (fromNode.y.toFloat() + CARD_H_WORLD / 2f)
+        val resolvedFrom = if (abs(dx) >= abs(dy)) {
+            if (dx >= 0f) "right" else "left"
+        } else {
+            if (dy >= 0f) "bottom" else "top"
+        }
+        return resolvedFrom to tRaw
+    }
+    val sourcePt = portOffsetWorld(fromNode, fRaw)
+    val dx = sourcePt.x - (toNode.x.toFloat() + CARD_W_WORLD / 2f)
+    val dy = sourcePt.y - (toNode.y.toFloat() + CARD_H_WORLD / 2f)
+    val resolvedTo = if (abs(dx) >= abs(dy)) {
+        if (dx >= 0f) "right" else "left"
+    } else {
+        if (dy >= 0f) "bottom" else "top"
+    }
+    return fRaw to resolvedTo
+}
+
 internal fun portOffsetWorld(node: TopologyNode, port: String): Offset {
     val nx = node.x.toFloat()
     val ny = node.y.toFloat()
@@ -1447,28 +594,217 @@ internal fun portOffsetPx(node: TopologyNode, port: String, scale: Float, panPx:
     return Offset(w.x * scale + panPx.x, w.y * scale + panPx.y)
 }
 
-internal fun buildLinkPoints(
-    p1: Offset,
-    p2: Offset,
-    fromPort: String,
-    toPort: String,
-    style: String,
-): List<Offset> {
-    if (style == "straight") return listOf(p1, p2)
-    val fromHoriz = fromPort == "left" || fromPort == "right"
-    val toHoriz = toPort == "left" || toPort == "right"
-    return when {
-        fromHoriz && toHoriz -> {
-            val midX = (p1.x + p2.x) / 2f
-            listOf(p1, Offset(midX, p1.y), Offset(midX, p2.y), p2)
+private fun portNormal(port: String): Offset = when (port) {
+    "top" -> Offset(0f, -1f)
+    "bottom" -> Offset(0f, 1f)
+    "left" -> Offset(-1f, 0f)
+    else -> Offset(1f, 0f)
+}
+
+private fun cleanOrthogonalPoints(rawPts: List<Offset>): List<Offset> {
+    val pts = mutableListOf<Offset>()
+    for (p in rawPts) {
+        if (pts.isEmpty() || hypot(p.x - pts.last().x, p.y - pts.last().y) > 0.5f) {
+            pts.add(p)
         }
-        !fromHoriz && !toHoriz -> {
-            val midY = (p1.y + p2.y) / 2f
-            listOf(p1, Offset(p1.x, midY), Offset(p2.x, midY), p2)
-        }
-        fromHoriz -> listOf(p1, Offset(p2.x, p1.y), p2)
-        else -> listOf(p1, Offset(p1.x, p2.y), p2)
     }
+    var changed = true
+    while (changed && pts.size > 2) {
+        changed = false
+        var i = 1
+        while (i < pts.size - 1 && !changed) {
+            val a = pts[i - 1]
+            val b = pts[i]
+            val c = pts[i + 1]
+            val sameX = abs(a.x - b.x) < 0.5f && abs(b.x - c.x) < 0.5f
+            val sameY = abs(a.y - b.y) < 0.5f && abs(b.y - c.y) < 0.5f
+            if (sameX || sameY) {
+                pts.removeAt(i)
+                changed = true
+            } else {
+                i++
+            }
+        }
+    }
+    return pts
+}
+
+internal fun buildOrthogonalWaypoints(
+    p1: Offset,
+    fp: String,
+    p2: Offset,
+    tp: String,
+): List<Offset> {
+    val n1 = portNormal(fp)
+    val n2 = portNormal(tp)
+    val pad = 26f
+    val s1 = Offset(p1.x + n1.x * pad, p1.y + n1.y * pad)
+    val s2 = Offset(p2.x + n2.x * pad, p2.y + n2.y * pad)
+    val h1 = fp == "left" || fp == "right"
+    val h2 = tp == "left" || tp == "right"
+    val pts = mutableListOf(p1)
+
+    when {
+        h1 && h2 -> {
+            val facing = (fp == "right" && tp == "left" && p2.x - p1.x >= pad * 1.4f) ||
+                (fp == "left" && tp == "right" && p1.x - p2.x >= pad * 1.4f)
+            if (facing) {
+                val midX = (p1.x + p2.x) / 2f
+                pts.add(Offset(midX, p1.y))
+                pts.add(Offset(midX, p2.y))
+            } else if (fp == tp) {
+                val outerX = if (fp == "right") max(s1.x, s2.x) else min(s1.x, s2.x)
+                pts.add(Offset(outerX, p1.y))
+                pts.add(Offset(outerX, p2.y))
+            } else {
+                val midY = if (abs(p1.y - p2.y) < CARD_H_WORLD + 16f) {
+                    min(p1.y, p2.y) - CARD_H_WORLD * 0.75f
+                } else {
+                    (p1.y + p2.y) / 2f
+                }
+                pts.add(s1)
+                pts.add(Offset(s1.x, midY))
+                pts.add(Offset(s2.x, midY))
+                pts.add(s2)
+            }
+        }
+        !h1 && !h2 -> {
+            val facing = (fp == "bottom" && tp == "top" && p2.y - p1.y >= pad * 1.4f) ||
+                (fp == "top" && tp == "bottom" && p1.y - p2.y >= pad * 1.4f)
+            if (facing) {
+                val midY = (p1.y + p2.y) / 2f
+                pts.add(Offset(p1.x, midY))
+                pts.add(Offset(p2.x, midY))
+            } else if (fp == tp) {
+                val outerY = if (fp == "bottom") max(s1.y, s2.y) else min(s1.y, s2.y)
+                pts.add(Offset(p1.x, outerY))
+                pts.add(Offset(p2.x, outerY))
+            } else {
+                val midX = if (abs(p1.x - p2.x) < CARD_W_WORLD + 16f) {
+                    max(p1.x, p2.x) + CARD_W_WORLD * 0.65f
+                } else {
+                    (p1.x + p2.x) / 2f
+                }
+                pts.add(s1)
+                pts.add(Offset(midX, s1.y))
+                pts.add(Offset(midX, s2.y))
+                pts.add(s2)
+            }
+        }
+        h1 && !h2 -> {
+            val canSimpleL = (p2.x - p1.x) * n1.x >= 18f && (p1.y - p2.y) * n2.y >= 18f
+            if (canSimpleL) {
+                pts.add(Offset(p2.x, p1.y))
+            } else if ((s2.x - p1.x) * n1.x >= pad && (s2.y - p1.y) * n2.y <= 0f) {
+                pts.add(Offset(s2.x, p1.y))
+                pts.add(s2)
+            } else {
+                pts.add(s1)
+                pts.add(Offset(s1.x, s2.y))
+                pts.add(s2)
+            }
+        }
+        else -> {
+            val canSimpleL = (p2.y - p1.y) * n1.y >= 18f && (p1.x - p2.x) * n2.x >= 18f
+            if (canSimpleL) {
+                pts.add(Offset(p1.x, p2.y))
+            } else if ((s2.y - p1.y) * n1.y >= pad && (s2.x - p1.x) * n2.x <= 0f) {
+                pts.add(Offset(p1.x, s2.y))
+                pts.add(s2)
+            } else {
+                pts.add(s1)
+                pts.add(Offset(s2.x, s1.y))
+                pts.add(s2)
+            }
+        }
+    }
+    pts.add(p2)
+    return cleanOrthogonalPoints(pts)
+}
+
+internal fun buildLinkGeometryWorld(
+    p1: Offset,
+    fp: String,
+    p2: Offset,
+    tp: String,
+    style: String,
+): LinkGeometry {
+    if (style == "straight") {
+        return LinkGeometry(
+            points = listOf(p1, p2),
+            isCurved = false,
+            midpoint = Offset((p1.x + p2.x) / 2f, (p1.y + p2.y) / 2f),
+        )
+    }
+    if (style == "curved") {
+        val n1 = portNormal(fp)
+        val n2 = portNormal(tp)
+        val dist = hypot(p2.x - p1.x, p2.y - p1.y)
+        val ctrl = (dist * 0.42f).coerceIn(42f, 160f)
+        val c1 = Offset(p1.x + n1.x * ctrl, p1.y + n1.y * ctrl)
+        val c2 = Offset(p2.x + n2.x * ctrl, p2.y + n2.y * ctrl)
+        val steps = 16
+        val sampled = ArrayList<Offset>(steps + 1)
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps.toFloat()
+            val u = 1f - t
+            val x = u * u * u * p1.x + 3f * u * u * t * c1.x + 3f * u * t * t * c2.x + t * t * t * p2.x
+            val y = u * u * u * p1.y + 3f * u * u * t * c1.y + 3f * u * t * t * c2.y + t * t * t * p2.y
+            sampled.add(Offset(x, y))
+        }
+        val mid = Offset(
+            x = 0.125f * p1.x + 0.375f * c1.x + 0.375f * c2.x + 0.125f * p2.x,
+            y = 0.125f * p1.y + 0.375f * c1.y + 0.375f * c2.y + 0.125f * p2.y,
+        )
+        return LinkGeometry(
+            points = sampled,
+            control1 = c1,
+            control2 = c2,
+            isCurved = true,
+            midpoint = mid,
+        )
+    }
+    val pts = buildOrthogonalWaypoints(p1, fp, p2, tp)
+    return LinkGeometry(
+        points = pts,
+        isCurved = false,
+        midpoint = polylineMidpoint(pts),
+    )
+}
+
+internal fun buildRoundedLinkPath(ptsPx: List<Offset>, radiusPx: Float): Path {
+    val path = Path()
+    if (ptsPx.isEmpty()) return path
+    path.moveTo(ptsPx[0].x, ptsPx[0].y)
+    if (ptsPx.size == 2) {
+        path.lineTo(ptsPx[1].x, ptsPx[1].y)
+        return path
+    }
+    for (i in 1 until ptsPx.size - 1) {
+        val prev = ptsPx[i - 1]
+        val curr = ptsPx[i]
+        val next = ptsPx[i + 1]
+        val v1x = curr.x - prev.x
+        val v1y = curr.y - prev.y
+        val v2x = next.x - curr.x
+        val v2y = next.y - curr.y
+        val len1 = hypot(v1x, v1y)
+        val len2 = hypot(v2x, v2y)
+        if (len1 >= 0.5f && len2 >= 0.5f) {
+            val r = min(radiusPx, min(len1 / 2f, len2 / 2f))
+            val beforeX = curr.x - (v1x / len1) * r
+            val beforeY = curr.y - (v1y / len1) * r
+            val afterX = curr.x + (v2x / len2) * r
+            val afterY = curr.y + (v2y / len2) * r
+            path.lineTo(beforeX, beforeY)
+            path.quadraticBezierTo(curr.x, curr.y, afterX, afterY)
+        } else {
+            path.lineTo(curr.x, curr.y)
+        }
+    }
+    val last = ptsPx.last()
+    path.lineTo(last.x, last.y)
+    return path
 }
 
 internal fun polylineMidpoint(pts: List<Offset>): Offset {
@@ -1504,6 +840,9 @@ internal fun TopologyListView(
     onEditNode: (TopologyNode) -> Unit,
     onEditLink: (TopologyLink) -> Unit,
     onEditGroup: (TopologyGroup) -> Unit,
+    onAddDevice: () -> Unit = {},
+    onAddLink: () -> Unit = {},
+    onAddGroup: () -> Unit = {},
 ) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current.density
@@ -1531,52 +870,216 @@ internal fun TopologyListView(
         ) {
             when (listTab) {
                 "nodes" -> {
-                    items(nodes, key = { it.id }) { n ->
-                        val nColor = parseHexColor(n.color, colors.accent)
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.card),
-                            color = colors.bgSurface,
-                            border = BorderStroke(1.dp, colors.borderSubtle),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(RunNoteRadii.card))
-                                .clickable { onEditNode(n) },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    if (nodes.isEmpty()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgSurface,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .background(nColor.copy(alpha = 0.12f), RoundedCornerShape(RunNoteRadii.xs)),
-                                    contentAlignment = Alignment.Center,
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Canvas(modifier = Modifier.size(20.dp)) {
-                                        drawDeviceVectorIcon(
-                                            deviceType = n.deviceType,
-                                            center = Offset(size.width / 2f, size.height / 2f),
-                                            sizePx = size.minDimension * 0.8f,
-                                            color = nColor,
-                                            strokeW = 1.6f * density,
+                                    Text("暂无设备", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                                    OutlinedButton(onClick = onAddDevice) {
+                                        Text("添加设备")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        items(nodes, key = { it.id }) { n ->
+                            val nColor = parseHexColor(n.color, colors.accent)
+                            val probe = liveLatencies[n.ip.trim()]
+                            val services = probe?.openPorts?.let { LanScanner.mapPortsToServices(it) }.orEmpty()
+                            val portSummary = when {
+                                services.isNotEmpty() -> services.take(4).joinToString(" · ")
+                                probe != null && probe.openPorts.isNotEmpty() -> "端口 ${probe.openPorts.take(4).joinToString(", ")}"
+                                else -> null
+                            }
+                            val extraLine = listOfNotNull(
+                                n.mac.takeIf { it.isNotBlank() },
+                                portSummary,
+                                n.notes.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgSurface,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(RunNoteRadii.card))
+                                    .clickable { onEditNode(n) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .background(nColor.copy(alpha = 0.12f), RoundedCornerShape(RunNoteRadii.xs)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Canvas(modifier = Modifier.size(20.dp)) {
+                                            drawDeviceVectorIcon(
+                                                deviceType = n.deviceType,
+                                                center = Offset(size.width / 2f, size.height / 2f),
+                                                sizePx = size.minDimension * 0.8f,
+                                                color = nColor,
+                                                strokeW = 1.6f * density,
+                                            )
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = n.name.ifBlank { deviceTypeLabel(n.deviceType) },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val sub = listOfNotNull(
+                                            deviceTypeLabel(n.deviceType),
+                                            n.ip.takeIf { it.isNotBlank() },
+                                            n.role.takeIf { it.isNotBlank() },
+                                        ).joinToString(" · ")
+                                        if (sub.isNotBlank()) {
+                                            Text(
+                                                text = sub,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (extraLine.isNotEmpty()) {
+                                            Text(
+                                                text = extraLine,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (probe != null) {
+                                        Text(
+                                            text = if (probe.online) "${probe.latencyMs}ms" else "离线",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (probe.online) colors.success else colors.danger,
+                                        )
+                                    }
+                                    if (n.status != "none") {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .background(
+                                                    color = when (n.status) {
+                                                        "warn" -> colors.amber
+                                                        "offline" -> colors.danger
+                                                        else -> colors.success
+                                                    },
+                                                    shape = CircleShape,
+                                                ),
                                         )
                                     }
                                 }
-                                Column(modifier = Modifier.weight(1f)) {
+                            }
+                        }
+                    }
+                }
+                "links" -> {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                enabled = nodes.size >= 2,
+                                onClick = onAddLink,
+                            ) {
+                                Text("新建连线")
+                            }
+                        }
+                    }
+                    if (links.isEmpty()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgSurface,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
                                     Text(
-                                        text = n.name.ifBlank { deviceTypeLabel(n.deviceType) },
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                        text = if (nodes.size >= 2) "暂无连线" else "至少 2 台设备可新建连线",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.textSecondary,
                                     )
-                                    val sub = listOf(deviceTypeLabel(n.deviceType), n.ip, n.role)
-                                        .filter { it.isNotBlank() }
-                                        .joinToString(" · ")
-                                    if (sub.isNotBlank()) {
+                                }
+                            }
+                        }
+                    } else {
+                        items(links, key = { it.id }) { l ->
+                            val fromName = nodes.firstOrNull { it.id == l.from }?.name ?: l.from
+                            val toName = nodes.firstOrNull { it.id == l.to }?.name ?: l.to
+                            val lColor = parseHexColor(l.color, colors.accent)
+                            val styleLabel = when (l.style) {
+                                "straight" -> "直线"
+                                "curved" -> "曲线"
+                                else -> "折线"
+                            }
+                            val portHint = if (l.fromPort != "auto" || l.toPort != "auto") {
+                                "${portLabel(l.fromPort)}→${portLabel(l.toPort)}"
+                            } else {
+                                null
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgSurface,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(RunNoteRadii.card))
+                                    .clickable { onEditLink(l) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .background(lColor, CircleShape),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = sub,
+                                            text = "$fromName → $toName",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val meta = listOfNotNull(
+                                            l.label.takeIf { it.isNotBlank() },
+                                            l.bandwidth.takeIf { it.isNotBlank() },
+                                            l.vlan.takeIf { it.isNotBlank() }?.let { "VLAN $it" },
+                                            styleLabel,
+                                            portHint,
+                                        ).joinToString(" · ")
+                                        Text(
+                                            text = meta,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = colors.textSecondary,
                                             maxLines = 1,
@@ -1584,116 +1087,77 @@ internal fun TopologyListView(
                                         )
                                     }
                                 }
-                                val probe = liveLatencies[n.ip.trim()]
-                                if (probe != null) {
-                                    Text(
-                                        text = if (probe.online) "${probe.latencyMs}ms" else "离线",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (probe.online) colors.success else colors.danger,
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .background(
-                                            color = when (n.status) {
-                                                "warn" -> colors.amber
-                                                "offline" -> colors.danger
-                                                else -> colors.success
-                                            },
-                                            shape = CircleShape,
-                                        ),
-                                )
-                            }
-                        }
-                    }
-                }
-                "links" -> {
-                    items(links, key = { it.id }) { l ->
-                        val fromName = nodes.firstOrNull { it.id == l.from }?.name ?: l.from
-                        val toName = nodes.firstOrNull { it.id == l.to }?.name ?: l.to
-                        val lColor = parseHexColor(l.color, colors.accent)
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.card),
-                            color = colors.bgSurface,
-                            border = BorderStroke(1.dp, colors.borderSubtle),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(RunNoteRadii.card))
-                                .clickable { onEditLink(l) },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .background(lColor, CircleShape),
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "$fromName ↔ $toName",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val meta = listOfNotNull(
-                                        l.label,
-                                        l.bandwidth,
-                                        l.vlan.takeIf { it.isNotBlank() }?.let { "VLAN $it" },
-                                        if (l.style == "straight") "直线" else "折线",
-                                    ).filter { it.isNotBlank() }.joinToString(" · ")
-                                    Text(
-                                        text = meta,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
                             }
                         }
                     }
                 }
                 else -> {
-                    items(groups, key = { it.id }) { g ->
-                        val gColor = parseHexColor(g.color, colors.accent)
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.card),
-                            color = colors.bgSurface,
-                            border = BorderStroke(1.dp, colors.borderSubtle),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(RunNoteRadii.card))
-                                .clickable { onEditGroup(g) },
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            OutlinedButton(onClick = onAddGroup) {
+                                Text("新建分组")
+                            }
+                        }
+                    }
+                    if (groups.isEmpty()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgSurface,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(10.dp)
-                                        .background(gColor, CircleShape),
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = g.title.ifBlank { "未命名分组" },
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.textPrimary,
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("暂无分组", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                                }
+                            }
+                        }
+                    } else {
+                        items(groups, key = { it.id }) { g ->
+                            val gColor = parseHexColor(g.color, colors.accent)
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgSurface,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(RunNoteRadii.card))
+                                    .clickable { onEditGroup(g) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .background(gColor, CircleShape),
                                     )
-                                    val sub = listOf(g.subnet, "${g.w.toInt()}×${g.h.toInt()}")
-                                        .filter { it.isNotBlank() }
-                                        .joinToString(" · ")
-                                    Text(
-                                        text = sub,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textSecondary,
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = g.title.ifBlank { "未命名分组" },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.textPrimary,
+                                        )
+                                        val sub = listOfNotNull(
+                                            g.subnet.takeIf { it.isNotBlank() },
+                                            "${g.w.toInt()}×${g.h.toInt()}",
+                                        ).joinToString(" · ")
+                                        Text(
+                                            text = sub,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1706,7 +1170,7 @@ internal fun TopologyListView(
 }
 
 internal fun hierarchyTier(deviceType: String): Int = when (deviceType) {
-    "cloud" -> 0
+    "cloud", "modem" -> 0
     "firewall", "router" -> 1
     "switch", "ap" -> 2
     else -> 3
