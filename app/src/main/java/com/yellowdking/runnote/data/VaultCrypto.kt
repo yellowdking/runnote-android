@@ -130,11 +130,13 @@ object VaultCrypto {
         val dek = try {
             val nonce = b64Decode(wrapped.nonce)
             val ct = b64Decode(wrapped.ciphertext)
-            if (nonce.size != NONCE_BYTES) {
-                throw VaultAuthException("密码不正确")
+            if (nonce.size != NONCE_BYTES || ct.size < GCM_TAG_BITS / 8) {
+                throw VaultCorruptionException("无效的密钥封装参数")
             }
             val aad = wrapAad(vaultId, authMode, version)
             aesGcmDecrypt(ct, kek, nonce, aad)
+        } catch (e: VaultCorruptionException) {
+            throw e
         } catch (e: VaultAuthException) {
             throw e
         } catch (e: Exception) {
@@ -238,23 +240,27 @@ object VaultCrypto {
                     // Best-effort sync on filesystems where fd.sync is unsupported
                 }
             }
-            try {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: Exception) {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
+            atomicMove(tmp, target)
         } catch (e: Exception) {
             tmp.delete()
             throw e
+        }
+    }
+
+    internal fun atomicMove(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Exception) {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
         }
     }
 

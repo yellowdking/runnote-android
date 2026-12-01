@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RunNote" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#161A18</item>
+        <item name="android:colorBackground">#161A18</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

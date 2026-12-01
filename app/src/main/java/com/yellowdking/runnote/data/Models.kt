@@ -82,6 +82,7 @@ data class SyncMeta(
     val lastModifiedBy: String = "",
     val ocrAssetIds: List<String> = emptyList(),
     val peers: Map<String, SyncPeerInfo> = emptyMap(),
+    val ocrText: String = "",
 )
 
 @Serializable
@@ -217,6 +218,7 @@ data class MindMapNode(
     val color: String = "#4B8B78",
     val collapsed: Boolean = false,
     val order: Int = 0,
+    val notes: String = "",
 )
 
 @Serializable
@@ -424,6 +426,7 @@ fun normalizeSyncMeta(raw: SyncMeta?, note: Note): SyncMeta {
         lastModifiedBy = src.lastModifiedBy,
         ocrAssetIds = dedupAssets,
         peers = cleanPeers,
+        ocrText = src.ocrText.take(4000),
     )
 }
 
@@ -461,6 +464,7 @@ private val HTML_TAG_REGEX = Regex("<[^>]+>")
 private val WS_REGEX = Regex("\\s+")
 internal val ASSET_ID_REGEX = Regex("^[a-f0-9]{64}$")
 internal val SAFE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,96}$")
+private val TEXT_ASSET_REF_REGEX = Regex("""(?:data-asset-id=["']|asset://)([a-f0-9]{64})""", RegexOption.IGNORE_CASE)
 private val MD_ASSET_IMG_REGEX = Regex("^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
 private val MD_HEADING_REGEX = Regex("^(#{1,3})\\s+(.*)$")
 private val MD_CHECKLIST_REGEX = Regex("^[-*]\\s+\\[([ xX])\\]\\s*(.*)$")
@@ -633,11 +637,17 @@ fun htmlToMarkdown(htmlText: String): String {
     for (lvl in 1..3) {
         val prefix = "#".repeat(lvl)
         s = Regex("<h$lvl[^>]*>(.*?)</h$lvl>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .replace(s) { m -> "\n$prefix ${stripHtml(m.groupValues[1])}\n" }
+            .replace(s) { m -> "\n$prefix ${inlineHtmlToMd(m.groupValues[1]).replace(WS_REGEX, " ").trim()}\n" }
     }
 
     s = Regex("<blockquote[^>]*>(.*?)</blockquote>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        .replace(s) { m -> "\n> ${stripHtml(m.groupValues[1])}\n" }
+        .replace(s) { m ->
+            val withBreaks = Regex("(?:</p>|<div>|</div>|<br\\s*/?>)", RegexOption.IGNORE_CASE)
+                .replace(m.groupValues[1], "\n")
+            val inner = inlineHtmlToMd(withBreaks)
+            val quoted = inner.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n") { "> $it" }
+            if (quoted.isEmpty()) "\n" else "\n$quoted\n"
+        }
 
     s = Regex("""<li[^>]*data-checked=["']true["'][^>]*>(.*?)</li>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s) { m -> "\n- [x] ${inlineHtmlToMd(m.groupValues[1])}" }
@@ -674,6 +684,20 @@ fun htmlToMarkdown(htmlText: String): String {
     return cleaned.joinToString("\n").trim()
 }
 
+private fun extractSketchShapeTexts(shapes: JsonArray?): List<String> =
+    shapes?.mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        val shapeType = (
+            obj["type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: obj["kind"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            )?.trim()?.lowercase()
+        if (shapeType == "text") {
+            obj["text"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+    }.orEmpty()
+
 fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
     val content = note.content
     val parts = mutableListOf<String>()
@@ -685,19 +709,36 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
             val mdStr = content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val plain = stripHtml(htmlStr).ifBlank { mdStr.trim() }
             if (plain.isNotEmpty()) parts.add(plain)
-            (content["embeds"] as? JsonArray)?.forEach { item ->
+            val embeds = content["embeds"] as? JsonArray
+            embeds?.forEach { item ->
                 val title = (item as? JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull
                 if (!title.isNullOrBlank()) parts.add(title)
             }
-            excerpt = plain.take(96)
+            val assetImgCount = TEXT_ASSET_REF_REGEX
+                .findAll("$htmlStr\n$mdStr")
+                .map { it.groupValues[1].lowercase() }
+                .distinct()
+                .count()
+            val imgCount = maxOf(assetImgCount, embeds?.size ?: 0)
+            excerpt = when {
+                plain.isNotEmpty() -> plain.take(96)
+                imgCount > 0 -> "[图片 · ${imgCount}张]"
+                else -> ""
+            }
         }
         "mindmap" -> {
             val nodesObj = content["nodes"] as? JsonObject
-            val labels = nodesObj?.values
-                ?.mapNotNull { (it as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull?.trim() }
-                ?.filter { it.isNotEmpty() }
-                .orEmpty()
+            val labels = mutableListOf<String>()
+            val nodeNotes = mutableListOf<String>()
+            nodesObj?.values?.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val memo = obj["notes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (text.isNotEmpty()) labels.add(text)
+                if (memo.isNotEmpty()) nodeNotes.add(memo)
+            }
             parts.addAll(labels)
+            parts.addAll(nodeNotes)
             excerpt = labels.take(5).joinToString(" · ").take(96)
         }
         "topology" -> {
@@ -734,12 +775,7 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
         "sketch" -> {
             val shapes = content["shapes"] as? JsonArray
             val strokes = content["strokes"] as? JsonArray
-            val texts = shapes?.mapNotNull { el ->
-                val obj = el as? JsonObject ?: return@mapNotNull null
-                if (obj["kind"]?.jsonPrimitive?.contentOrNull == "text") {
-                    obj["text"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                } else null
-            }.orEmpty()
+            val texts = extractSketchShapeTexts(shapes)
             parts.addAll(texts)
             excerpt = if (texts.isNotEmpty()) {
                 texts.take(4).joinToString(" · ").take(96)
@@ -782,8 +818,189 @@ fun makeNoteSummary(
         autoPush = autoPush,
         excerpt = excerpt,
         searchText = searchText,
-        ocrText = prevOcrText.take(4000),
+        ocrText = prevOcrText.ifEmpty { normSync.ocrText }.take(4000),
     )
+}
+
+fun exportNoteAsMarkdown(note: Note): String {
+    val sb = StringBuilder()
+    val title = note.title.ifBlank { "未命名笔记" }
+    sb.append("# ").append(title).append("\n")
+    if (note.tags.isNotEmpty()) {
+        sb.append("\n标签：").append(note.tags.joinToString(" ") { "#$it" }).append("\n")
+    }
+
+    val content = note.content
+    when (note.type) {
+        "text" -> {
+            val htmlStr = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val mdStr = content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val body = htmlToMarkdown(htmlStr).ifBlank { mdStr.trim() }
+            if (body.isNotBlank()) {
+                sb.append("\n").append(body).append("\n")
+            }
+        }
+        "mindmap" -> {
+            val nodesObj = content["nodes"] as? JsonObject
+            if (nodesObj.isNullOrEmpty()) {
+                sb.append("\n> 空白思维导图\n")
+            } else {
+                val rootId = content["rootId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val nodeMap = LinkedHashMap<String, JsonObject>()
+                for ((k, v) in nodesObj) {
+                    val obj = v as? JsonObject ?: continue
+                    val nid = obj["id"]?.jsonPrimitive?.contentOrNull?.ifBlank { k } ?: k
+                    nodeMap[nid] = obj
+                }
+                val childrenByParent = LinkedHashMap<String, MutableList<Pair<String, JsonObject>>>()
+                for ((nid, obj) in nodeMap) {
+                    val pid = obj["parentId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    childrenByParent.getOrPut(pid) { mutableListOf() }.add(nid to obj)
+                }
+                for (list in childrenByParent.values) {
+                    list.sortWith(
+                        compareBy<Pair<String, JsonObject>> {
+                            it.second["order"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull() ?: 0.0
+                        }.thenBy { it.first }
+                    )
+                }
+                val visited = HashSet<String>()
+                sb.append("\n")
+                fun emitNode(nid: String, depth: Int) {
+                    if (!visited.add(nid)) return
+                    val obj = nodeMap[nid] ?: return
+                    val text = obj["text"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { "未命名节点" } ?: "未命名节点"
+                    val memo = obj["notes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (depth == 0) {
+                        sb.append("## ").append(text).append("\n")
+                        if (memo.isNotEmpty()) {
+                            for (line in memo.lines()) {
+                                if (line.isNotBlank()) sb.append("> ").append(line.trim()).append("\n")
+                            }
+                        }
+                    } else {
+                        val indent = "  ".repeat((depth - 1).coerceAtLeast(0))
+                        sb.append(indent).append("- ").append(text).append("\n")
+                        if (memo.isNotEmpty()) {
+                            for (line in memo.lines()) {
+                                if (line.isNotBlank()) sb.append(indent).append("  > ").append(line.trim()).append("\n")
+                            }
+                        }
+                    }
+                    val children = childrenByParent[nid].orEmpty()
+                    for ((cid, _) in children) {
+                        emitNode(cid, depth + 1)
+                    }
+                }
+                if (rootId.isNotEmpty() && rootId in nodeMap) {
+                    emitNode(rootId, 0)
+                }
+                for (nid in nodeMap.keys) {
+                    if (nid !in visited) {
+                        val pid = nodeMap[nid]?.get("parentId")?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (pid.isEmpty() || pid !in nodeMap) {
+                            emitNode(nid, if (rootId.isEmpty()) 0 else 1)
+                        }
+                    }
+                }
+                for (nid in nodeMap.keys) {
+                    if (nid !in visited) {
+                        emitNode(nid, 1)
+                    }
+                }
+            }
+        }
+        "topology" -> {
+            val groups = content["groups"] as? JsonArray
+            val nodes = content["nodes"] as? JsonArray
+            val links = content["links"] as? JsonArray
+            val nodeNames = LinkedHashMap<String, String>()
+            if ((groups?.size ?: 0) == 0 && (nodes?.size ?: 0) == 0 && (links?.size ?: 0) == 0) {
+                sb.append("\n> 空白网络拓扑\n")
+            } else {
+                if (!groups.isNullOrEmpty()) {
+                    sb.append("\n## 分组\n\n")
+                    for (g in groups) {
+                        val obj = g as? JsonObject ?: continue
+                        val gTitle = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { "未命名分组" } ?: "未命名分组"
+                        val subnet = obj["subnet"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        sb.append("- **").append(gTitle).append("**")
+                        if (subnet.isNotEmpty()) sb.append(" (`").append(subnet).append("`)")
+                        sb.append("\n")
+                    }
+                }
+                if (!nodes.isNullOrEmpty()) {
+                    sb.append("\n## 设备节点\n\n")
+                    for (n in nodes) {
+                        val obj = n as? JsonObject ?: continue
+                        val nid = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { "未命名设备" } ?: "未命名设备"
+                        if (nid.isNotEmpty()) nodeNames[nid] = name
+                        val dtype = obj["deviceType"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val ip = obj["ip"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val mac = obj["mac"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val role = obj["role"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val status = obj["status"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val memo = obj["notes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val meta = listOfNotNull(
+                            dtype.takeIf { it.isNotEmpty() }?.let { "类型: $it" },
+                            ip.takeIf { it.isNotEmpty() }?.let { "IP: $it" },
+                            mac.takeIf { it.isNotEmpty() }?.let { "MAC: $it" },
+                            role.takeIf { it.isNotEmpty() }?.let { "角色: $it" },
+                            status.takeIf { it.isNotEmpty() }?.let { "状态: $it" },
+                        )
+                        sb.append("- **").append(name).append("**")
+                        if (meta.isNotEmpty()) sb.append(" — ").append(meta.joinToString(" · "))
+                        sb.append("\n")
+                        if (memo.isNotEmpty()) {
+                            sb.append("  > ").append(memo.replace("\n", " ")).append("\n")
+                        }
+                    }
+                }
+                if (!links.isNullOrEmpty()) {
+                    sb.append("\n## 连接关系\n\n")
+                    for (l in links) {
+                        val obj = l as? JsonObject ?: continue
+                        val fromId = obj["from"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val toId = obj["to"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val fromName = nodeNames[fromId] ?: fromId.ifEmpty { "?" }
+                        val toName = nodeNames[toId] ?: toId.ifEmpty { "?" }
+                        val bw = obj["bandwidth"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val vlan = obj["vlan"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val label = obj["label"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val extras = listOfNotNull(
+                            bw.takeIf { it.isNotEmpty() },
+                            vlan.takeIf { it.isNotEmpty() }?.let { "VLAN $it" },
+                            label.takeIf { it.isNotEmpty() },
+                        )
+                        sb.append("- ").append(fromName).append(" -> ").append(toName)
+                        if (extras.isNotEmpty()) sb.append(" (").append(extras.joinToString(" · ")).append(")")
+                        sb.append("\n")
+                    }
+                }
+            }
+        }
+        "sketch" -> {
+            val strokes = content["strokes"] as? JsonArray
+            val shapes = content["shapes"] as? JsonArray
+            val sc = strokes?.size ?: 0
+            val shc = shapes?.size ?: 0
+            val texts = extractSketchShapeTexts(shapes)
+            sb.append("\n")
+            if (sc == 0 && shc == 0) {
+                sb.append("> 空白涂鸦画板\n")
+            } else {
+                sb.append("- 画布元素：").append(sc).append(" 笔手绘 · ").append(shc).append(" 个图形\n")
+                for (t in texts) {
+                    sb.append("- ").append(t).append("\n")
+                }
+            }
+        }
+        else -> {
+            sb.append("\n").append(note.content.toString()).append("\n")
+        }
+    }
+    return sb.toString().trimEnd() + "\n"
 }
 
 fun buildSeedNotes(): List<Note> {
