@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.data
 
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -374,5 +375,258 @@ class VaultCryptoAndManagerTest {
         assertEquals("local", stReopen.authMode)
         assertEquals(0, vm2.getConfig().idleLockMin)
         assertEquals("免密笔记", vm2.getNote(kept.id).title)
+    }
+
+    @Test
+    fun notebookCrudResetsNotesAndEmptyTrashAutoPrunesAssets() {
+        val dir = File(tmpDir.root, "vault_nb_trash")
+        val vm = newVault(dir)
+        vm.initVault(mode = "local")
+
+        val nb = vm.addNotebook("项目归档", "#4E7FA8")
+        assertTrue(vm.getConfig().notebooks.any { it.id == nb.id && it.name == "项目归档" })
+
+        val renamedList = vm.renameNotebook(nb.id, "工作归档", "#C88A52")
+        val renamed = renamedList.first { it.id == nb.id }
+        assertEquals("工作归档", renamed.name)
+        assertEquals("#C88A52", renamed.color)
+
+        val (aidImg, _) = vm.saveAsset(byteArrayOf(1, 2, 3, 4), "image/png")
+        val (aidOcr, _) = vm.saveAsset(byteArrayOf(5, 6, 7, 8), "image/jpeg")
+        val (aidTrash, _) = vm.saveAsset(byteArrayOf(9, 10, 11, 12), "image/png")
+
+        val liveImgNote = vm.createNote(
+            type = "text",
+            title = "纯图笔记",
+            notebookId = nb.id,
+            content = buildJsonObject {
+                put("html", """<figure data-asset-id="$aidImg"><img data-asset-id="$aidImg" /></figure>""")
+                put("markdown", "")
+                put("embeds", buildJsonArray {})
+            },
+        )
+        assertEquals("[图片 · 1张]", vm.listNotes().first { it.id == liveImgNote.id }.excerpt)
+
+        val ocrProtectedNote = vm.createNote(type = "text", title = "OCR 保护资源", notebookId = nb.id)
+        vm.recordNoteOcrAsset(ocrProtectedNote.id, aidOcr)
+
+        val trashNote = vm.createNote(
+            type = "text",
+            title = "待清空笔记",
+            notebookId = nb.id,
+            content = buildJsonObject {
+                put("html", """<p><img data-asset-id="$aidTrash" /></p>""")
+                put("markdown", "![img](asset://$aidTrash)")
+                put("embeds", buildJsonArray {})
+            },
+        )
+        vm.deleteNote(trashNote.id, permanent = false)
+        assertEquals(1, vm.listNotes(trashed = true).size)
+
+        // emptyTrash deletes trashed note AND prunes aidTrash while protecting aidImg & aidOcr
+        assertEquals(1, vm.emptyTrash())
+        assertTrue(vm.listNotes(trashed = true).isEmpty())
+        assertTrue(File(vm.assetsDir, "$aidImg.rna").isFile)
+        assertTrue(File(vm.assetsDir, "$aidOcr.rna").isFile)
+        assertFalse(File(vm.assetsDir, "$aidTrash.rna").isFile)
+
+        // deleteNotebook clears notebookId in both index and encrypted .rn file
+        val afterDelete = vm.deleteNotebook(nb.id)
+        assertFalse(afterDelete.any { it.id == nb.id })
+        assertNull(vm.listNotes().first { it.id == liveImgNote.id }.notebookId)
+        assertNull(vm.getNote(liveImgNote.id).notebookId)
+
+        // deleteNote(permanent = true) automatically prunes unreferenced aidImg
+        vm.deleteNote(liveImgNote.id, permanent = true)
+        assertFalse(File(vm.assetsDir, "$aidImg.rna").isFile)
+        assertTrue(File(vm.assetsDir, "$aidOcr.rna").isFile)
+    }
+
+    @Test
+    fun moveNoteOrderHandlesTiedOrdersPinnedBoundaryAndAutoPush() {
+        val dir = File(tmpDir.root, "vault_order_push")
+        val vm = newVault(dir)
+        vm.initVault(mode = "local")
+
+        val pinned = vm.createNote(type = "text", title = "置顶笔记")
+        vm.saveNote(pinned.copy(pinned = true), skipAutoHistory = true)
+
+        val n1 = vm.createNote(type = "text", title = "排序A")
+        val n2 = vm.createNote(type = "text", title = "排序B")
+        vm.saveNote(n1.copy(sortOrder = 0.0), skipAutoHistory = true)
+        vm.saveNote(n2.copy(sortOrder = 0.0), skipAutoHistory = true)
+
+        val unpinnedBefore = vm.listNotes().filter { !it.pinned }
+        val firstId = unpinnedBefore[0].id
+        val secondId = unpinnedBefore[1].id
+
+        // Moving first unpinned note down swaps it past second even when sortOrder was tied at 0.0
+        val afterDown = vm.moveNoteOrder(firstId, direction = 1).filter { !it.pinned }
+        assertEquals(secondId, afterDown[0].id)
+        assertEquals(firstId, afterDown[1].id)
+        assertTrue(afterDown[0].sortOrder < afterDown[1].sortOrder)
+
+        // Moving pinned note cannot cross into unpinned group
+        val afterPinMove = vm.moveNoteOrder(pinned.id, direction = 1)
+        assertEquals(pinned.id, afterPinMove.first().id)
+
+        // setNoteAutoPush toggles per-peer autoPush and updates summary
+        val pushed = vm.setNoteAutoPush(n1.id, "win-peer-1", true)
+        assertTrue(pushed.autoPush)
+        assertTrue(vm.getNote(n1.id).syncMeta.peers["win-peer-1"]?.autoPush == true)
+        val unpushed = vm.setNoteAutoPush(n1.id, "win-peer-1", false)
+        assertFalse(unpushed.autoPush)
+        assertFalse(vm.getNote(n1.id).syncMeta.peers["win-peer-1"]?.autoPush == true)
+    }
+
+    @Test
+    fun mindMapNotesMarkdownExportAndCorruptionRecovery() {
+        val aid = "abcdef0123456789".repeat(4)
+        val imgOnlyNote = Note(
+            id = "img-only",
+            type = "text",
+            title = "双图",
+            content = buildJsonObject {
+                put("html", """<figure data-asset-id="$aid"><img data-asset-id="$aid" /></figure>""")
+                put("markdown", "![second](asset://${"1234567890abcdef".repeat(4)})")
+                put("embeds", buildJsonArray {})
+            },
+        )
+        assertEquals("[图片 · 2张]", extractSearchAndExcerpt(imgOnlyNote).second)
+
+        val mindNote = Note(
+            id = "mm-1",
+            type = "mindmap",
+            title = "架构导图",
+            tags = listOf("设计"),
+            content = buildJsonObject {
+                put("rootId", "root")
+                put("nodes", buildJsonObject {
+                    put("root", buildJsonObject {
+                        put("id", "root"); put("parentId", JsonNull)
+                        put("text", "核心架构"); put("order", 0); put("notes", "根节点备注")
+                    })
+                    put("c1", buildJsonObject {
+                        put("id", "c1"); put("parentId", "root")
+                        put("text", "加密存储"); put("order", 0); put("notes", "PBKDF2_AES_GCM_DETAILS")
+                    })
+                })
+            },
+        )
+        val (mmSearch, _) = extractSearchAndExcerpt(mindNote)
+        assertTrue(mmSearch.contains("PBKDF2_AES_GCM_DETAILS"))
+        val mmMd = exportNoteAsMarkdown(mindNote)
+        assertTrue(mmMd.contains("# 架构导图"))
+        assertTrue(mmMd.contains("## 核心架构"))
+        assertTrue(mmMd.contains("- 加密存储"))
+        assertTrue(mmMd.contains("> PBKDF2_AES_GCM_DETAILS"))
+
+        val topoNote = Note(
+            id = "topo-1",
+            type = "topology",
+            title = "家庭网络",
+            content = buildJsonObject {
+                put("groups", buildJsonArray {
+                    add(buildJsonObject { put("id", "g1"); put("title", "核心区"); put("subnet", "192.168.1.0/24") })
+                })
+                put("nodes", buildJsonArray {
+                    add(buildJsonObject { put("id", "r1"); put("name", "主路由"); put("ip", "192.168.1.1") })
+                    add(buildJsonObject { put("id", "s1"); put("name", "NAS"); put("ip", "192.168.1.10") })
+                })
+                put("links", buildJsonArray {
+                    add(buildJsonObject { put("id", "l1"); put("from", "r1"); put("to", "s1"); put("bandwidth", "2.5G") })
+                })
+            },
+        )
+        val topoMd = exportNoteAsMarkdown(topoNote)
+        assertTrue(topoMd.contains("## 设备节点"))
+        assertTrue(topoMd.contains("主路由 -> NAS (2.5G)"))
+
+        val sketchMd = exportNoteAsMarkdown(buildSeedNotes().first { it.type == "sketch" })
+        assertTrue(sketchMd.contains("随手涂鸦"))
+
+        // Sketch shapes support both "type" (mobile editor) and "kind" (desktop) for search & Markdown export
+        val dualShapeSketch = Note(
+            id = "sketch-dual",
+            type = "sketch",
+            title = "架构草图",
+            content = buildJsonObject {
+                put("strokes", buildJsonArray {})
+                put("shapes", buildJsonArray {
+                    add(buildJsonObject { put("id", "s1"); put("type", "text"); put("text", "手机端标注_ALPHA") })
+                    add(buildJsonObject { put("id", "s2"); put("kind", "text"); put("text", "桌面端标注_BETA") })
+                    add(buildJsonObject { put("id", "s3"); put("type", "rect"); put("kind", "rect") })
+                })
+            },
+        )
+        val (sketchSearch, sketchExcerpt) = extractSearchAndExcerpt(dualShapeSketch)
+        assertTrue(sketchSearch.contains("手机端标注_ALPHA"))
+        assertTrue(sketchSearch.contains("桌面端标注_BETA"))
+        assertEquals("手机端标注_ALPHA · 桌面端标注_BETA", sketchExcerpt)
+        val dualSketchMd = exportNoteAsMarkdown(dualShapeSketch)
+        assertTrue(dualSketchMd.contains("- 手机端标注_ALPHA"))
+        assertTrue(dualSketchMd.contains("- 桌面端标注_BETA"))
+
+        // htmlToMarkdown preserves inline bold/italic/code/highlight inside h1..h3 and blockquote
+        val richMdInput = "# **总览** `v2`\n\n## *子标题* ==重点==\n\n> **提示**：请检查 `token` 与 ==签名=="
+        val richHtml = markdownToHtml(richMdInput)
+        val roundtripMd = htmlToMarkdown(richHtml)
+        assertEquals(richMdInput, roundtripMd)
+
+        // Corrupt WrappedDek propagates VaultCorruptionException instead of VaultAuthException
+        val badWrap = WrappedDek(nonce = "!!!not-base64!!!", ciphertext = "AAAA")
+        try {
+            VaultCrypto.unwrapDek(badWrap, ByteArray(32), vaultId = "v1", authMode = "password")
+            fail("Expected VaultCorruptionException")
+        } catch (_: VaultCorruptionException) {
+            // expected
+        }
+
+        // Index rebuild recovers ocrText; corrupt config.enc saves .corrupt.<ts>; Case 4 conflict preserves OCR
+        val dir = File(tmpDir.root, "vault_recover")
+        val vm = newVault(dir)
+        vm.initVault(mode = "password", password = "Recover#1")
+        val note = vm.createNote(type = "text", title = "OCR 恢复测试")
+        vm.updateNoteOcrText(note.id, "OCR_REBUILD_TOKEN_777", append = false)
+        vm.lock()
+
+        vm.indexFile.writeBytes("corrupt-index".toByteArray())
+        vm.configFile.writeBytes("corrupt-config".toByteArray())
+
+        val vmReopen = newVault(dir)
+        vmReopen.unlock("Recover#1")
+        assertEquals("OCR_REBUILD_TOKEN_777", vmReopen.getNoteOcrText(note.id))
+        assertTrue(dir.listFiles()?.any { it.name.startsWith("config.enc.corrupt.") } == true)
+
+        // Case 4 incomingWinsMain preserves OCR text
+        val synced = Note(
+            id = "conflict-ocr-1",
+            type = "text",
+            title = "远端V1",
+            updatedAt = "2099-03-01T10:00:00Z",
+            content = buildJsonObject { put("html", "<p>V1</p>"); put("markdown", "V1"); put("embeds", buildJsonArray {}) },
+        )
+        val h1 = computeNoteContentHash(synced)
+        vmReopen.applyIncomingSyncNote(synced, senderId = "win-1", incomingRev = 1, incomingContentHash = h1)
+        val localUpdated = vmReopen.getNote("conflict-ocr-1").copy(
+            content = buildJsonObject { put("html", "<p>Local</p>"); put("markdown", "Local"); put("embeds", buildJsonArray {}) },
+        )
+        vmReopen.saveNote(localUpdated, skipAutoHistory = true)
+        vmReopen.updateNoteOcrText("conflict-ocr-1", "LOCAL_OCR_KEEP_999", append = false)
+
+        val remoteNewer = synced.copy(
+            updatedAt = "2099-03-01T12:00:00Z",
+            content = buildJsonObject { put("html", "<p>Remote</p>"); put("markdown", "Remote"); put("embeds", buildJsonArray {}) },
+        )
+        val res = vmReopen.applyIncomingSyncNote(
+            remoteNewer,
+            senderId = "win-1",
+            incomingRev = 2,
+            incomingContentHash = computeNoteContentHash(remoteNewer),
+            incomingBaseHash = "diverged-base",
+        )
+        assertEquals("conflict", res.action)
+        assertEquals("LOCAL_OCR_KEEP_999", res.summary.ocrText)
+        assertEquals("LOCAL_OCR_KEEP_999", res.conflictCopy?.ocrText)
     }
 }
