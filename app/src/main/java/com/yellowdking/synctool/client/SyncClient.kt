@@ -46,6 +46,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
+sealed class RoomJoinOutcome {
+    data class Paired(val card: DeviceCard) : RoomJoinOutcome()
+    data class Received(val parcel: ReceivedParcel) : RoomJoinOutcome()
+}
+
 /**
  * Canonical pure-JVM / Android-compatible `synctool-v1` SDK client.
  */
@@ -295,37 +300,119 @@ class SyncClient(
                 closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
                 throw SyncError(ErrorCode.ERR_INVALID_STATE, rawMessage = "room purpose is not pair")
             }
-            // ST-P0-1: runResponderHandshake enforces upfront non-null onSASConfirm before M2 and invokes onSASConfirm immediately after M4!
-            val sess = runResponderHandshake(joined, m1, oob, options.onSASDisplay, options.onSASConfirm)
-            var registeredTokenId = ""
-            var bindSucceeded = false
-            try {
-                // Wait for Initiator's encrypted pair_bind frame (after both sides confirmed SAS in mode=2)
-                val (peerMsg, nextSeq) = waitForPeerRoomMessage(sess.roomId, sess.token, "sender", sess.lastSeq)
-                sess.lastSeq = nextSeq
-                val peerBind = decodeAndOpenPeerPairBind(sess, peerMsg, fromInitiator = true)
-                // Validate peer DeviceCard signature before saving or registering deposit token
-                verifyPeerBindCardOnly(peerBind, sess.roomId, sess.token)
+            completeResponderBindJoined(st, joined, m1, oob, options)
+        } finally {
+            KeysAndAuth.zeroBytes(oob)
+        }
+    }
 
-                val localBind = buildLocalPairBind(st, options.label)
-                registeredTokenId = localBind.inboundTokenId
-                val card = verifyAndSavePeerBind(st, peerBind, localBind.inboundTokenId, localBind.inboundTokenHash)
+    private suspend fun completeResponderBindJoined(
+        st: InitializedState,
+        joined: RoomJoinResp,
+        m1: HsM1Wire,
+        oob: ByteArray,
+        options: PairOptions,
+    ): DeviceCard {
+        val sess = runResponderHandshake(joined, m1, oob, options.onSASDisplay, options.onSASConfirm)
+        var registeredTokenId = ""
+        var bindSucceeded = false
+        try {
+            val (peerMsg, nextSeq) = waitForPeerRoomMessage(sess.roomId, sess.token, "sender", sess.lastSeq)
+            sess.lastSeq = nextSeq
+            val peerBind = decodeAndOpenPeerPairBind(sess, peerMsg, fromInitiator = true)
+            verifyPeerBindCardOnly(peerBind, sess.roomId, sess.token)
 
-                val myJson = ManifestCodec.json.encodeToString(PairBindPayload.serializer(), localBind.payload)
-                    .toByteArray(StandardCharsets.UTF_8)
-                val ctB = Handshake.sealPairBind(sess.hs.sessionKey, sess.hs.prk, sess.hs.th, isInitiator = false, plaintext = myJson)
-                val frameB = ManifestCodec.json.encodeToString(
-                    PairBindWire.serializer(),
-                    PairBindWire(ct = KeysAndAuth.b64uEncode(ctB)),
-                ).toByteArray(StandardCharsets.UTF_8)
+            val localBind = buildLocalPairBind(st, options.label)
+            registeredTokenId = localBind.inboundTokenId
+            val card = verifyAndSavePeerBind(st, peerBind, localBind.inboundTokenId, localBind.inboundTokenHash)
 
-                postRoomMessage(sess.roomId, sess.token, "handshake", frameB)
-                bindSucceeded = true
-                card
-            } finally {
-                sess.hs.zero()
-                if (!bindSucceeded && registeredTokenId.isNotEmpty()) {
-                    deleteRelayDepositTokenBestEffort(st, registeredTokenId)
+            val myJson = ManifestCodec.json.encodeToString(PairBindPayload.serializer(), localBind.payload)
+                .toByteArray(StandardCharsets.UTF_8)
+            val ctB = Handshake.sealPairBind(sess.hs.sessionKey, sess.hs.prk, sess.hs.th, isInitiator = false, plaintext = myJson)
+            val frameB = ManifestCodec.json.encodeToString(
+                PairBindWire.serializer(),
+                PairBindWire(ct = KeysAndAuth.b64uEncode(ctB)),
+            ).toByteArray(StandardCharsets.UTF_8)
+
+            postRoomMessage(sess.roomId, sess.token, "handshake", frameB)
+            bindSucceeded = true
+            return card
+        } finally {
+            sess.hs.zero()
+            if (!bindSucceeded && registeredTokenId.isNotEmpty()) {
+                deleteRelayDepositTokenBestEffort(st, registeredTokenId)
+            }
+        }
+    }
+
+    /**
+     * Unified smart room join: inspects the room's M1 `purpose` (`pair`, `oneshot`, or `direct`)
+     * and dispatches to device pairing or parcel reception without burning the room on purpose mismatch.
+     */
+    suspend fun acceptAnyRoom(
+        pairInput: String,
+        pairOptions: PairOptions = PairOptions(),
+        receiveOptions: ReceiveOptions = ReceiveOptions(),
+    ): RoomJoinOutcome = withActiveCall {
+        val st = ensureInitialized()
+        val (roomId, oob) = parseRoomInput(pairInput)
+        try {
+            val (joined, rawM1) = joinAndReadRawM1(roomId)
+            val probe = try {
+                ManifestCodec.json.decodeFromString(
+                    RoomM1Probe.serializer(),
+                    String(rawM1, StandardCharsets.UTF_8),
+                )
+            } catch (_: Exception) {
+                closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+                throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid room M1 frame")
+            }
+            if (probe.protoV != 1) {
+                closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+                val code = if (probe.protoV > 1) ErrorCode.ERR_UNSUPPORTED_VERSION else ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED
+                throw SyncError(code, rawMessage = "unsupported room M1 proto_v ${probe.protoV}")
+            }
+
+            if (probe.mode == Handshake.MODE_DIRECT && probe.purpose == Handshake.PURPOSE_DIRECT) {
+                val initPayload = try {
+                    ManifestCodec.json.decodeFromString(
+                        DirectRoomInitPayload.serializer(),
+                        String(rawM1, StandardCharsets.UTF_8),
+                    )
+                } catch (_: Exception) {
+                    closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+                    throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid direct M1 payload")
+                }
+                val parcel = receiveDirectJoined(st, joined, initPayload, receiveOptions, null)
+                return@withActiveCall RoomJoinOutcome.Received(parcel)
+            }
+
+            val m1 = try {
+                ManifestCodec.json.decodeFromString(
+                    HsM1Wire.serializer(),
+                    String(rawM1, StandardCharsets.UTF_8),
+                )
+            } catch (_: Exception) {
+                closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+                throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid handshake M1")
+            }
+
+            when (m1.purpose) {
+                Handshake.PURPOSE_PAIR -> {
+                    val card = completeResponderBindJoined(st, joined, m1, oob, pairOptions)
+                    RoomJoinOutcome.Paired(card)
+                }
+                Handshake.PURPOSE_ONESHOT -> {
+                    val mergedRecvOpts = receiveOptions.copy(
+                        onSASDisplay = receiveOptions.onSASDisplay ?: pairOptions.onSASDisplay,
+                        onSASConfirm = receiveOptions.onSASConfirm ?: pairOptions.onSASConfirm,
+                    )
+                    val parcel = receiveOneShotJoined(st, joined, m1, oob, mergedRecvOpts, null)
+                    RoomJoinOutcome.Received(parcel)
+                }
+                else -> {
+                    closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+                    throw SyncError(ErrorCode.ERR_INVALID_STATE, rawMessage = "unsupported room purpose ${m1.purpose}")
                 }
             }
         } finally {
