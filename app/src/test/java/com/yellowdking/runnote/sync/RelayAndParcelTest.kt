@@ -371,4 +371,86 @@ class RelayAndParcelTest {
         assertEquals("ABCD2345", codeRoom)
         assertEquals(0, codeOob.size)
     }
+
+    @Test
+    fun synctoolV041ClientHeaderRelayCapsDeployCmdAndErrorMapping() {
+        assertEquals(
+            "synctool-kotlin/0.4.1",
+            com.yellowdking.synctool.client.SyncTransport.CLIENT_AGENT_HEADER,
+        )
+
+        assertTrue(RelayConfig.RELAY_DEPLOY_CMD.contains("-e SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true"))
+        assertTrue(RelayConfig.RELAY_DEPLOY_CMD.contains("bbplin/synctool:latest"))
+
+        val capsJson = """
+            {
+              "proto_v": 1,
+              "server_version": "0.4.1",
+              "features": ["pipe_v1", "sse_events", "spool_v1", "spool_ephemeral_wrap"],
+              "profile": "standard",
+              "spool_ephemeral_wrap": true
+            }
+        """.trimIndent()
+        val caps = com.yellowdking.synctool.envelope.ManifestCodec.json.decodeFromString(
+            com.yellowdking.synctool.client.RelayCaps.serializer(),
+            capsJson,
+        )
+        assertEquals("0.4.1", caps.serverVersion)
+        assertTrue(caps.spoolEphemeralWrap)
+        assertTrue("spool_ephemeral_wrap" in caps.features)
+
+        val defaultCaps = com.yellowdking.synctool.envelope.ManifestCodec.json.decodeFromString(
+            com.yellowdking.synctool.client.RelayCaps.serializer(),
+            """{"proto_v":1}""",
+        )
+        assertFalse(defaultCaps.spoolEphemeralWrap)
+
+        val allCodes = listOf(
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_BAD_REQUEST,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_REPLAY_DETECTED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_UNAUTHORIZED_TOKEN,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_SPOOL_DISABLED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_DOWNLOAD_LIMIT_EXCEEDED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_NOT_FOUND,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CLOCK_SKEW,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_ROOM_BUSY,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_INVALID_STATE,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CONFLICT,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_ROOM_BURNED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CHUNK_TOO_LARGE,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_OFFLINE_QUOTA_EXCEEDED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_RATE_LIMITED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_PIPE_PEER_TIMEOUT,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_RELAY_UNREACHABLE,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_TLS_PIN_MISMATCH,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_TLS_CERT_INVALID,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_AUTH_FAILED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_HANDSHAKE_TIMEOUT,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_SAS_MISMATCH,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CRYPTO_DECRYPT_FAILED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CRYPTO_SIGNATURE_INVALID,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_STREAM_TRUNCATED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_MSG_REPLAY_DETECTED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_HASH_MISMATCH,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_MANIFEST_INVALID,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_UNSUPPORTED_VERSION,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_DEVICE_UNTRUSTED,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_INTERRUPTED_RESUMABLE,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_URI_INVALID,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_KEYSTORE_ERROR,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_STORAGE_IO,
+            com.yellowdking.synctool.envelope.ErrorCode.ERR_CANCELLED,
+        )
+        for (code in allCodes) {
+            val err = com.yellowdking.synctool.envelope.SyncError(
+                code = code,
+                rawMessage = "internal english detail #k=secret999",
+            )
+            val mapped = RelayConfig.mapSyncError(err)
+            assertTrue("Expected non-blank mapping for $code", mapped.isNotBlank())
+            assertFalse("Raw message leaked for $code: $mapped", mapped.contains("internal english detail"))
+            assertFalse("Secret leaked for $code: $mapped", mapped.contains("secret999"))
+        }
+    }
 }

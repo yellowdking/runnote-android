@@ -368,7 +368,6 @@ internal data class MailboxItemsResp(
 
 @Serializable
 internal data class MailboxPollResp(
-    @SerialName("item_id") val itemId: String = "",
     val items: List<InboxWatchEvent> = emptyList(),
     @SerialName("server_ts") val serverTs: Long = 0L,
 )

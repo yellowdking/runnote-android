@@ -47,7 +47,7 @@ object RelayConfig {
         "# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）\n" +
             "docker run --rm -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest init\n\n" +
             "# 2. 后台启动中继服务（放行 TCP 54843）\n" +
-            "docker run -d --name synctool-relay --restart unless-stopped -p 54843:54843 -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest"
+            "docker run -d --name synctool-relay --restart unless-stopped -p 54843:54843 -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -e SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true -v synctool_data:/data bbplin/synctool:latest"
 
     private val RELAY_URI_EXTRACT_RE = Regex(
         """synctool://relay[^\s"'`<>|;]+""",
@@ -216,7 +216,17 @@ object RelayConfig {
                 ErrorCode.ERR_URI_INVALID -> "配对码或链接无效（扫码模式请复制完整链接）"
                 ErrorCode.ERR_SAS_MISMATCH -> "验证码不一致，请重新发起"
                 ErrorCode.ERR_NOT_FOUND, ErrorCode.ERR_ROOM_BURNED -> "会话已过期或已关闭，请重试"
+                ErrorCode.ERR_ROOM_BUSY -> "当前配对码已被占用，请重新发起"
                 ErrorCode.ERR_INVALID_STATE -> "配对与接收模式不匹配，请重试"
+                ErrorCode.ERR_CONFLICT -> "操作冲突，请重试"
+                ErrorCode.ERR_BAD_REQUEST -> "请求格式无效"
+                ErrorCode.ERR_REPLAY_DETECTED -> "检测到重复请求，请重试"
+                ErrorCode.ERR_MSG_REPLAY_DETECTED -> "该包裹已接收，无需重复导入"
+                ErrorCode.ERR_UNAUTHORIZED_TOKEN -> "投递凭证无效或已失效"
+                ErrorCode.ERR_CLOCK_SKEW -> "设备时间偏差过大，请校准系统时间"
+                ErrorCode.ERR_DOWNLOAD_LIMIT_EXCEEDED -> "超出包裹下载次数限制"
+                ErrorCode.ERR_CHUNK_TOO_LARGE -> "单笔数据超出中继大小限制"
+                ErrorCode.ERR_RATE_LIMITED -> "请求过于频繁，请稍后再试"
                 ErrorCode.ERR_AUTH_FAILED -> "中继访问密钥无效"
                 ErrorCode.ERR_TLS_PIN_MISMATCH, ErrorCode.ERR_TLS_CERT_INVALID -> "中继证书校验失败"
                 ErrorCode.ERR_DEVICE_UNTRUSTED -> "设备未配对或已被移除"
@@ -225,6 +235,16 @@ object RelayConfig {
                 ErrorCode.ERR_CANCELLED -> "已取消"
                 ErrorCode.ERR_HANDSHAKE_TIMEOUT, ErrorCode.ERR_PIPE_PEER_TIMEOUT -> "连接超时，请重试"
                 ErrorCode.ERR_RELAY_UNREACHABLE -> "无法连接到中继服务"
+                ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED -> "连接协商失败，请重试"
+                ErrorCode.ERR_CRYPTO_DECRYPT_FAILED -> "数据校验失败，请重发"
+                ErrorCode.ERR_CRYPTO_SIGNATURE_INVALID -> "设备身份校验失败"
+                ErrorCode.ERR_STREAM_TRUNCATED -> "传输意外中断，请重试"
+                ErrorCode.ERR_HASH_MISMATCH -> "数据完整性校验失败，请重发"
+                ErrorCode.ERR_MANIFEST_INVALID -> "包裹格式无效"
+                ErrorCode.ERR_UNSUPPORTED_VERSION -> "版本不兼容，请升级双端应用"
+                ErrorCode.ERR_INTERRUPTED_RESUMABLE -> "传输中断，请重试续传"
+                ErrorCode.ERR_KEYSTORE_ERROR -> "本地密钥库读写失败"
+                ErrorCode.ERR_STORAGE_IO -> "本地存储读写失败"
                 else -> redactSecrets(err.cleanMessage).ifBlank { fallback }
             }
         }
