@@ -224,4 +224,151 @@ class RelayAndParcelTest {
         assertEquals(1, devices.size)
         assertEquals("润记 Windows", devices[0].label)
     }
+
+    @Test
+    fun importTextParcelBackfillsMissingEmbedsAndSupportsTopology() {
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 7, 8, 9)
+        val (assetId, _) = vault.saveAsset(pngBytes, "image/png")
+
+        // Simulate Windows sending HTML/Markdown referencing assetId without content["embeds"]
+        val winNote = com.yellowdking.runnote.data.Note(
+            id = "win-text-embeds-test",
+            type = "text",
+            title = "Windows 内嵌图",
+            content = buildJsonObject {
+                put("html", "<p>正文</p><figure data-asset-id=\"$assetId\"><img data-asset-id=\"$assetId\" /></figure>")
+                put("markdown", "正文\n![image](asset://$assetId)")
+            },
+        )
+        val encoded = ParcelCodec.encodeNoteParcel(
+            note = winNote,
+            originDeviceId = "0123456789abcdef0123456789abcdef",
+            assetLoader = { aid -> vault.getAssetBytes(aid) },
+        )
+
+        val peerVault = VaultManager(File(tempDir, "peer_embeds_vault"))
+        peerVault.initVault("local")
+        try {
+            val stage = File(tempDir, "stage_embeds").apply { mkdirs() }
+            val receivedBlobs = encoded.parcelInput.blobs.mapIndexed { idx, blobInput ->
+                val f = File(stage, blobInput.name)
+                f.writeBytes(blobInput.openStream().first.readBytes())
+                ReceivedBlob(
+                    descriptor = BlobDescriptor(
+                        partId = idx + 1,
+                        role = blobInput.role,
+                        name = blobInput.name,
+                        mime = blobInput.mime,
+                        size = f.length(),
+                        sha256 = "0".repeat(64),
+                        key = "A".repeat(43),
+                    ),
+                    safeFile = f,
+                    safeName = blobInput.name,
+                )
+            }
+            val manifest = Manifest(
+                msgId = "1234567890abcdef1234567890abcdef",
+                appId = RelayConfig.SYNCTOOL_APP_ID,
+                schema = RelayConfig.SYNCTOOL_SCHEMA,
+                createdAt = 1_700_000_000L,
+                sender = SenderInfo("0123456789abcdef0123456789abcdef", "润记 Windows", "windows"),
+                inlinePayload = encoded.parcelInput.inlinePayload,
+                blobs = receivedBlobs.map { it.descriptor },
+            )
+            val res = ParcelCodec.importReceivedParcel(peerVault, ReceivedParcel("item_e1", manifest, receivedBlobs))
+            assertNotNull(res)
+            val embeds = res!!.note.content["embeds"] as? kotlinx.serialization.json.JsonArray
+            assertNotNull(embeds)
+            assertEquals(1, embeds!!.size)
+        } finally {
+            peerVault.forceClearMemory()
+        }
+
+        // Topology note round-trip
+        val topoNote = vault.createNote(
+            type = "topology",
+            title = "机房拓扑",
+            content = buildJsonObject {
+                put("gridSnap", true)
+                put("nodes", buildJsonArray {})
+                put("links", buildJsonArray {})
+                put("groups", buildJsonArray {})
+            },
+        )
+        val topoParcel = ParcelCodec.encodeNoteParcel(topoNote)
+        assertEquals("topology", topoParcel.inlineMeta.noteType)
+        assertEquals(RelayConfig.SYNCTOOL_SCHEMA, topoParcel.parcelInput.schema)
+    }
+
+    @Test
+    fun synctoolGoldenVectorsAndOneshotEmbeddedRelayParsing() {
+        // Golden vector 01_seed_and_keys.json verification
+        val seed = com.yellowdking.synctool.crypto.KeysAndAuth.fromHex(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        )
+        val devKeys = com.yellowdking.synctool.crypto.KeysAndAuth.deriveDeviceKeys(seed)
+        try {
+            assertEquals("1cf12ad9271e4f1c067a6758d4a79e12", devKeys.deviceId)
+            assertEquals(
+                "Fbu9bHQVDW0kPrKBtrR7kcBL9MwhENnTmLDSwjM-rf0",
+                com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(devKeys.signPub),
+            )
+            assertEquals(
+                "vYmuNGpWCGZ6zlut0sO3cfm9e-6HSu6VeJr8OlJasHw",
+                com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(devKeys.kemPubBytes),
+            )
+            val relayOrigin = com.yellowdking.synctool.crypto.KeysAndAuth.canonicalRelayOrigin("https://relay.example.com")
+            assertEquals("https://relay.example.com:443", relayOrigin)
+            val relayId = com.yellowdking.synctool.crypto.KeysAndAuth.deriveRelayId(relayOrigin)
+            assertEquals("2188d670c18c6408c59b703fe785a189", relayId)
+            val mbx = devKeys.deriveMailboxKeys(relayId)
+            try {
+                assertEquals("23ac4c8ef70fd04382436e5d1c5d724b", mbx.mailboxId)
+                assertEquals(
+                    "FdCa_Frew3EnZqFRNlQz9nwgldFYmeYpoo6-MJxzZv8",
+                    com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(mbx.authPub),
+                )
+            } finally {
+                mbx.zero()
+            }
+            val cardSig = com.yellowdking.synctool.crypto.KeysAndAuth.signDeviceCard(
+                devKeys.signSeed,
+                devKeys.kemPubBytes,
+                1764246000L,
+            )
+            assertEquals(
+                "MS8Rn9whr_8Y9oZnRboQavRm6N5cqmPDF34xnDCZw_FSeKpU6TFxaUW5nlu9n0VlD9JTuZe6Doj-MLcMdS98Ag",
+                com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(cardSig),
+            )
+            com.yellowdking.synctool.crypto.KeysAndAuth.verifyDeviceCard(
+                devKeys.deviceId,
+                devKeys.signPub,
+                devKeys.kemPubBytes,
+                1764246000L,
+                cardSig,
+            )
+        } finally {
+            devKeys.zero()
+        }
+
+        // synctool://oneshot & --include-relay embedded profile extraction
+        val oobB64 = com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(ByteArray(16) { (it + 1).toByte() })
+        val keyB64 = com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(ByteArray(32) { (it + 5).toByte() })
+        val oneshotUri = "synctool://oneshot?v=1&r=ABCD2345&m=1&p=oneshot&u=https%3A%2F%2Fexample.com%3A54843#s=$oobB64&k=$keyB64"
+        assertEquals(oneshotUri, RelayConfig.extractPairInput("  请接收: \"$oneshotUri\" "))
+
+        val embedded = RelayConfig.extractEmbeddedRelayProfile(oneshotUri)
+        assertNotNull(embedded)
+        assertEquals("https://example.com:54843", embedded!!.baseUrl)
+        assertEquals(keyB64, embedded.accessKey)
+
+        val (parsedRoom, parsedOob) = com.yellowdking.synctool.client.parseRoomInput(oneshotUri)
+        assertEquals("ABCD2345", parsedRoom)
+        assertEquals(16, parsedOob.size)
+
+        val (codeRoom, codeOob) = com.yellowdking.synctool.client.parseRoomInput("abcd-2345")
+        assertEquals("ABCD2345", codeRoom)
+        assertEquals(0, codeOob.size)
+    }
 }

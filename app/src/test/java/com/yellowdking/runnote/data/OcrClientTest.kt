@@ -220,4 +220,92 @@ class OcrClientTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun clockSkewRetryAndMalformedJsonAndFallbackPreprocess() = runTest {
+        OcrClient.clearSessionCache()
+        val handshakeCount = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val n = handshakeCount.incrementAndGet()
+                        val srvTime = System.currentTimeMillis() / 1000.0 + 300.0
+                        if (n == 1) {
+                            MockResponse().setResponseCode(409).setBody("""{"server_time":$srvTime}""")
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """{"ticket":"t_skew","server_nonce":"s_skew","expires_in":600,"server_time":$srvTime}"""
+                            )
+                        }
+                    }
+                    "/v1/ocr?format=text" -> MockResponse().setResponseCode(200).setBody("时偏重试成功")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val (preBytes, preMime) = OcrClient.preprocessImageForOcr(img, "image/png")
+        assertEquals("image/png", preMime)
+        assertTrue(preBytes.contentEquals(img))
+
+        val res = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
+        assertTrue(res.ok)
+        assertEquals("时偏重试成功", res.text)
+        assertEquals(2, handshakeCount.get())
+
+        OcrClient.clearSessionCache()
+        val badServer = MockWebServer()
+        badServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(200).setBody("not-json")
+        }
+        val badRes = OcrClient.ping("127.0.0.1", badServer.port)
+        assertFalse(badRes.ok)
+        assertEquals("SERVER_ERROR", badRes.code)
+        server.shutdown()
+        badServer.shutdown()
+    }
+
+    @Test
+    fun concurrentRequestsShareSingleHandshakePerBaseUrl() = runTest {
+        OcrClient.clearSessionCache()
+        val handshakeCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val n = handshakeCalls.incrementAndGet()
+                        Thread.sleep(40)
+                        val nowSec = System.currentTimeMillis() / 1000L
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"protocol":"OHP-v1","ticket":"v1.shared.$n","server_nonce":"00112233445566778899aabbccddeeff","server_time":$nowSec,"expires_in":600}""")
+                    }
+                    "/v1/ocr?format=text" -> {
+                        if (request.getHeader("X-OCR-Ticket") == "v1.shared.1") {
+                            MockResponse().setResponseCode(200).setBody("并发识图成功")
+                        } else {
+                            MockResponse().setResponseCode(401)
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val port = server.port
+        val results = kotlinx.coroutines.coroutineScope {
+            (1..6).map {
+                kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+                    OcrClient.recognizeBytes(img, host = "127.0.0.1", port = port)
+                }
+            }.map { it.await() }
+        }
+        assertTrue(results.all { it.ok && it.text == "并发识图成功" })
+        assertEquals(1, handshakeCalls.get())
+    }
 }

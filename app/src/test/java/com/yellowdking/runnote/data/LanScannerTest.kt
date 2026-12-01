@@ -138,6 +138,95 @@ class LanScannerTest {
             assertFalse(invalid!!.online)
             assertEquals(0, invalid.latencyMs)
             assertTrue(invalid.openPorts.isEmpty())
+
+            val customProbe = LanScanner.probeSingleDevice("127.0.0.1", extraPorts = listOf(srv.localPort))
+            assertTrue(customProbe.online)
+            assertTrue(srv.localPort in customProbe.openPorts)
         }
+    }
+
+    @Test
+    fun netBiosParserServicesAndSmallPortProxyFlood() {
+        // 57-byte header + 1 name ("OFFICE-NAS     " + 0x20 + flags 0x0400) + 6-byte MAC
+        val nbBuf = ByteArray(57 + 18 + 6)
+        nbBuf[56] = 1
+        val nameBytes = "OFFICE-NAS     ".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(nameBytes, 0, nbBuf, 57, 15)
+        nbBuf[57 + 15] = 0x20
+        nbBuf[57 + 16] = 0x04
+        nbBuf[57 + 17] = 0x00
+        val macOffset = 57 + 18
+        byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x33)
+            .copyInto(nbBuf, destinationOffset = macOffset)
+
+        val parsed = LanScanner.parseNetBiosResponse(nbBuf, nbBuf.size)
+        assertNotNull(parsed)
+        assertEquals("OFFICE-NAS", parsed!!.first)
+        assertEquals("AA:BB:CC:11:22:33", parsed.second)
+
+        val svcs = LanScanner.mapPortsToServices(listOf(22, 443, 8123, 18620))
+        assertTrue("SSH" in svcs)
+        assertTrue("HTTPS" in svcs)
+        assertTrue("HomeAssistant" in svcs)
+        assertTrue("RunNote-OCR" in svcs)
+        assertEquals("printer", LanScanner.inferDeviceType("192.168.1.50", listOf(9100), false, false).first)
+
+        val twoPortFlood = (2..50).map { i ->
+            LanDevice(
+                ip = "10.0.0.$i",
+                name = "设备 .$i",
+                deviceType = "ap",
+                role = "网络设备",
+                openPorts = listOf(80, 443),
+                latencyMs = 1,
+            )
+        }
+        assertTrue(LanScanner.isLikelyProxyHijack(twoPortFlood))
+    }
+
+    @Test
+    fun expandedDiscoveryPortsMacVendorAndHttpBannerParsing() {
+        val discoverySet = LanScanner.DISCOVERY_PORTS.toSet()
+        val fpSet = LanScanner.FINGERPRINT_PORTS.toSet()
+        assertTrue(listOf(22, 53, 80, 443, 445, 631, 5000, 8006, 8080, 8123, 9100, 62078).all { it in discoverySet })
+        assertTrue(discoverySet.intersect(fpSet).isEmpty())
+        assertEquals(LanScanner.PROBE_PORTS.toSet(), discoverySet + fpSet)
+
+        assertEquals("Apple", LanScanner.lookupVendorByMac("3C:22:FB:11:22:33"))
+        assertEquals("Synology", LanScanner.lookupVendorByMac("00-11-32-aa-bb-cc"))
+        assertEquals("Proxmox", LanScanner.lookupVendorByMac("bc:24:11:01:02:03"))
+        assertEquals("Xiaomi", LanScanner.lookupVendorByMac("28:6C:07:AA:BB:CC"))
+        assertEquals("Espressif", LanScanner.lookupVendorByMac("24:6F:28:00:11:22"))
+        assertEquals("", LanScanner.lookupVendorByMac("FE:ED:FA:CE:00:01"))
+        assertEquals("", LanScanner.lookupVendorByMac(""))
+
+        val rawOpenWrt = "HTTP/1.1 200 OK\r\nServer: uhttpd/2.1\r\nContent-Type: text/html\r\n\r\n<html><head><title>OpenWrt - LuCI</title></head></html>"
+        val (title1, srv1) = LanScanner.parseHttpBanner(rawOpenWrt)
+        assertEquals("OpenWrt - LuCI", title1)
+        assertEquals("uhttpd/2.1", srv1)
+
+        val raw404 = "HTTP/1.1 404 Not Found\r\nServer: nginx/1.24.0\r\n\r\n<title>404 Not Found</title>"
+        val (title2, srv2) = LanScanner.parseHttpBanner(raw404)
+        assertEquals("", title2)
+        assertEquals("nginx/1.24.0", srv2)
+
+        assertEquals(
+            "OpenWrt",
+            LanScanner.inferVendorFromHints("", "", listOf("HTTP"), "OpenWrt - LuCI", "uhttpd"),
+        )
+        assertEquals(
+            "Apple",
+            LanScanner.inferVendorFromHints("", "", emptyList(), "", "", openPorts = listOf(62078)),
+        )
+
+        val mdnsPkt = LanScanner.buildMdnsPtrQuery(listOf("_airplay._tcp.local", "_ipp._tcp.local"))
+        assertTrue(mdnsPkt.size > 24)
+        // QDCOUNT == 2
+        assertEquals(0, mdnsPkt[4].toInt() and 0xFF)
+        assertEquals(2, mdnsPkt[5].toInt() and 0xFF)
+        // Last 4 bytes: QTYPE = 0x000C (PTR), QCLASS = 0x8001 (IN | QU)
+        assertEquals(0x0C, mdnsPkt[mdnsPkt.size - 3].toInt() and 0xFF)
+        assertEquals(0x80, mdnsPkt[mdnsPkt.size - 2].toInt() and 0xFF)
+        assertEquals(0x01, mdnsPkt[mdnsPkt.size - 1].toInt() and 0xFF)
     }
 }
