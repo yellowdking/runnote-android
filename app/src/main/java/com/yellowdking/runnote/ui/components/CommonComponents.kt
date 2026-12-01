@@ -28,12 +28,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +52,8 @@ import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.runnote.ui.theme.parseHexColor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
@@ -184,10 +192,11 @@ fun MorandiColorRow(
                 contentAlignment = Alignment.Center,
             ) {
                 if (isSelected) {
+                    val checkTint = if (swatch.luminance() > 0.30f) Color(0xFF0F1715) else Color.White
                     Icon(
                         imageVector = Icons.Rounded.Check,
                         contentDescription = item.label,
-                        tint = if (colors.isDark && item.id == "ink") colors.onAccent else Color.White,
+                        tint = checkTint,
                         modifier = Modifier.size(14.dp),
                     )
                 }
@@ -199,14 +208,15 @@ fun MorandiColorRow(
 @Composable
 fun TagChip(
     tag: String,
+    selected: Boolean = false,
     onRemove: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     Surface(
         shape = RoundedCornerShape(RunNoteRadii.pill),
-        color = colors.bgInset,
-        border = BorderStroke(1.dp, colors.borderSubtle),
+        color = if (selected) colors.accentSoft else colors.bgInset,
+        border = BorderStroke(1.dp, if (selected) colors.accent.copy(alpha = 0.45f) else colors.borderSubtle),
         modifier = if (onClick != null) {
             Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable { onClick() }
         } else {
@@ -220,7 +230,7 @@ fun TagChip(
             Text(
                 text = "#$tag",
                 style = MaterialTheme.typography.labelSmall,
-                color = colors.textSecondary,
+                color = if (selected) colors.accent else colors.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -245,35 +255,42 @@ fun QrCodeImage(
     sizeDp: Dp = 200.dp,
     modifier: Modifier = Modifier,
 ) {
-    val bitmap = remember(content) {
-        runCatching {
-            val sizePx = 512
-            val hints = mapOf(
-                EncodeHintType.MARGIN to 1,
-                EncodeHintType.CHARACTER_SET to "UTF-8",
-            )
-            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-            val pixels = IntArray(sizePx * sizePx)
-            val fg = 0xFF232B27.toInt()
-            val bg = 0xFFFFFFFF.toInt()
-            for (y in 0 until sizePx) {
-                val offset = y * sizePx
-                for (x in 0 until sizePx) {
-                    pixels[offset + x] = if (matrix.get(x, y)) fg else bg
+    val colors = RunNoteTheme.colors
+    var bitmap by remember(content) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(content) {
+        bitmap = null
+        bitmap = withContext(Dispatchers.Default) {
+            runCatching {
+                val sizePx = 512
+                val hints = mapOf(
+                    EncodeHintType.MARGIN to 1,
+                    EncodeHintType.CHARACTER_SET to "UTF-8",
+                )
+                val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+                val pixels = IntArray(sizePx * sizePx)
+                val fg = 0xFF232B27.toInt()
+                val bg = 0xFFFFFFFF.toInt()
+                for (y in 0 until sizePx) {
+                    val offset = y * sizePx
+                    for (x in 0 until sizePx) {
+                        pixels[offset + x] = if (matrix.get(x, y)) fg else bg
+                    }
                 }
-            }
-            Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888).asImageBitmap()
-        }.getOrNull()
+                Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888).asImageBitmap()
+            }.getOrNull()
+        }
     }
-    if (bitmap != null) {
-        Surface(
-            modifier = modifier.size(sizeDp),
-            shape = RoundedCornerShape(RunNoteRadii.card),
-            color = Color.White,
-            border = BorderStroke(1.dp, RunNoteTheme.colors.border),
-        ) {
+
+    Surface(
+        modifier = modifier.size(sizeDp),
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = if (bitmap != null) Color.White else colors.bgInset,
+        border = BorderStroke(1.dp, colors.border),
+    ) {
+        bitmap?.let { bmp ->
             Image(
-                bitmap = bitmap,
+                bitmap = bmp,
                 contentDescription = "配对二维码",
                 modifier = Modifier.padding(10.dp),
             )

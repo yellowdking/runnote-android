@@ -1,5 +1,8 @@
 package com.yellowdking.runnote.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -12,19 +15,27 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.RestorePage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -55,6 +66,7 @@ fun AuthScreen(
     onInitPassword: (String) -> Unit,
     onInitLocal: () -> Unit,
     onUnlock: (String) -> Unit,
+    onRestoreBackup: ((Uri) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var password by remember { mutableStateOf("") }
@@ -62,11 +74,22 @@ fun AuthScreen(
     var localError by remember { mutableStateOf<String?>(null) }
     var showPassword by remember { mutableStateOf(false) }
 
-    val isFirstSetup = !status.exists
+    val isCorrupt = status.corrupt
+    val isFirstSetup = !status.exists && !isCorrupt
+    val canUnlockWithPassword = !isFirstSetup && (!isCorrupt || status.authMode == "password")
     val displayError = localError ?: errorMessage
 
+    val restoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null && !busy) {
+            localError = null
+            onRestoreBackup?.invoke(uri)
+        }
+    }
+
     fun submit() {
-        if (busy) return
+        if (busy || !isFirstSetup && !canUnlockWithPassword) return
         localError = null
         if (isFirstSetup) {
             if (password.length < 4) {
@@ -91,7 +114,9 @@ fun AuthScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.bgApp)
+            .systemBarsPadding()
             .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -111,14 +136,14 @@ fun AuthScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.card),
-                    color = colors.accentSoft,
+                    color = if (isCorrupt) colors.danger.copy(alpha = 0.14f) else colors.accentSoft,
                     modifier = Modifier.size(56.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.Lock,
+                            imageVector = if (isCorrupt) Icons.Rounded.WarningAmber else Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = colors.accent,
+                            tint = if (isCorrupt) colors.danger else colors.accent,
                             modifier = Modifier.size(26.dp),
                         )
                     }
@@ -131,66 +156,60 @@ fun AuthScreen(
                     color = colors.textPrimary,
                 )
 
-                val fieldColors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = colors.accent,
-                    unfocusedBorderColor = colors.border,
-                    focusedContainerColor = colors.bgInset,
-                    unfocusedContainerColor = colors.bgInset,
-                    focusedTextColor = colors.textPrimary,
-                    unfocusedTextColor = colors.textPrimary,
-                    cursorColor = colors.accent,
-                )
-
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = {
-                        password = it
-                        localError = null
-                    },
-                    placeholder = {
+                if (isCorrupt) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                        color = colors.danger.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.3f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Text(
-                            text = if (isFirstSetup) "设置主密码" else "输入主密码",
-                            color = colors.textMuted,
+                            text = "数据文件损坏，请从备份恢复",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.danger,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         )
-                    },
-                    singleLine = true,
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = if (isFirstSetup) ImeAction.Next else ImeAction.Done,
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = { submit() },
-                    ),
-                    shape = RoundedCornerShape(RunNoteRadii.sm),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                    }
+                }
 
-                if (isFirstSetup) {
+                if (isFirstSetup || canUnlockWithPassword) {
+                    val fieldColors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.border,
+                        focusedContainerColor = colors.bgInset,
+                        unfocusedContainerColor = colors.bgInset,
+                        focusedTextColor = colors.textPrimary,
+                        unfocusedTextColor = colors.textPrimary,
+                        cursorColor = colors.accent,
+                    )
+
                     OutlinedTextField(
-                        value = confirmPassword,
+                        value = password,
                         onValueChange = {
-                            confirmPassword = it
+                            password = it
                             localError = null
                         },
+                        enabled = !busy,
                         placeholder = {
-                            Text("确认主密码", color = colors.textMuted)
+                            Text(
+                                text = if (isFirstSetup) "设置主密码" else "输入主密码",
+                                color = colors.textMuted,
+                            )
                         },
                         singleLine = true,
                         visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }, enabled = !busy) {
+                                Icon(
+                                    imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = null,
+                                    tint = colors.textMuted,
+                                )
+                            }
+                        },
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Password,
-                            imeAction = ImeAction.Done,
+                            imeAction = if (isFirstSetup) ImeAction.Next else ImeAction.Done,
                         ),
                         keyboardActions = KeyboardActions(
                             onDone = { submit() },
@@ -199,6 +218,41 @@ fun AuthScreen(
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),
                     )
+
+                    if (isFirstSetup) {
+                        OutlinedTextField(
+                            value = confirmPassword,
+                            onValueChange = {
+                                confirmPassword = it
+                                localError = null
+                            },
+                            enabled = !busy,
+                            placeholder = {
+                                Text("确认主密码", color = colors.textMuted)
+                            },
+                            singleLine = true,
+                            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showPassword = !showPassword }, enabled = !busy) {
+                                    Icon(
+                                        imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { submit() },
+                            ),
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
 
                 if (!displayError.isNullOrBlank()) {
@@ -212,22 +266,32 @@ fun AuthScreen(
 
                 Spacer(Modifier.height(2.dp))
 
-                Button(
-                    onClick = { submit() },
-                    enabled = !busy,
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = colors.onAccent,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                ) {
-                    Text(
-                        text = if (isFirstSetup) "启用密码" else "解锁",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
+                if (isFirstSetup || canUnlockWithPassword) {
+                    Button(
+                        onClick = { submit() },
+                        enabled = !busy,
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.onAccent,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.onAccent,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = if (isFirstSetup) "启用密码" else "解锁",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
                 }
 
                 if (isFirstSetup) {
@@ -240,6 +304,39 @@ fun AuthScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textSecondary,
                         )
+                    }
+                }
+
+                if (onRestoreBackup != null) {
+                    if (isCorrupt) {
+                        OutlinedButton(
+                            onClick = { restoreLauncher.launch(arrayOf("*/*")) },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestorePage,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("从备份恢复 (.rnbak)", color = colors.accent)
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { restoreLauncher.launch(arrayOf("*/*")) },
+                            enabled = !busy,
+                        ) {
+                            Text(
+                                text = "从备份恢复 (.rnbak)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                            )
+                        }
                     }
                 }
             }
