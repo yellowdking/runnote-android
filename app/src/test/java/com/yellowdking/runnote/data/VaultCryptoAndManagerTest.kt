@@ -466,9 +466,17 @@ class VaultCryptoAndManagerTest {
         assertEquals(firstId, afterDown[1].id)
         assertTrue(afterDown[0].sortOrder < afterDown[1].sortOrder)
 
-        // Moving pinned note cannot cross into unpinned group
-        val afterPinMove = vm.moveNoteOrder(pinned.id, direction = 1)
-        assertEquals(pinned.id, afterPinMove.first().id)
+        // Moving pinned note swaps within pinned group (with seed-quickstart) and never crosses into unpinned group
+        val afterPinSwap = vm.moveNoteOrder(pinned.id, direction = 1)
+        assertEquals(2, afterPinSwap.count { it.pinned })
+        assertTrue(afterPinSwap.take(2).all { it.pinned })
+        assertEquals("seed-quickstart", afterPinSwap[0].id)
+        assertEquals(pinned.id, afterPinSwap[1].id)
+
+        val afterPinBoundary = vm.moveNoteOrder(pinned.id, direction = 1)
+        assertEquals(2, afterPinBoundary.count { it.pinned })
+        assertEquals(pinned.id, afterPinBoundary.filter { it.pinned }.last().id)
+        assertEquals(pinned.id, afterPinBoundary[1].id)
 
         // setNoteAutoPush toggles per-peer autoPush and updates summary
         val pushed = vm.setNoteAutoPush(n1.id, "win-peer-1", true)
