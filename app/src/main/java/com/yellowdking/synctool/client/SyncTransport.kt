@@ -582,10 +582,10 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                 return builder.build()
             }
 
-            val tls13Only = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-                .tlsVersions(TlsVersion.TLS_1_3)
+            val modernTls = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
                 .build()
-            builder.connectionSpecs(listOf(tls13Only))
+            builder.connectionSpecs(listOf(modernTls))
 
             if (tlsMode == TlsMode.SPKI_PIN) {
                 val expectedPinPairs = validatedPins.map { it to KeysAndAuth.fromHex(it) }
@@ -639,7 +639,7 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
                 }
 
-                val sslContext = SSLContext.getInstance("TLSv1.3")
+                val sslContext = SSLContext.getInstance("TLS")
                 sslContext.init(null, arrayOf(trustManager), SecureRandom())
                 builder.sslSocketFactory(sslContext.socketFactory, trustManager)
 
@@ -666,7 +666,7 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                 tmf.init(null as KeyStore?)
                 val sysTrustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
                     ?: throw SyncError(ErrorCode.ERR_TLS_CERT_INVALID, rawMessage = "no system X509TrustManager available")
-                val sslContext = SSLContext.getInstance("TLSv1.3")
+                val sslContext = SSLContext.getInstance("TLS")
                 sslContext.init(null, arrayOf(sysTrustManager), SecureRandom())
                 builder.sslSocketFactory(sslContext.socketFactory, sysTrustManager)
                 // Standard hostname verification in system_ca / ca mode!

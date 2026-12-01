@@ -1,5 +1,9 @@
 package com.yellowdking.runnote.data
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -10,6 +14,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -18,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.max
 
 data class ParsedOcrEndpoint(
     val host: String,
@@ -86,12 +93,16 @@ object OcrClient {
 
     private val rng = SecureRandom()
     private val sessionCache = ConcurrentHashMap<String, CachedOhpSession>()
+    private val handshakeLocks = ConcurrentHashMap<String, Any>()
 
     private val defaultHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    private const val MAX_OCR_UPLOAD_BYTES: Int = 2 * 1024 * 1024
+    private const val MAX_OCR_LONG_EDGE: Int = 2048
 
     fun clearSessionCache() {
         sessionCache.clear()
@@ -310,13 +321,16 @@ object OcrClient {
         baseUrl: String,
         forceRefresh: Boolean,
     ): CachedOhpSession {
-        if (!forceRefresh) {
-            val cached = sessionCache[baseUrl]
-            if (cached != null && (cached.expiresAtMs - System.currentTimeMillis()) > TICKET_REFRESH_MARGIN_MS) {
-                return cached
+        val lock = handshakeLocks.computeIfAbsent(baseUrl) { Any() }
+        synchronized(lock) {
+            if (!forceRefresh) {
+                val cached = sessionCache[baseUrl]
+                if (cached != null && (cached.expiresAtMs - System.currentTimeMillis()) > TICKET_REFRESH_MARGIN_MS) {
+                    return cached
+                }
             }
+            return performHandshake(client, baseUrl)
         }
-        return performHandshake(client, baseUrl)
     }
 
     private fun executeOhpRequest(
@@ -480,7 +494,8 @@ object OcrClient {
         }
         val cleanFmt = format.trim().lowercase().takeIf { it in setOf("text", "json", "markdown") } ?: "text"
         val pathWithQuery = "/v1/ocr?format=$cleanFmt"
-        val ct = mime.trim().ifEmpty { "application/octet-stream" }
+        val origCt = mime.trim().ifEmpty { "application/octet-stream" }
+        val (uploadBytes, ct) = preprocessImageForOcr(imageBytes, origCt)
         val accept = if (cleanFmt == "json") "application/json" else "text/plain"
 
         val t0 = System.nanoTime()
@@ -490,7 +505,7 @@ object OcrClient {
                 baseUrl = ep.baseUrl,
                 pathWithQuery = pathWithQuery,
                 method = "POST",
-                body = imageBytes,
+                body = uploadBytes,
                 extraHeaders = mapOf("Content-Type" to ct, "Accept" to accept),
             )
             val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
@@ -514,9 +529,91 @@ object OcrClient {
             val (msg, code) = mapHttpError(e.code)
             OcrRecognizeResult(ok = false, error = msg, code = code)
         } catch (_: SocketTimeoutException) {
-            OcrRecognizeResult(ok = false, error = "连接超时", code = "TIMEOUT")
+            OcrRecognizeResult(ok = false, error = "识别服务响应超时", code = "TIMEOUT")
         } catch (_: IOException) {
             OcrRecognizeResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
+        }
+    }
+
+    /**
+     * Corrects EXIF orientation, downscales long edge to <= 2048px, and compresses to <= 2MB.
+     * Gracefully falls back to original bytes when Android Bitmap APIs are unavailable (e.g. JVM unit tests).
+     */
+    internal fun preprocessImageForOcr(rawBytes: ByteArray, mime: String): Pair<ByteArray, String> {
+        return try {
+            val orientation = runCatching {
+                ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            val srcW = boundsOpts.outWidth
+            val srcH = boundsOpts.outHeight
+            if (srcW <= 0 || srcH <= 0) {
+                return rawBytes to mime
+            }
+
+            val needsOrient = orientation != ExifInterface.ORIENTATION_NORMAL &&
+                orientation != ExifInterface.ORIENTATION_UNDEFINED
+            val longEdge = max(srcW, srcH)
+            if (!needsOrient && longEdge <= MAX_OCR_LONG_EDGE && rawBytes.size <= MAX_OCR_UPLOAD_BYTES) {
+                return rawBytes to mime
+            }
+
+            var inSample = 1
+            while (longEdge / inSample > MAX_OCR_LONG_EDGE * 2) {
+                inSample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = inSample }
+            var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                ?: return rawBytes to mime
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            }
+            val curLong = max(bmp.width, bmp.height)
+            if (curLong > MAX_OCR_LONG_EDGE) {
+                val scale = MAX_OCR_LONG_EDGE.toFloat() / curLong.toFloat()
+                matrix.postScale(scale, scale)
+            }
+            if (!matrix.isIdentity) {
+                val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                if (transformed !== bmp) {
+                    bmp.recycle()
+                    bmp = transformed
+                }
+            }
+
+            val out = ByteArrayOutputStream()
+            val isPng = mime.contains("png", ignoreCase = true) && bmp.hasAlpha()
+            if (isPng) {
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                if (out.size() <= MAX_OCR_UPLOAD_BYTES) {
+                    bmp.recycle()
+                    return out.toByteArray() to "image/png"
+                }
+                out.reset()
+            }
+            var quality = 90
+            while (quality >= 50) {
+                out.reset()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                if (out.size() <= MAX_OCR_UPLOAD_BYTES) break
+                quality -= 10
+            }
+            bmp.recycle()
+            val finalBytes = out.toByteArray()
+            if (finalBytes.isNotEmpty()) finalBytes to "image/jpeg" else rawBytes to mime
+        } catch (_: Throwable) {
+            rawBytes to mime
         }
     }
 }
