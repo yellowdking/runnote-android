@@ -13,17 +13,24 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -31,6 +38,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -50,26 +59,33 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
+import com.yellowdking.runnote.data.ParsedOcrEndpoint
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
+import com.yellowdking.runnote.sync.RelayStatus
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.sync.RelayDeployGuideCard
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,42 +99,90 @@ fun SettingsScreen(
     onVaultStatusUpdated: (VaultStatus) -> Unit,
     onVaultLocked: () -> Unit,
     onBackupRestored: (RestoreResult) -> Unit,
+    taskScope: CoroutineScope? = null,
 ) {
     val colors = RunNoteTheme.colors
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
+    val opScope = taskScope ?: uiScope
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
 
+    fun showToast(msg: String) {
+        uiScope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
     var currentPassword by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
+    var showPasswords by remember { mutableStateOf(false) }
+    var passwordBusy by remember { mutableStateOf(false) }
+    var showRemovePasswordConfirm by remember { mutableStateOf(false) }
 
-    var ocrMode by remember(config.ocr.mode) {
+    var ocrMode by remember {
         mutableStateOf(if (config.ocr.mode == "custom") "custom" else "builtin")
     }
-    var ocrHost by remember(config.ocr.host) { mutableStateOf(config.ocr.host) }
-    var ocrPort by remember(config.ocr.port) { mutableStateOf(config.ocr.port.toString()) }
-    var ocrStatusText by remember(config.ocr.mode) {
-        mutableStateOf(if (config.ocr.mode == "custom") "自定义中继" else "官方默认中继")
+    var ocrHost by remember { mutableStateOf(config.ocr.host) }
+    var ocrPort by remember { mutableStateOf(config.ocr.port.toString()) }
+    var ocrAutoIndex by remember { mutableStateOf(config.ocr.autoIndex) }
+    var ocrStatusText by remember {
+        mutableStateOf(if (config.ocr.mode == "custom") "自定义识别服务" else "官方默认识别")
     }
+    var ocrPingOk by remember { mutableStateOf<Boolean?>(null) }
+    var ocrBusy by remember { mutableStateOf(false) }
 
+    var relayStatus by remember { mutableStateOf(RelayStatus()) }
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
     var customRelayUri by remember { mutableStateOf("") }
     var deviceLabel by remember { mutableStateOf(RelayConfig.DEFAULT_DEVICE_LABEL) }
     var relayStatusText by remember { mutableStateOf("官方默认中继") }
+    var relayPingOk by remember { mutableStateOf<Boolean?>(null) }
+    var relayBusy by remember { mutableStateOf(false) }
+
+    var backupBusy by remember { mutableStateOf(false) }
+
+    fun validateOcrInputs(): Result<ParsedOcrEndpoint> {
+        val rawHost = ocrHost.trim()
+        val rawPort = ocrPort.trim()
+        val explicitPort = when {
+            rawPort.isEmpty() -> if ("://" in rawHost || Regex(":\\d+$").containsMatchIn(rawHost)) 0 else DEFAULT_OCR_PORT
+            else -> rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: return Result.failure(IllegalArgumentException("端口须为 1–65535"))
+        }
+        return runCatching {
+            val parsed = OcrClient.parseOcrEndpoint(rawHost, explicitPort)
+            if (parsed.host.isBlank()) throw IllegalArgumentException("请填写 IP 或域名")
+            parsed
+        }.recoverCatching { err ->
+            throw IllegalArgumentException(err.message ?: "服务地址无效")
+        }
+    }
 
     LaunchedEffect(Unit) {
         val st = syncEngine.getRelayStatus()
+        relayStatus = st
         relayMode = st.mode
         deviceLabel = st.deviceLabel
-        relayStatusText = if (st.mode == RelayMode.CUSTOM) "自定义中继" else "官方默认中继"
+        relayStatusText = when {
+            st.mode == RelayMode.CUSTOM && st.customUriSet -> "自定义中继（已配置）"
+            st.mode == RelayMode.CUSTOM -> "自定义中继"
+            else -> "官方默认中继"
+        }
+
+        if (config.ocr.configured) {
+            val res = withContext(Dispatchers.IO) { OcrClient.ping(config.ocr) }
+            ocrPingOk = res.ok
+            if (res.ok) {
+                ocrStatusText = "已连通 ${res.latencyMs}ms"
+            }
+        }
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+        if (uri == null || backupBusy) return@rememberLauncherForActivityResult
+        opScope.launch {
+            backupBusy = true
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -126,10 +190,11 @@ fun SettingsScreen(
                     } ?: error("无法写入文件")
                 }
             }
+            backupBusy = false
             res.onSuccess { count ->
-                snackbarHostState.showSnackbar("已导出 $count 个文件")
+                showToast("已导出 $count 个文件")
             }.onFailure { err ->
-                snackbarHostState.showSnackbar(err.message ?: "导出失败")
+                showToast(err.message ?: "导出失败")
             }
         }
     }
@@ -137,8 +202,9 @@ fun SettingsScreen(
     val restoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+        if (uri == null || backupBusy) return@rememberLauncherForActivityResult
+        opScope.launch {
+            backupBusy = true
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     context.contentResolver.openInputStream(uri)?.use { input ->
@@ -146,11 +212,11 @@ fun SettingsScreen(
                     } ?: error("无法读取备份")
                 }
             }
+            backupBusy = false
             res.onSuccess { restored ->
-                snackbarHostState.showSnackbar("备份已恢复")
                 onBackupRestored(restored)
             }.onFailure { err ->
-                snackbarHostState.showSnackbar(err.message ?: "恢复失败")
+                showToast(err.message ?: "恢复失败")
             }
         }
     }
@@ -177,10 +243,19 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (backupBusy) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = colors.accent,
+                    trackColor = colors.bgInset,
+                )
+            }
+
             // Appearance
             SettingsSection("外观") {
                 Text("主题", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
@@ -188,11 +263,12 @@ fun SettingsScreen(
                     options = listOf("light" to "浅色", "dark" to "深色", "system" to "跟随系统"),
                     selectedKey = config.theme,
                     onSelect = { nextTheme ->
-                        scope.launch {
-                            val updated = withContext(Dispatchers.IO) {
-                                vault.saveConfig { it.copy(theme = nextTheme) }
+                        opScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { vault.saveConfig { it.copy(theme = nextTheme) } }
                             }
-                            onConfigUpdated(updated)
+                            res.onSuccess { onConfigUpdated(it) }
+                                .onFailure { showToast(it.message ?: "保存失败") }
                         }
                     },
                 )
@@ -201,32 +277,56 @@ fun SettingsScreen(
             // Lock & Password
             SettingsSection("锁定与密码") {
                 val isLocal = vaultStatus.authMode != "password"
-                Text("自动锁定", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("自动锁定", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    if (isLocal) {
+                        Text("需先开启密码", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                    }
+                }
                 PillToggleGroup(
                     options = listOf("0" to "从不", "5" to "5分钟", "15" to "15分钟", "30" to "30分钟"),
-                    selectedKey = config.idleLockMin.toString(),
+                    selectedKey = if (isLocal) "0" else config.idleLockMin.toString(),
                     onSelect = { mins ->
                         val minutes = mins.toIntOrNull() ?: 0
-                        scope.launch {
-                            val updated = withContext(Dispatchers.IO) {
-                                vault.saveConfig { it.copy(idleLockMin = minutes) }
+                        if (isLocal) {
+                            if (minutes > 0) showToast("开启密码锁定后可用")
+                            return@PillToggleGroup
+                        }
+                        opScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { vault.saveConfig { it.copy(idleLockMin = minutes) } }
                             }
-                            onConfigUpdated(updated)
-                            if (isLocal && minutes > 0) {
-                                snackbarHostState.showSnackbar("设置密码后生效")
-                            }
+                            res.onSuccess { onConfigUpdated(it) }
+                                .onFailure { showToast(it.message ?: "保存失败") }
                         }
                     },
                 )
 
                 Spacer(Modifier.height(4.dp))
+                val visTransform = if (showPasswords) VisualTransformation.None else PasswordVisualTransformation()
+                val toggleVisibilityIcon: @Composable () -> Unit = {
+                    IconButton(onClick = { showPasswords = !showPasswords }, enabled = !passwordBusy) {
+                        Icon(
+                            imageVector = if (showPasswords) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                        )
+                    }
+                }
+
                 if (!isLocal) {
                     OutlinedTextField(
                         value = currentPassword,
                         onValueChange = { currentPassword = it },
+                        enabled = !passwordBusy,
                         placeholder = { Text("当前密码") },
                         singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = visTransform,
+                        trailingIcon = toggleVisibilityIcon,
                         shape = RoundedCornerShape(RunNoteRadii.sm),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -234,9 +334,11 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = newPassword,
                     onValueChange = { newPassword = it },
+                    enabled = !passwordBusy,
                     placeholder = { Text(if (isLocal) "设置主密码（至少 4 位）" else "新密码（至少 4 位）") },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = visTransform,
+                    trailingIcon = if (isLocal) toggleVisibilityIcon else null,
                     shape = RoundedCornerShape(RunNoteRadii.sm),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -245,16 +347,18 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Button(
+                        enabled = !passwordBusy,
                         onClick = {
                             if (!isLocal && currentPassword.isEmpty()) {
-                                scope.launch { snackbarHostState.showSnackbar("请输入当前密码") }
+                                showToast("请输入当前密码")
                                 return@Button
                             }
                             if (newPassword.length < 4) {
-                                scope.launch { snackbarHostState.showSnackbar("密码至少 4 位") }
+                                showToast("密码至少 4 位")
                                 return@Button
                             }
-                            scope.launch {
+                            opScope.launch {
+                                passwordBusy = true
                                 val res = withContext(Dispatchers.IO) {
                                     runCatching {
                                         vault.setOrChangePassword(
@@ -263,14 +367,15 @@ fun SettingsScreen(
                                         )
                                     }
                                 }
+                                passwordBusy = false
                                 res.onSuccess { updatedStatus ->
                                     currentPassword = ""
                                     newPassword = ""
                                     onVaultStatusUpdated(updatedStatus)
-                                    snackbarHostState.showSnackbar(if (isLocal) "已开启密码锁定" else "密码已更新")
+                                    showToast(if (isLocal) "已开启密码锁定" else "密码已更新")
                                 }.onFailure { err ->
                                     val msg = if (err is VaultAuthException) "当前密码不正确" else (err.message ?: "修改失败")
-                                    snackbarHostState.showSnackbar(msg)
+                                    showToast(msg)
                                 }
                             }
                         },
@@ -282,6 +387,7 @@ fun SettingsScreen(
                     }
                     if (!isLocal) {
                         OutlinedButton(
+                            enabled = !passwordBusy,
                             onClick = onVaultLocked,
                             shape = RoundedCornerShape(RunNoteRadii.pill),
                             modifier = Modifier.weight(1f),
@@ -292,30 +398,13 @@ fun SettingsScreen(
                 }
                 if (!isLocal) {
                     OutlinedButton(
+                        enabled = !passwordBusy,
                         onClick = {
                             if (currentPassword.isEmpty()) {
-                                scope.launch { snackbarHostState.showSnackbar("请输入当前密码") }
+                                showToast("请输入当前密码")
                                 return@OutlinedButton
                             }
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val updatedStatus = vault.removePassword(currentPassword)
-                                        val updatedConfig = vault.getConfig()
-                                        updatedStatus to updatedConfig
-                                    }
-                                }
-                                res.onSuccess { (updatedStatus, updatedConfig) ->
-                                    currentPassword = ""
-                                    newPassword = ""
-                                    onVaultStatusUpdated(updatedStatus)
-                                    onConfigUpdated(updatedConfig)
-                                    snackbarHostState.showSnackbar("已关闭密码锁定")
-                                }.onFailure { err ->
-                                    val msg = if (err is VaultAuthException) "当前密码不正确" else (err.message ?: "关闭失败")
-                                    snackbarHostState.showSnackbar(msg)
-                                }
-                            }
+                            showRemovePasswordConfirm = true
                         },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.45f)),
@@ -329,29 +418,79 @@ fun SettingsScreen(
             // OCR
             SettingsSection("文字识别") {
                 PillToggleGroup(
-                    options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
+                    options = listOf("builtin" to "官方默认", "custom" to "自定义服务"),
                     selectedKey = ocrMode,
                     onSelect = { nextMode ->
+                        if (ocrBusy) return@PillToggleGroup
                         ocrMode = nextMode
                         if (nextMode == "builtin") {
+                            ocrBusy = true
+                            ocrPingOk = null
                             ocrStatusText = "测试中..."
-                            scope.launch {
-                                val portInt = ocrPort.toIntOrNull() ?: DEFAULT_OCR_PORT
-                                withContext(Dispatchers.IO) {
-                                    vault.saveOcrConfig(
-                                        host = ocrHost.trim(),
-                                        port = portInt,
-                                        autoIndex = config.ocr.autoIndex,
-                                        mode = "builtin",
-                                    )
+                            val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
+                            val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
+                            opScope.launch {
+                                val saveRes = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.saveOcrConfig(
+                                            host = preservedHost,
+                                            port = preservedPort,
+                                            autoIndex = ocrAutoIndex,
+                                            mode = "builtin",
+                                        )
+                                        vault.getConfig()
+                                    }
                                 }
-                                val updated = withContext(Dispatchers.IO) { vault.getConfig() }
-                                onConfigUpdated(updated)
-                                val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
-                                ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方默认中继" }
+                                saveRes.onSuccess { updated ->
+                                    onConfigUpdated(updated)
+                                    val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                    ocrPingOk = res.ok
+                                    ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方默认识别" }
+                                }.onFailure { err ->
+                                    ocrPingOk = false
+                                    ocrStatusText = err.message ?: "切换失败"
+                                }
+                                ocrBusy = false
                             }
                         } else {
-                            ocrStatusText = "自定义中继"
+                            val parsedExisting = if (ocrHost.trim().isNotBlank()) {
+                                validateOcrInputs().getOrNull()
+                            } else {
+                                null
+                            }
+                            if (parsedExisting != null) {
+                                ocrHost = parsedExisting.host
+                                ocrPort = parsedExisting.port.toString()
+                                ocrBusy = true
+                                ocrPingOk = null
+                                ocrStatusText = "测试中..."
+                                opScope.launch {
+                                    val saveRes = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            vault.saveOcrConfig(
+                                                host = parsedExisting.host,
+                                                port = parsedExisting.port,
+                                                autoIndex = ocrAutoIndex,
+                                                mode = "custom",
+                                            )
+                                            vault.getConfig()
+                                        }
+                                    }
+                                    saveRes.onSuccess { updated ->
+                                        onConfigUpdated(updated)
+                                        val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                        ocrPingOk = res.ok
+                                        ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "自定义识别服务" }
+                                    }.onFailure {
+                                        ocrPingOk = null
+                                        ocrStatusText = "自定义识别服务"
+                                    }
+                                    ocrBusy = false
+                                }
+                            } else {
+                                ocrPingOk = null
+                                ocrStatusText = "自定义识别服务"
+                            }
                         }
                     },
                 )
@@ -360,25 +499,129 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(ocrStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-                    TextButton(onClick = {
-                        scope.launch {
-                            ocrStatusText = "测试中..."
-                            val portInt = ocrPort.toIntOrNull() ?: DEFAULT_OCR_PORT
-                            val targetConfig = OcrConfig(
-                                host = ocrHost.trim(),
-                                port = portInt,
-                                autoIndex = config.ocr.autoIndex,
-                                mode = ocrMode,
-                            )
-                            val res = withContext(Dispatchers.IO) {
-                                OcrClient.ping(targetConfig)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StatusDot(ok = ocrPingOk)
+                        Text(ocrStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    }
+                    TextButton(
+                        enabled = !ocrBusy,
+                        onClick = {
+                            opScope.launch {
+                                ocrBusy = true
+                                ocrPingOk = null
+                                ocrStatusText = "测试中..."
+                                val parsedCustom = if (ocrMode == "custom") {
+                                    val parsed = validateOcrInputs().getOrElse { err ->
+                                        ocrBusy = false
+                                        ocrPingOk = false
+                                        ocrStatusText = err.message ?: "地址无效"
+                                        showToast(ocrStatusText)
+                                        return@launch
+                                    }
+                                    ocrHost = parsed.host
+                                    ocrPort = parsed.port.toString()
+                                    parsed
+                                } else {
+                                    null
+                                }
+                                val targetConfig = if (parsedCustom != null) {
+                                    OcrConfig(host = parsedCustom.host, port = parsedCustom.port, autoIndex = ocrAutoIndex, mode = "custom")
+                                } else {
+                                    OcrConfig(host = config.ocr.host, port = config.ocr.port, autoIndex = ocrAutoIndex, mode = "builtin")
+                                }
+                                val res = withContext(Dispatchers.IO) {
+                                    OcrClient.ping(targetConfig)
+                                }
+                                if (res.ok && parsedCustom != null) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            vault.saveOcrConfig(
+                                                host = parsedCustom.host,
+                                                port = parsedCustom.port,
+                                                autoIndex = ocrAutoIndex,
+                                                mode = "custom",
+                                            )
+                                            vault.getConfig()
+                                        }
+                                    }.onSuccess { updated ->
+                                        onConfigUpdated(updated)
+                                    }
+                                }
+                                ocrBusy = false
+                                ocrPingOk = res.ok
+                                ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
                             }
-                            ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
-                        }
-                    }) {
+                        },
+                    ) {
                         Text("测试", color = colors.accent)
                     }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("自动索引识图文字", style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
+                    Switch(
+                        checked = ocrAutoIndex,
+                        enabled = !ocrBusy,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onAccent,
+                            checkedTrackColor = colors.accent,
+                        ),
+                        onCheckedChange = { checked ->
+                            ocrAutoIndex = checked
+                            val parsedCustom = if (ocrMode == "custom" && ocrHost.trim().isNotBlank()) {
+                                validateOcrInputs().getOrNull()
+                            } else {
+                                null
+                            }
+                            if (parsedCustom != null) {
+                                ocrHost = parsedCustom.host
+                                ocrPort = parsedCustom.port.toString()
+                            }
+                            val portSnapshot = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+                            val modeSnapshot = ocrMode
+                            opScope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        if (parsedCustom != null) {
+                                            vault.saveOcrConfig(
+                                                host = parsedCustom.host,
+                                                port = parsedCustom.port,
+                                                autoIndex = checked,
+                                                mode = "custom",
+                                            )
+                                            vault.getConfig()
+                                        } else {
+                                            vault.saveConfig { cur ->
+                                                val nextMode = when {
+                                                    modeSnapshot == "builtin" -> "builtin"
+                                                    modeSnapshot == "custom" && cur.ocr.host.isNotBlank() -> "custom"
+                                                    else -> cur.ocr.mode
+                                                }
+                                                cur.copy(
+                                                    ocr = cur.ocr.copy(
+                                                        autoIndex = checked,
+                                                        port = portSnapshot ?: cur.ocr.port,
+                                                        mode = nextMode,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                res.onSuccess { onConfigUpdated(it) }
+                                    .onFailure {
+                                        ocrAutoIndex = !checked
+                                        showToast(it.message ?: "保存失败")
+                                    }
+                            }
+                        },
+                    )
                 }
                 if (ocrMode == "custom") {
                     Row(
@@ -388,6 +631,7 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = ocrHost,
                             onValueChange = { ocrHost = it },
+                            enabled = !ocrBusy,
                             placeholder = { Text("IP 或域名") },
                             singleLine = true,
                             shape = RoundedCornerShape(RunNoteRadii.sm),
@@ -396,6 +640,7 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = ocrPort,
                             onValueChange = { ocrPort = it },
+                            enabled = !ocrBusy,
                             placeholder = { Text("18620") },
                             singleLine = true,
                             shape = RoundedCornerShape(RunNoteRadii.sm),
@@ -403,33 +648,47 @@ fun SettingsScreen(
                         )
                     }
                     Button(
+                        enabled = !ocrBusy && ocrHost.isNotBlank(),
                         onClick = {
-                            scope.launch {
-                                val portInt = ocrPort.toIntOrNull() ?: DEFAULT_OCR_PORT
+                            opScope.launch {
+                                val parsed = validateOcrInputs().getOrElse { err ->
+                                    val msg = err.message ?: "服务地址无效"
+                                    ocrPingOk = false
+                                    ocrStatusText = msg
+                                    showToast(msg)
+                                    return@launch
+                                }
+                                ocrHost = parsed.host
+                                ocrPort = parsed.port.toString()
+                                ocrBusy = true
+                                ocrPingOk = null
                                 val saveRes = withContext(Dispatchers.IO) {
                                     runCatching {
                                         vault.saveOcrConfig(
-                                            host = ocrHost.trim(),
-                                            port = portInt,
-                                            autoIndex = config.ocr.autoIndex,
+                                            host = parsed.host,
+                                            port = parsed.port,
+                                            autoIndex = ocrAutoIndex,
                                             mode = "custom",
                                         )
                                         vault.getConfig()
                                     }
                                 }
                                 val updated = saveRes.getOrElse { err ->
+                                    ocrBusy = false
                                     val msg = err.message ?: "服务地址无效"
+                                    ocrPingOk = false
                                     ocrStatusText = msg
-                                    snackbarHostState.showSnackbar(msg)
+                                    showToast(msg)
                                     return@launch
                                 }
                                 onConfigUpdated(updated)
                                 val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                ocrBusy = false
+                                ocrPingOk = res.ok
                                 ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "已保存" }
-                                snackbarHostState.showSnackbar("已保存识别服务")
+                                showToast("已保存识别服务")
                             }
                         },
-                        enabled = ocrHost.isNotBlank(),
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.fillMaxWidth(),
@@ -439,7 +698,7 @@ fun SettingsScreen(
                     OcrDeployGuideCard(
                         onCopy = {
                             clipboard.setText(AnnotatedString(OcrClient.OCR_DEPLOY_CMD))
-                            scope.launch { snackbarHostState.showSnackbar("已复制命令") }
+                            showToast("已复制命令")
                         },
                     )
                 }
@@ -451,13 +710,24 @@ fun SettingsScreen(
                     options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
                     selectedKey = if (relayMode == RelayMode.CUSTOM) "custom" else "builtin",
                     onSelect = { key ->
+                        if (relayBusy) return@PillToggleGroup
                         val next = if (key == "custom") RelayMode.CUSTOM else RelayMode.BUILTIN
                         relayMode = next
                         if (next == RelayMode.BUILTIN) {
-                            scope.launch {
+                            opScope.launch {
+                                relayBusy = true
+                                relayPingOk = null
+                                relayStatusText = "切换中..."
                                 val res = syncEngine.useDefaultRelay(deviceLabel)
-                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else "官方默认中继"
+                                relayStatus = syncEngine.getRelayStatus()
+                                relayBusy = false
+                                relayPingOk = res.ok
+                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方默认中继" }
+                                showToast(if (res.ok) "已切换为官方默认中继" else relayStatusText)
                             }
+                        } else {
+                            relayPingOk = null
+                            relayStatusText = if (relayStatus.customUriSet) "自定义中继（已配置）" else "自定义中继"
                         }
                     },
                 )
@@ -466,71 +736,131 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(relayStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-                    TextButton(onClick = {
-                        scope.launch {
-                            relayStatusText = "测试中..."
-                            val res = syncEngine.ping()
-                            relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
-                        }
-                    }) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StatusDot(ok = relayPingOk)
+                        Text(relayStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    }
+                    TextButton(
+                        enabled = !relayBusy,
+                        onClick = {
+                            opScope.launch {
+                                relayBusy = true
+                                relayPingOk = null
+                                relayStatusText = "测试中..."
+                                val res = syncEngine.ping()
+                                relayBusy = false
+                                relayPingOk = res.ok
+                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                            }
+                        },
+                    ) {
                         Text("测试", color = colors.accent)
                     }
                 }
-                if (relayMode == RelayMode.CUSTOM) {
-                    OutlinedTextField(
-                        value = deviceLabel,
-                        onValueChange = { deviceLabel = it },
-                        label = { Text("本机名称") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                OutlinedTextField(
+                    value = deviceLabel,
+                    onValueChange = { deviceLabel = it },
+                    enabled = !relayBusy,
+                    label = { Text("本机名称") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(RunNoteRadii.sm),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (relayMode == RelayMode.BUILTIN) {
+                    OutlinedButton(
+                        enabled = !relayBusy && deviceLabel.isNotBlank(),
+                        onClick = {
+                            opScope.launch {
+                                relayBusy = true
+                                syncEngine.setDeviceLabel(deviceLabel)
+                                relayStatus = syncEngine.getRelayStatus()
+                                relayBusy = false
+                                showToast("已保存本机名称")
+                            }
+                        },
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
                         modifier = Modifier.fillMaxWidth(),
-                    )
+                    ) {
+                        Text("保存名称", color = colors.textPrimary)
+                    }
+                } else {
                     OutlinedTextField(
                         value = customRelayUri,
                         onValueChange = { customRelayUri = it },
-                        placeholder = { Text("粘贴 synctool://relay?... 中继链接") },
+                        enabled = !relayBusy,
+                        placeholder = {
+                            Text(
+                                if (relayStatus.customUriSet) "已保存自定义中继，粘贴新链接可替换"
+                                else "粘贴 synctool://relay?... 中继链接"
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(RunNoteRadii.sm),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(
+                        enabled = !relayBusy && (customRelayUri.isNotBlank() || (relayStatus.customUriSet && deviceLabel.isNotBlank())),
                         onClick = {
-                            scope.launch {
-                                val res = syncEngine.configureCustomRelay(customRelayUri, deviceLabel)
-                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
+                            opScope.launch {
+                                relayBusy = true
+                                if (customRelayUri.isNotBlank()) {
+                                    relayPingOk = null
+                                    val res = syncEngine.configureCustomRelay(customRelayUri, deviceLabel)
+                                    relayStatus = syncEngine.getRelayStatus()
+                                    relayBusy = false
+                                    relayPingOk = res.ok
+                                    relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
+                                    if (res.ok) {
+                                        customRelayUri = ""
+                                        showToast("已保存自定义中继")
+                                    } else {
+                                        showToast(relayStatusText)
+                                    }
+                                } else {
+                                    syncEngine.setDeviceLabel(deviceLabel)
+                                    relayStatus = syncEngine.getRelayStatus()
+                                    relayBusy = false
+                                    showToast("已保存本机名称")
+                                }
                             }
                         },
-                        enabled = customRelayUri.isNotBlank(),
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("保存中继")
+                        Text("保存")
                     }
                     RelayDeployGuideCard(
                         onCopy = {
                             clipboard.setText(AnnotatedString(RelayConfig.RELAY_DEPLOY_CMD))
-                            scope.launch { snackbarHostState.showSnackbar("已复制命令") }
+                            showToast("已复制命令")
                         },
                     )
                 }
             }
 
-            // Backup
-            SettingsSection("备份与恢复") {
+            // Backup & Cache
+            SettingsSection("备份与缓存") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = { exportLauncher.launch("runnote-backup.rnbak") },
+                        enabled = !backupBusy,
+                        onClick = {
+                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                            exportLauncher.launch("RunNote_Backup_$ts.rnbak")
+                        },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("导出备份", color = colors.textPrimary)
                     }
                     OutlinedButton(
+                        enabled = !backupBusy,
                         onClick = { restoreLauncher.launch(arrayOf("*/*")) },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         modifier = Modifier.weight(1f),
@@ -538,11 +868,93 @@ fun SettingsScreen(
                         Text("恢复备份", color = colors.textPrimary)
                     }
                 }
+                OutlinedButton(
+                    enabled = !backupBusy,
+                    onClick = {
+                        opScope.launch {
+                            backupBusy = true
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { vault.pruneOrphanAssets() }
+                            }
+                            backupBusy = false
+                            res.onSuccess { removed ->
+                                showToast(if (removed > 0) "已清理 $removed 个无用附件" else "暂无无用附件")
+                            }.onFailure { err ->
+                                showToast(err.message ?: "清理失败")
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("清理无用附件缓存", color = colors.textPrimary)
+                }
             }
 
             Spacer(Modifier.height(16.dp))
         }
     }
+
+    if (showRemovePasswordConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRemovePasswordConfirm = false },
+            containerColor = colors.bgSurface,
+            title = { Text("关闭密码锁定", color = colors.textPrimary) },
+            text = { Text("关闭后将取消密码与自动锁定。", color = colors.textSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRemovePasswordConfirm = false
+                        opScope.launch {
+                            passwordBusy = true
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val updatedStatus = vault.removePassword(currentPassword)
+                                    val updatedConfig = vault.getConfig()
+                                    updatedStatus to updatedConfig
+                                }
+                            }
+                            passwordBusy = false
+                            res.onSuccess { (updatedStatus, updatedConfig) ->
+                                currentPassword = ""
+                                newPassword = ""
+                                onVaultStatusUpdated(updatedStatus)
+                                onConfigUpdated(updatedConfig)
+                                showToast("已关闭密码锁定")
+                            }.onFailure { err ->
+                                val msg = if (err is VaultAuthException) "当前密码不正确" else (err.message ?: "关闭失败")
+                                showToast(msg)
+                            }
+                        }
+                    },
+                ) {
+                    Text("关闭", color = colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemovePasswordConfirm = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun StatusDot(ok: Boolean?) {
+    val colors = RunNoteTheme.colors
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .clip(CircleShape)
+            .background(
+                when (ok) {
+                    true -> colors.success
+                    false -> colors.danger
+                    null -> colors.accent
+                }
+            ),
+    )
 }
 
 @Composable
@@ -567,7 +979,7 @@ private fun OcrDeployGuideCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "自建识别中继部署命令（Docker，放行 TCP 18620）",
+                    text = "自建识别服务部署命令（Docker，放行 TCP 18620）",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary,
                     modifier = Modifier.weight(1f),
