@@ -1,10 +1,16 @@
 package com.yellowdking.runnote.data
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -16,6 +22,7 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
@@ -636,5 +643,167 @@ class VaultCryptoAndManagerTest {
         assertEquals("conflict", res.action)
         assertEquals("LOCAL_OCR_KEEP_999", res.summary.ocrText)
         assertEquals("LOCAL_OCR_KEEP_999", res.conflictCopy?.ocrText)
+    }
+
+    @Test
+    fun goldenVectorsArgon2idBackupRestoreSyncIsolationAndContentHashes() {
+        val rawStream = javaClass.getResourceAsStream("/golden_vectors.json")
+        assertNotNull("Missing /golden_vectors.json test resource", rawStream)
+        val root = RunNoteJson.parseToJsonElement(
+            rawStream!!.use { it.readBytes().toString(Charsets.UTF_8) }
+        ).jsonObject
+
+        // 1. RNVT compressed & uncompressed envelopes
+        val envSection = root.getValue("rnvtEnvelopes").jsonObject
+        val dek = VaultCrypto.b64Decode(envSection.getValue("dekBase64").jsonPrimitive.content)
+        for (item in envSection.getValue("cases").jsonArray) {
+            val c = item.jsonObject
+            val kind = c.getValue("kind").jsonPrimitive.int
+            val fileId = c.getValue("fileId").jsonPrimitive.content
+            val expectedPlain = VaultCrypto.b64Decode(c.getValue("plaintextBase64").jsonPrimitive.content)
+            val envBytes = VaultCrypto.b64Decode(c.getValue("envelopeBase64").jsonPrimitive.content)
+            val decrypted = VaultCrypto.decryptEnvelope(envBytes, dek, expectedKind = kind, fileId = fileId)
+            assertArrayEquals("Envelope mismatch for ${c.getValue("name").jsonPrimitive.content}", expectedPlain, decrypted)
+        }
+
+        // 2. Dual-KDF (argon2id + pbkdf2_sha256) key derivation & .rnbak restore with sync_state.enc isolation
+        val kb = root.getValue("kdfAndBackups").jsonObject
+        val password = kb.getValue("password").jsonPrimitive.content
+        val expectedNoteIds = kb.getValue("expectedNoteIds").jsonArray.map { it.jsonPrimitive.content }.toSet()
+
+        val argonSec = kb.getValue("argon2id").jsonObject
+        val argonManifest = RunNoteJson.decodeFromString(
+            VaultManifest.serializer(),
+            argonSec.getValue("manifestSample").toString(),
+        )
+        assertNotNull(argonManifest.kdf)
+        assertEquals(32, argonManifest.kdf!!.resolvedKeyLen)
+        assertEquals(65_536, argonManifest.kdf!!.resolvedMemoryCostKiB)
+        assertEquals(4, argonManifest.kdf!!.resolvedLanes)
+
+        val argonVecKdf = RunNoteJson.decodeFromString(
+            KdfParams.serializer(),
+            buildJsonObject {
+                argonSec.getValue("params").jsonObject.forEach { (k, v) -> put(k, v) }
+                put("salt", argonSec.getValue("saltBase64").jsonPrimitive.content)
+            }.toString(),
+        )
+        assertArrayEquals(
+            VaultCrypto.b64Decode(argonSec.getValue("derivedKekBase64").jsonPrimitive.content),
+            VaultCrypto.deriveKek(password, argonVecKdf),
+        )
+
+        val pbkdfSec = kb.getValue("pbkdf2_sha256").jsonObject
+        val pbkdfVecKdf = RunNoteJson.decodeFromString(
+            KdfParams.serializer(),
+            buildJsonObject {
+                pbkdfSec.getValue("params").jsonObject.forEach { (k, v) -> put(k, v) }
+                put("salt", pbkdfSec.getValue("saltBase64").jsonPrimitive.content)
+            }.toString(),
+        )
+        assertArrayEquals(
+            VaultCrypto.b64Decode(pbkdfSec.getValue("derivedKekBase64").jsonPrimitive.content),
+            VaultCrypto.deriveKek(password, pbkdfVecKdf),
+        )
+
+        val argonRnbakBytes = VaultCrypto.b64Decode(argonSec.getValue("rnbakBase64").jsonPrimitive.content)
+        assertTrue(argonSec.getValue("containsForeignSyncState").jsonPrimitive.boolean)
+
+        // 2a. Fresh vault restores Windows argon2id .rnbak: skips foreign sync_state.enc, unlocks, changes & removes password
+        val freshDir = File(tmpDir.root, "golden_fresh_argon2")
+        val vmFresh = newVault(freshDir)
+        val rFresh = vmFresh.restoreBackup(ByteArrayInputStream(argonRnbakBytes))
+        assertTrue(rFresh.needsUnlock)
+        assertFalse("Foreign sync_state.enc must not be staged", vmFresh.syncStateFile.exists())
+        vmFresh.unlock(password)
+        assertNull(vmFresh.loadSyncState())
+        val restoredIds = vmFresh.listNotes().map { it.id }.toSet()
+        assertEquals(expectedNoteIds, restoredIds)
+        for (nid in expectedNoteIds) {
+            assertTrue(vmFresh.getNote(nid).title.isNotBlank())
+        }
+        vmFresh.setOrChangePassword(password, "Rotated#2026")
+        val stLocal = vmFresh.removePassword("Rotated#2026")
+        assertEquals("local", stLocal.authMode)
+        assertEquals(expectedNoteIds, vmFresh.listNotes().map { it.id }.toSet())
+
+        // 2b. Existing unlocked Android vault restores Windows argon2id .rnbak: preserves local VaultKeyStore masterSeed
+        val liveDir = File(tmpDir.root, "golden_live_preserve_sync")
+        val vmLive = newVault(liveDir)
+        vmLive.initVault(mode = "local")
+        val localSeedBefore = runBlocking {
+            com.yellowdking.runnote.sync.VaultKeyStore(vmLive).loadOrCreateMasterSeed()
+        }
+        assertTrue(vmLive.syncStateFile.isFile)
+        val rLive = vmLive.restoreBackup(ByteArrayInputStream(argonRnbakBytes))
+        assertTrue(rLive.needsUnlock)
+        vmLive.unlock(password)
+        val localSeedAfter = runBlocking {
+            com.yellowdking.runnote.sync.VaultKeyStore(vmLive).loadOrCreateMasterSeed()
+        }
+        assertArrayEquals(
+            "Local device sync masterSeed must be preserved across cross-vault .rnbak restore",
+            localSeedBefore,
+            localSeedAfter,
+        )
+        assertEquals(expectedNoteIds, vmLive.listNotes().map { it.id }.toSet())
+
+        // 2c. PBKDF2 golden .rnbak also restores & isolates sync_state.enc
+        val pbkdfDir = File(tmpDir.root, "golden_pbkdf2_bak")
+        val vmPbkdf = newVault(pbkdfDir)
+        val pbkdfRnbakBytes = VaultCrypto.b64Decode(pbkdfSec.getValue("rnbakBase64").jsonPrimitive.content)
+        assertTrue(vmPbkdf.restoreBackup(ByteArrayInputStream(pbkdfRnbakBytes)).needsUnlock)
+        assertFalse(vmPbkdf.syncStateFile.exists())
+        vmPbkdf.unlock(password)
+        assertEquals(expectedNoteIds, vmPbkdf.listNotes().map { it.id }.toSet())
+
+        // 3. Canonical JSON & NFC contentHash vectors (all 5 boundary cases)
+        for (item in root.getValue("canonicalContentHashes").jsonArray) {
+            val vec = item.jsonObject
+            val id = vec.getValue("id").jsonPrimitive.content
+            val nObj = vec.getValue("note").jsonObject
+            val note = Note(
+                id = id,
+                type = nObj.getValue("type").jsonPrimitive.content,
+                title = nObj.getValue("title").jsonPrimitive.content,
+                tags = nObj.getValue("tags").jsonArray.map { it.jsonPrimitive.content },
+                content = nObj.getValue("content").jsonObject,
+            )
+            val expectedHash = vec.getValue("expectedContentHash").jsonPrimitive.content
+            assertEquals("Content hash mismatch for $id", expectedHash, computeNoteContentHash(note))
+        }
+
+        // 4. OHP-v1 golden vectors
+        val ohp = root.getValue("ohpV1Vectors").jsonObject
+        val hs = ohp.getValue("handshake").jsonObject
+        assertEquals(
+            hs.getValue("expectedProof").jsonPrimitive.content,
+            OcrClient.computeHandshakeProof(
+                ts = hs.getValue("timestamp").jsonPrimitive.long,
+                clientNonce = hs.getValue("clientNonce").jsonPrimitive.content,
+                clientName = hs.getValue("clientName").jsonPrimitive.content,
+            ),
+        )
+        val sk = ohp.getValue("sessionKeyDerivation").jsonObject
+        val derivedSk = OcrClient.deriveSessionKey(
+            sk.getValue("clientNonce").jsonPrimitive.content,
+            sk.getValue("serverNonce").jsonPrimitive.content,
+        )
+        assertEquals(sk.getValue("expectedSessionKey").jsonPrimitive.content, derivedSk)
+        for (srEl in ohp.getValue("signedRequests").jsonArray) {
+            val sr = srEl.jsonObject
+            val hdrs = OcrClient.buildHmacHeaders(
+                sessionKey = derivedSk,
+                method = sr.getValue("method").jsonPrimitive.content,
+                pathWithQuery = sr.getValue("pathWithQuery").jsonPrimitive.content,
+                body = VaultCrypto.b64Decode(sr.getValue("bodyBase64").jsonPrimitive.content),
+                ticket = sr.getValue("ticket").jsonPrimitive.content,
+                timestamp = sr.getValue("timestamp").jsonPrimitive.content.toLong(),
+                nonce = sr.getValue("nonce").jsonPrimitive.content,
+            )
+            val expHdrs = sr.getValue("expectedHeaders").jsonObject
+            assertEquals(expHdrs.getValue("X-OCR-Signature").jsonPrimitive.content, hdrs["X-OCR-Signature"])
+            assertEquals(expHdrs.getValue("X-OCR-Ticket").jsonPrimitive.content, hdrs["X-OCR-Ticket"])
+        }
     }
 }

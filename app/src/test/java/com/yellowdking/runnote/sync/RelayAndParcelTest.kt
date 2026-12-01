@@ -375,7 +375,7 @@ class RelayAndParcelTest {
     @Test
     fun synctoolV041ClientHeaderRelayCapsDeployCmdAndErrorMapping() {
         assertEquals(
-            "synctool-kotlin/0.4.1",
+            "synctool-kotlin/0.4.2",
             com.yellowdking.synctool.client.SyncTransport.CLIENT_AGENT_HEADER,
         )
 
