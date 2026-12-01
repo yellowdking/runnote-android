@@ -466,6 +466,7 @@ internal val ASSET_ID_REGEX = Regex("^[a-f0-9]{64}$")
 internal val SAFE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,96}$")
 private val TEXT_ASSET_REF_REGEX = Regex("""(?:data-asset-id=["']|asset://)([a-f0-9]{64})""", RegexOption.IGNORE_CASE)
 private val MD_ASSET_IMG_REGEX = Regex("^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
+private val MD_INLINE_ASSET_IMG_REGEX = Regex("!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", RegexOption.IGNORE_CASE)
 private val MD_HEADING_REGEX = Regex("^(#{1,3})\\s+(.*)$")
 private val MD_CHECKLIST_REGEX = Regex("^[-*]\\s+\\[([ xX])\\]\\s*(.*)$")
 private val MD_UL_REGEX = Regex("^[-*+]\\s+(.*)$")
@@ -707,7 +708,8 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
         "text" -> {
             val htmlStr = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val mdStr = content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val plain = stripHtml(htmlStr).ifBlank { mdStr.trim() }
+            val rawPlain = stripHtml(htmlStr).ifBlank { stripHtml(markdownToHtml(mdStr)) }
+            val plain = MD_INLINE_ASSET_IMG_REGEX.replace(rawPlain, " ").replace(WS_REGEX, " ").trim()
             if (plain.isNotEmpty()) parts.add(plain)
             val embeds = content["embeds"] as? JsonArray
             embeds?.forEach { item ->

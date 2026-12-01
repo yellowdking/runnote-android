@@ -66,8 +66,27 @@ jobs:
           if [ -f /tmp/ci_gradle.log ]; then
             grep -E "^e: " /tmp/ci_gradle.log | head -n 10 | while IFS= read -r line; do
               echo "::error::$line"
-            done
+            done || true
           fi
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          for path in sorted(glob.glob("app/build/test-results/testDebugUnitTest/*.xml")):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception:
+                  continue
+              for tc in root.iter("testcase"):
+                  cls = tc.attrib.get("classname", "")
+                  name = tc.attrib.get("name", "")
+                  for tag in ("failure", "error"):
+                      for node in tc.findall(tag):
+                          raw = (node.attrib.get("message") or "") + "\n" + (node.text or "")
+                          lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                          first = lines[0] if lines else tag
+                          loc = next((ln for ln in lines if "com.yellowdking." in ln and ".kt:" in ln), "")
+                          detail = f"{first} ({loc})" if loc and loc not in first else first
+                          print(f"::error::{cls}.{name}: {detail}")
+          PY
 
       - name: Prepare APK Artifact
         run: |
