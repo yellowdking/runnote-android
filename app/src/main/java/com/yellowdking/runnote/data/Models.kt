@@ -50,7 +50,7 @@ data class OcrConfig(
 
 fun OcrConfig.effectiveEndpoint(): Pair<String, Int> =
     if (mode != "custom") {
-        OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT
+        OcrClient.unsealBuiltinEndpoint()
     } else {
         host to port
     }
