@@ -418,7 +418,20 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
             cont.invokeOnCancellation {
                 call.cancel()
             }
-            call.enqueue(object : Callback {\n                override fun onFailure(call: Call, e: IOException) {\n                    if (cont.isCancelled) return\n                    cont.resumeWithException(classifyIoException(e))\n                }\n\n                override fun onResponse(call: Call, response: Response) {\n                    if (cont.isCancelled) {\n                        response.close()\n                        return\n                    }\n                    cont.resume(response)\n                }\n            })
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isCancelled) return
+                    cont.resumeWithException(classifyIoException(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isCancelled) {
+                        response.close()
+                        return
+                    }
+                    cont.resume(response)
+                }
+            })
         }
     }
 
