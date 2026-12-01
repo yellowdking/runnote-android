@@ -360,7 +360,7 @@ class RelayAndParcelTest {
 
         val embedded = RelayConfig.extractEmbeddedRelayProfile(oneshotUri)
         assertNotNull(embedded)
-        assertEquals("https://example.com:54843", embedded!!.baseUrl)
+        assertEquals("https://example.com:54843", embedded!!.endpoint)
         assertEquals(keyB64, embedded.accessKey)
 
         val (parsedRoom, parsedOob) = com.yellowdking.synctool.client.parseRoomInput(oneshotUri)

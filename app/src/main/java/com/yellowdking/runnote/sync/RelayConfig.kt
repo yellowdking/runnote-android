@@ -6,6 +6,7 @@ import com.yellowdking.synctool.envelope.ErrorCode
 import com.yellowdking.synctool.envelope.RelayProfile
 import com.yellowdking.synctool.envelope.SyncError
 import com.yellowdking.synctool.envelope.SyncUri
+import com.yellowdking.synctool.envelope.TlsMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -166,11 +167,14 @@ object RelayConfig {
                     null
                 } else {
                     val canon = KeysAndAuth.canonicalRelayOrigin(offer.endpoint)
+                    val tlsMode = if (offer.spkiPins.isNotEmpty()) TlsMode.SPKI_PIN else TlsMode.SYSTEM_CA
                     RelayProfile(
+                        relayId = KeysAndAuth.deriveRelayId(canon),
                         endpoint = canon,
                         accessKey = offer.accessKey,
+                        tlsMode = tlsMode,
                         spkiPins = offer.spkiPins,
-                        relayId = KeysAndAuth.deriveRelayId(canon),
+                        legacySpkiSha256 = offer.spkiPin,
                     )
                 }
             } finally {

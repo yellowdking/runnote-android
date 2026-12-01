@@ -225,48 +225,53 @@ class OcrClientTest {
     fun clockSkewRetryAndMalformedJsonAndFallbackPreprocess() = runTest {
         OcrClient.clearSessionCache()
         val handshakeCount = AtomicInteger(0)
-        val server = MockWebServer()
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                return when (request.path) {
-                    "/v1/handshake" -> {
-                        val n = handshakeCount.incrementAndGet()
-                        val srvTime = System.currentTimeMillis() / 1000.0 + 300.0
-                        if (n == 1) {
-                            MockResponse().setResponseCode(409).setBody("""{"server_time":$srvTime}""")
-                        } else {
-                            MockResponse().setResponseCode(200).setBody(
-                                """{"ticket":"t_skew","server_nonce":"s_skew","expires_in":600,"server_time":$srvTime}"""
-                            )
+        val localServer = MockWebServer()
+        localServer.start()
+        val badServer = MockWebServer()
+        badServer.start()
+        try {
+            localServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.path) {
+                        "/v1/handshake" -> {
+                            val n = handshakeCount.incrementAndGet()
+                            val srvTime = System.currentTimeMillis() / 1000.0 + 300.0
+                            if (n == 1) {
+                                MockResponse().setResponseCode(409).setBody("""{"server_time":$srvTime}""")
+                            } else {
+                                MockResponse().setResponseCode(200).setBody(
+                                    """{"ticket":"t_skew","server_nonce":"s_skew","expires_in":600,"server_time":$srvTime}"""
+                                )
+                            }
                         }
+                        "/v1/ocr?format=text" -> MockResponse().setResponseCode(200).setBody("时偏重试成功")
+                        else -> MockResponse().setResponseCode(404)
                     }
-                    "/v1/ocr?format=text" -> MockResponse().setResponseCode(200).setBody("时偏重试成功")
-                    else -> MockResponse().setResponseCode(404)
                 }
             }
+
+            val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+            val (preBytes, preMime) = OcrClient.preprocessImageForOcr(img, "image/png")
+            assertEquals("image/png", preMime)
+            assertTrue(preBytes.contentEquals(img))
+
+            val res = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = localServer.port)
+            assertTrue(res.ok)
+            assertEquals("时偏重试成功", res.text)
+            assertEquals(2, handshakeCount.get())
+
+            OcrClient.clearSessionCache()
+            badServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(200).setBody("not-json")
+            }
+            val badRes = OcrClient.ping("127.0.0.1", badServer.port)
+            assertFalse(badRes.ok)
+            assertEquals("SERVER_ERROR", badRes.code)
+        } finally {
+            localServer.shutdown()
+            badServer.shutdown()
         }
-
-        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
-        val (preBytes, preMime) = OcrClient.preprocessImageForOcr(img, "image/png")
-        assertEquals("image/png", preMime)
-        assertTrue(preBytes.contentEquals(img))
-
-        val res = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
-        assertTrue(res.ok)
-        assertEquals("时偏重试成功", res.text)
-        assertEquals(2, handshakeCount.get())
-
-        OcrClient.clearSessionCache()
-        val badServer = MockWebServer()
-        badServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse =
-                MockResponse().setResponseCode(200).setBody("not-json")
-        }
-        val badRes = OcrClient.ping("127.0.0.1", badServer.port)
-        assertFalse(badRes.ok)
-        assertEquals("SERVER_ERROR", badRes.code)
-        server.shutdown()
-        badServer.shutdown()
     }
 
     @Test
