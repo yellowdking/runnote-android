@@ -101,6 +101,7 @@ data class RelayCaps(
     @SerialName("server_ts") val serverTs: Long = 0L,
     @SerialName("cert_expires_at") val certExpiresAt: Long = 0L,
     @SerialName("cert_rotate_recommended") val certRotateRecommended: Boolean = false,
+    @SerialName("spool_ephemeral_wrap") val spoolEphemeralWrap: Boolean = false,
     @SerialName("crypto_plaintext_block_bytes") val cryptoPlaintextBlockBytes: Int = 65536,
     @SerialName("crypto_block_bytes") val cryptoBlockBytes: Int = 65552,
     val streaming: StreamingCaps = StreamingCaps(),
@@ -367,6 +368,7 @@ internal data class MailboxItemsResp(
 
 @Serializable
 internal data class MailboxPollResp(
+    @SerialName("item_id") val itemId: String = "",
     val items: List<InboxWatchEvent> = emptyList(),
     @SerialName("server_ts") val serverTs: Long = 0L,
 )

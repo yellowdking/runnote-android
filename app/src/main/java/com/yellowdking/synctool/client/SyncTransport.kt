@@ -418,20 +418,7 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
             cont.invokeOnCancellation {
                 call.cancel()
             }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isCancelled) return
-                    cont.resumeWithException(classifyIoException(e))
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (cont.isCancelled) {
-                        response.close()
-                        return
-                    }
-                    cont.resume(response)
-                }
-            })
+            call.enqueue(object : Callback {\n                override fun onFailure(call: Call, e: IOException) {\n                    if (cont.isCancelled) return\n                    cont.resumeWithException(classifyIoException(e))\n                }\n\n                override fun onResponse(call: Call, response: Response) {\n                    if (cont.isCancelled) {\n                        response.close()\n                        return\n                    }\n                    cont.resume(response)\n                }\n            })
         }
     }
 
@@ -555,7 +542,7 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
     }
 
     companion object {
-        const val CLIENT_AGENT_HEADER: String = "synctool-kotlin/0.3.0"
+        internal const val CLIENT_AGENT_HEADER: String = "synctool-kotlin/0.4.1"
         private const val MAX_CONTROL_RESPONSE_BYTES: Int = 4 * 1024 * 1024
         private const val SSE_READ_IDLE_TIMEOUT_SEC: Long = 60L
         private const val MIN_VALID_SERVER_TS: Long = 1_700_000_000L
