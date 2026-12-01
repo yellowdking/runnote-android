@@ -180,16 +180,20 @@ class OcrClientTest {
     @Test
     fun ocrConfigBuiltinModeEffectiveEndpointAndDeployCmd() {
         // Default OcrConfig is builtin and ready out of the box
+        val unsealedBuiltin = OcrClient.unsealBuiltinEndpoint()
+        assertTrue(unsealedBuiltin.first.isNotBlank())
+        assertEquals(OcrClient.BUILTIN_OCR_PORT, unsealedBuiltin.second)
+
         val defCfg = OcrConfig()
         assertEquals("builtin", defCfg.mode)
         assertTrue(defCfg.configured)
-        assertEquals(OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT, defCfg.effectiveEndpoint())
+        assertEquals(unsealedBuiltin, defCfg.effectiveEndpoint())
 
         // Backward-compatible deserialization of legacy JSON without "mode" defaults to builtin
         val legacy = RunNoteJson.decodeFromString<OcrConfig>("""{"host":"","port":18620,"autoIndex":true}""")
         assertEquals("builtin", legacy.mode)
         assertTrue(legacy.configured)
-        assertEquals(OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT, legacy.effectiveEndpoint())
+        assertEquals(unsealedBuiltin, legacy.effectiveEndpoint())
 
         // Custom mode uses user host/port and requires non-blank host for configured
         val emptyCustom = OcrConfig(host = "", port = 18620, mode = "custom")
@@ -219,7 +223,7 @@ class OcrClientTest {
             val savedBuiltin = vm.saveOcrConfig("", 18620, autoIndex = true, mode = "builtin")
             assertEquals("builtin", savedBuiltin.mode)
             assertTrue(savedBuiltin.configured)
-            assertEquals(OcrClient.BUILTIN_OCR_HOST to OcrClient.BUILTIN_OCR_PORT, savedBuiltin.effectiveEndpoint())
+            assertEquals(unsealedBuiltin, savedBuiltin.effectiveEndpoint())
         } finally {
             tmpDir.deleteRecursively()
         }
