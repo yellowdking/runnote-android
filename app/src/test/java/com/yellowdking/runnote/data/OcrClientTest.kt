@@ -1,5 +1,9 @@
 package com.yellowdking.runnote.data
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
 import okhttp3.mockwebserver.Dispatcher
@@ -303,12 +307,12 @@ class OcrClientTest {
 
         val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
         val port = server.port
-        val results = kotlinx.coroutines.coroutineScope {
+        val results = coroutineScope {
             (1..6).map {
-                kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+                async(Dispatchers.IO) {
                     OcrClient.recognizeBytes(img, host = "127.0.0.1", port = port)
                 }
-            }.map { it.await() }
+            }.awaitAll()
         }
         assertTrue(results.all { it.ok && it.text == "并发识图成功" })
         assertEquals(1, handshakeCalls.get())
