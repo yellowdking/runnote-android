@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Circle
 import androidx.compose.material.icons.rounded.CropSquare
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.HorizontalRule
 import androidx.compose.material.icons.rounded.IosShare
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -83,8 +85,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -98,8 +102,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.Notebook
+import com.yellowdking.runnote.data.OcrClient
+import com.yellowdking.runnote.data.OcrConfig
+import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.SketchStroke
+import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
@@ -133,34 +141,6 @@ import kotlin.math.sin
 
 private const val MAX_SKETCH_HISTORY = 40
 
-@Serializable
-private data class SketchShapeItem(
-    val id: String = "",
-    val type: String = "",
-    val kind: String = "",
-    val x: Double = 0.0,
-    val y: Double = 0.0,
-    val w: Double = 0.0,
-    val h: Double = 0.0,
-    val x1: Double? = null,
-    val y1: Double? = null,
-    val x2: Double? = null,
-    val y2: Double? = null,
-    val color: String = "#4B8B78",
-    val strokeWidth: Double = 3.0,
-    val width: Double? = null,
-    val fill: String = "",
-    val text: String = "",
-) {
-    val resolvedType: String
-        get() = type.ifBlank { kind }.ifBlank { "rect" }
-
-    fun normalizedForSave(): SketchShapeItem {
-        val t = resolvedType
-        return copy(type = t, kind = t)
-    }
-}
-
 private data class SketchSnapshot(
     val strokes: List<SketchStroke>,
     val shapes: List<SketchShapeItem>,
@@ -175,9 +155,13 @@ fun SketchCanvasEditor(
     onShare: () -> Unit,
     onSaveNote: (Note) -> Unit,
     onDeleteNote: () -> Unit,
+    ocrConfig: OcrConfig = OcrConfig(),
+    vault: VaultManager? = null,
+    onCreateTextNote: ((String, String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val density = LocalDensity.current.density
     val lifecycleOwner = LocalLifecycleOwner.current
     val textMeasurer = rememberTextMeasurer()
@@ -238,6 +222,8 @@ fun SketchCanvasEditor(
     var pendingTextWorldPos by remember { mutableStateOf<Offset?>(null) }
     var editingTextShapeIdx by remember { mutableIntStateOf(-1) }
     var textInputDraft by remember { mutableStateOf("") }
+    var ocrBusy by remember(note.id) { mutableStateOf(false) }
+    var ocrSession by remember { mutableStateOf<OcrSheetSession?>(null) }
 
     fun fitToCanvas() {
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return
@@ -408,6 +394,77 @@ fun SketchCanvasEditor(
                 },
                 onDeleteNote = onDeleteNote,
                 onFlushPending = { flushIfDirty() },
+                extraActions = {
+                    TextButton(
+                        onClick = {
+                            if (ocrBusy) return@TextButton
+                            if (strokes.none { it.tool != "eraser" } && shapes.isEmpty()) {
+                                scope.launch { snackbarHostState.showSnackbar("画布为空") }
+                                return@TextButton
+                            }
+                            if (!ocrConfig.configured) {
+                                scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
+                                return@TextButton
+                            }
+                            flushIfDirty()
+                            val strokeSnap = strokes.toList()
+                            val shapeSnap = shapes.toList()
+                            ocrBusy = true
+                            scope.launch {
+                                val resPair = withContext(Dispatchers.IO) {
+                                    val pngBytes = rasterizeSketchForOcr(strokeSnap, shapeSnap)
+                                    if (pngBytes == null || pngBytes.isEmpty()) {
+                                        null to OcrRecognizeResult(ok = false, error = "画布为空")
+                                    } else {
+                                        pngBytes to runCatching {
+                                            OcrClient.recognizeBytes(
+                                                imageBytes = pngBytes,
+                                                mime = "image/png",
+                                                config = ocrConfig,
+                                                format = "text",
+                                            )
+                                        }.getOrElse {
+                                            OcrRecognizeResult(ok = false, error = it.message ?: "识别失败")
+                                        }
+                                    }
+                                }
+                                ocrBusy = false
+                                val pngBytes = resPair.first
+                                val res = resPair.second
+                                if (pngBytes != null && res.ok && res.text.isNotBlank()) {
+                                    val clean = res.text.trim()
+                                    ocrSession = OcrSheetSession(
+                                        sessionId = System.currentTimeMillis(),
+                                        payloads = listOf(OcrSourcePayload(bytes = pngBytes, mime = "image/png")),
+                                        initialFormat = "text",
+                                        initialTextResult = clean,
+                                        allLongImages = OcrClient.isLongScreenshot(pngBytes),
+                                    )
+                                } else {
+                                    snackbarHostState.showSnackbar(res.error.ifBlank { "未识别到文字" })
+                                }
+                            }
+                        },
+                        enabled = !ocrBusy,
+                    ) {
+                        if (ocrBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accent,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.DocumentScanner,
+                                contentDescription = "识图",
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Text("识图", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
+                    }
+                },
             )
         },
         bottomBar = {
@@ -1014,301 +1071,52 @@ fun SketchCanvasEditor(
             },
         )
     }
-}
 
-private fun computeSketchBounds(
-    strokes: List<SketchStroke>,
-    shapes: List<SketchShapeItem>,
-): Rect? {
-    var minX = Float.POSITIVE_INFINITY
-    var minY = Float.POSITIVE_INFINITY
-    var maxX = Float.NEGATIVE_INFINITY
-    var maxY = Float.NEGATIVE_INFINITY
-
-    strokes.filter { it.tool != "eraser" }.forEach { st ->
-        st.points.forEach { p ->
-            if (p.size >= 2) {
-                val x = p[0].toFloat()
-                val y = p[1].toFloat()
-                minX = min(minX, x); minY = min(minY, y)
-                maxX = max(maxX, x); maxY = max(maxY, y)
-            }
-        }
-    }
-    shapes.forEach { sh ->
-        val x1 = (sh.x1 ?: sh.x).toFloat()
-        val y1 = (sh.y1 ?: sh.y).toFloat()
-        val x2 = (sh.x2 ?: (sh.x + max(24.0, sh.w))).toFloat()
-        val y2 = (sh.y2 ?: (sh.y + max(20.0, sh.h))).toFloat()
-        minX = min(minX, min(x1, x2)); minY = min(minY, min(y1, y2))
-        maxX = max(maxX, max(x1, x2)); maxY = max(maxY, max(y1, y2))
-    }
-
-    if (!minX.isFinite() || !minY.isFinite()) return null
-    return Rect(minX, minY, max(minX + 1f, maxX), max(minY + 1f, maxY))
-}
-
-private fun DrawScope.drawSketchShape(
-    shape: SketchShapeItem,
-    toScreen: (Offset) -> Offset,
-    zoom: Float,
-    scale: Float,
-    fallbackColor: Color,
-    textColor: Color,
-    textMeasurer: TextMeasurer,
-) {
-    val color = parseHexColor(shape.color, fallbackColor)
-    val sw = ((shape.width ?: shape.strokeWidth).toFloat() * scale).coerceAtLeast(1.2f)
-    when (shape.resolvedType) {
-        "rect" -> {
-            val tl = toScreen(Offset(shape.x.toFloat(), shape.y.toFloat()))
-            val sz = Size(shape.w.toFloat() * scale, shape.h.toFloat() * scale)
-            drawRect(color = color, topLeft = tl, size = sz, style = Stroke(width = sw))
-        }
-        "circle", "ellipse" -> {
-            val tl = toScreen(Offset(shape.x.toFloat(), shape.y.toFloat()))
-            val sz = Size(shape.w.toFloat() * scale, shape.h.toFloat() * scale)
-            drawOval(color = color, topLeft = tl, size = sz, style = Stroke(width = sw))
-        }
-        "line", "arrow" -> {
-            val p1 = toScreen(Offset((shape.x1 ?: shape.x).toFloat(), (shape.y1 ?: shape.y).toFloat()))
-            val p2 = toScreen(Offset((shape.x2 ?: (shape.x + shape.w)).toFloat(), (shape.y2 ?: (shape.y + shape.h)).toFloat()))
-            drawLine(color = color, start = p1, end = p2, strokeWidth = sw, cap = StrokeCap.Round)
-            if (shape.resolvedType == "arrow") {
-                val angle = atan2((p2.y - p1.y).toDouble(), (p2.x - p1.x).toDouble())
-                val headLen = (12f * scale).coerceIn(10f, 36f)
-                val a1 = angle - Math.PI / 6.0
-                val a2 = angle + Math.PI / 6.0
-                drawLine(
-                    color = color,
-                    start = p2,
-                    end = Offset((p2.x - headLen * cos(a1)).toFloat(), (p2.y - headLen * sin(a1)).toFloat()),
-                    strokeWidth = sw,
-                    cap = StrokeCap.Round,
-                )
-                drawLine(
-                    color = color,
-                    start = p2,
-                    end = Offset((p2.x - headLen * cos(a2)).toFloat(), (p2.y - headLen * sin(a2)).toFloat()),
-                    strokeWidth = sw,
-                    cap = StrokeCap.Round,
-                )
-            }
-        }
-        "text" -> if (shape.text.isNotBlank()) {
-            val tl = toScreen(Offset(shape.x.toFloat(), shape.y.toFloat()))
-            val layout = textMeasurer.measure(
-                text = shape.text,
-                style = TextStyle(
-                    color = color.takeIf { shape.color.isNotBlank() } ?: textColor,
-                    fontSize = (15f * zoom).coerceIn(8f, 48f).sp,
-                ),
-            )
-            drawText(layout, topLeft = tl)
-        }
-    }
-}
-
-private fun DrawScope.drawStrokePath(
-    pts: List<Offset>,
-    color: Color,
-    strokeWidth: Float,
-) {
-    if (pts.size == 1) {
-        drawCircle(color = color, radius = strokeWidth / 2f, center = pts[0])
-        return
-    }
-    val path = Path().apply {
-        moveTo(pts[0].x, pts[0].y)
-        for (i in 1 until pts.size) {
-            val prev = pts[i - 1]
-            val cur = pts[i]
-            quadraticTo(prev.x, prev.y, (prev.x + cur.x) / 2f, (prev.y + cur.y) / 2f)
-        }
-        lineTo(pts.last().x, pts.last().y)
-    }
-    drawPath(
-        path = path,
-        color = color,
-        style = Stroke(
-            width = strokeWidth,
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round,
-        ),
-    )
-}
-
-private fun hitTestStroke(stroke: SketchStroke, pt: Offset, tol: Float): Boolean {
-    val pts = stroke.points.mapNotNull {
-        if (it.size >= 2) Offset(it[0].toFloat(), it[1].toFloat()) else null
-    }
-    if (pts.isEmpty()) return false
-    val r = tol + stroke.width.toFloat() / 2f
-    if (pts.size == 1) {
-        return hypot((pt.x - pts[0].x).toDouble(), (pt.y - pts[0].y).toDouble()) <= r
-    }
-    for (i in 1 until pts.size) {
-        if (distToSegment(pt, pts[i - 1], pts[i]) <= r) return true
-    }
-    return false
-}
-
-private fun hitTestShape(shape: SketchShapeItem, pt: Offset, tol: Float): Boolean {
-    return when (shape.resolvedType) {
-        "line", "arrow" -> {
-            val a = Offset((shape.x1 ?: shape.x).toFloat(), (shape.y1 ?: shape.y).toFloat())
-            val b = Offset((shape.x2 ?: (shape.x + shape.w)).toFloat(), (shape.y2 ?: (shape.y + shape.h)).toFloat())
-            distToSegment(pt, a, b) <= tol + 4f
-        }
-        "text" -> {
-            val effW = max(60.0, if (shape.w > 0) shape.w else shape.text.length * 15.0).toFloat()
-            val effH = max(24.0, if (shape.h > 0) shape.h else 24.0).toFloat()
-            pt.x in (shape.x.toFloat() - tol)..(shape.x.toFloat() + effW + tol) &&
-                pt.y in (shape.y.toFloat() - tol)..(shape.y.toFloat() + effH + tol)
-        }
-        else -> {
-            val left = shape.x.toFloat() - tol
-            val top = shape.y.toFloat() - tol
-            val right = (shape.x + shape.w).toFloat() + tol
-            val bottom = (shape.y + shape.h).toFloat() + tol
-            pt.x in left..right && pt.y in top..bottom
-        }
-    }
-}
-
-private fun distToSegment(p: Offset, a: Offset, b: Offset): Float {
-    val dx = b.x - a.x
-    val dy = b.y - a.y
-    val lenSq = dx * dx + dy * dy
-    if (lenSq <= 1e-4f) return hypot((p.x - a.x).toDouble(), (p.y - a.y).toDouble()).toFloat()
-    val t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq).coerceIn(0f, 1f)
-    val projX = a.x + t * dx
-    val projY = a.y + t * dy
-    return hypot((p.x - projX).toDouble(), (p.y - projY).toDouble()).toFloat()
-}
-
-private fun exportSketchAndShare(
-    context: android.content.Context,
-    strokes: List<SketchStroke>,
-    shapes: List<SketchShapeItem>,
-    bgColor: Int,
-    fallbackColor: Int,
-    textColor: Int,
-): Boolean {
-    val bounds = computeSketchBounds(strokes, shapes) ?: return false
-    val minX = bounds.left
-    val minY = bounds.top
-    val maxX = bounds.right
-    val maxY = bounds.bottom
-
-    val pad = 40f
-    val worldW = max(200f, maxX - minX + pad * 2f)
-    val worldH = max(200f, maxY - minY + pad * 2f)
-    val scale = 2f
-    val bmpW = (worldW * scale).roundToInt().coerceAtMost(2400)
-    val bmpH = (worldH * scale).roundToInt().coerceAtMost(2400)
-    val effScale = min(bmpW / worldW, bmpH / worldH)
-
-    val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-    val canvas = android.graphics.Canvas(bitmap)
-    canvas.drawColor(bgColor)
-
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-
-    fun sx(wx: Float) = (wx - minX + pad) * effScale
-    fun sy(wy: Float) = (wy - minY + pad) * effScale
-
-    shapes.forEach { sh ->
-        val c = parseHexColor(sh.color, Color(fallbackColor)).toArgb()
-        paint.color = c
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = ((sh.width ?: sh.strokeWidth).toFloat() * effScale).coerceAtLeast(2f)
-        when (sh.resolvedType) {
-            "rect" -> canvas.drawRect(sx(sh.x.toFloat()), sy(sh.y.toFloat()), sx((sh.x + sh.w).toFloat()), sy((sh.y + sh.h).toFloat()), paint)
-            "circle", "ellipse" -> canvas.drawOval(sx(sh.x.toFloat()), sy(sh.y.toFloat()), sx((sh.x + sh.w).toFloat()), sy((sh.y + sh.h).toFloat()), paint)
-            "line", "arrow" -> {
-                val x1 = sx((sh.x1 ?: sh.x).toFloat())
-                val y1 = sy((sh.y1 ?: sh.y).toFloat())
-                val x2 = sx((sh.x2 ?: (sh.x + sh.w)).toFloat())
-                val y2 = sy((sh.y2 ?: (sh.y + sh.h)).toFloat())
-                canvas.drawLine(x1, y1, x2, y2, paint)
-                if (sh.resolvedType == "arrow") {
-                    val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
-                    val headLen = (12f * effScale).coerceIn(10f, 40f)
-                    val a1 = angle - Math.PI / 6.0
-                    val a2 = angle + Math.PI / 6.0
-                    canvas.drawLine(
-                        x2,
-                        y2,
-                        (x2 - headLen * cos(a1)).toFloat(),
-                        (y2 - headLen * sin(a1)).toFloat(),
-                        paint,
-                    )
-                    canvas.drawLine(
-                        x2,
-                        y2,
-                        (x2 - headLen * cos(a2)).toFloat(),
-                        (y2 - headLen * sin(a2)).toFloat(),
-                        paint,
-                    )
+    ocrSession?.let { activeSession ->
+        OcrDualModeResultSheet(
+            session = activeSession,
+            ocrConfig = ocrConfig,
+            primaryActionLabel = if (onCreateTextNote != null) "新建笔记" else "确定",
+            onDismiss = { ocrSession = null },
+            onCopy = { copied ->
+                clipboard.setText(AnnotatedString(copied))
+                ocrSession = null
+                scope.launch { snackbarHostState.showSnackbar("已复制") }
+            },
+            onSaveIndexOnly = if (vault != null) {
+                { textToSave, _ ->
+                    ocrSession = null
+                    if (textToSave.isNotEmpty()) {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                vault.updateNoteOcrText(currentMetaNote.id, textToSave, append = false)
+                            }
+                            snackbarHostState.showSnackbar("已存入检索索引")
+                        }
+                    }
                 }
-            }
-            "text" -> if (sh.text.isNotBlank()) {
-                paint.style = Paint.Style.FILL
-                paint.color = if (sh.color.isNotBlank()) c else textColor
-                paint.textSize = 15f * effScale
-                val baseY = sy(sh.y.toFloat()) - paint.fontMetrics.ascent
-                sh.text.lines().forEachIndexed { lineIdx, lineStr ->
-                    canvas.drawText(lineStr, sx(sh.x.toFloat()), baseY + lineIdx * (19f * effScale), paint)
+            } else {
+                null
+            },
+            onPrimaryAction = { textBody, _ ->
+                ocrSession = null
+                if (textBody.isNotEmpty()) {
+                    if (vault != null) {
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { vault.updateNoteOcrText(currentMetaNote.id, textBody, append = false) }
+                        }
+                    }
+                    if (onCreateTextNote != null) {
+                        flushIfDirty()
+                        onCreateTextNote(title.ifBlank { "涂鸦识图" }, textBody)
+                    } else {
+                        clipboard.setText(AnnotatedString(textBody))
+                        scope.launch { snackbarHostState.showSnackbar("已复制") }
+                    }
                 }
-            }
-        }
+            },
+        )
     }
-
-    strokes.filter { it.tool != "eraser" }.forEach { st ->
-        val pts = st.points.mapNotNull {
-            if (it.size >= 2) Offset(sx(it[0].toFloat()), sy(it[1].toFloat())) else null
-        }
-        if (pts.isEmpty()) return@forEach
-        val baseColor = parseHexColor(st.color, Color(fallbackColor))
-            .copy(alpha = st.opacity.toFloat().coerceIn(0.1f, 1f))
-            .toArgb()
-        paint.color = baseColor
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = (st.width.toFloat() * effScale).coerceAtLeast(2f)
-        if (pts.size == 1) {
-            paint.style = Paint.Style.FILL
-            canvas.drawCircle(pts[0].x, pts[0].y, paint.strokeWidth / 2f, paint)
-        } else {
-            val p = android.graphics.Path().apply {
-                moveTo(pts[0].x, pts[0].y)
-                for (i in 1 until pts.size) {
-                    val prev = pts[i - 1]
-                    val cur = pts[i]
-                    quadTo(prev.x, prev.y, (prev.x + cur.x) / 2f, (prev.y + cur.y) / 2f)
-                }
-                lineTo(pts.last().x, pts.last().y)
-            }
-            canvas.drawPath(p, paint)
-        }
-    }
-
-    return runCatching {
-        val dir = File(context.cacheDir, "shared_media").apply { mkdirs() }
-        val file = File(dir, "sketch_${System.currentTimeMillis()}.png")
-        file.outputStream().use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "分享涂鸦"))
-        true
-    }.getOrDefault(false)
 }
 
 @Composable
