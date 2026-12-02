@@ -504,6 +504,76 @@ fun unescapeHtml(text: String): String = text
 fun stripHtml(markup: String): String =
     unescapeHtml(HTML_TAG_REGEX.replace(markup, " ")).replace(WS_REGEX, " ").trim()
 
+private val GFM_SEP_CELL_REGEX = Regex("^:?-+:?$")
+
+internal fun parseGfmTableAlignments(line: String): List<String?>? {
+    val trimmed = line.trim()
+    if ('|' !in trimmed || '-' !in trimmed || "\\|" in trimmed) return null
+    val withoutLead = if (trimmed.startsWith("|")) trimmed.substring(1) else trimmed
+    val body = if (withoutLead.endsWith("|")) withoutLead.dropLast(1) else withoutLead
+    val parts = body.split('|')
+    if (parts.isEmpty()) return null
+    val aligns = mutableListOf<String?>()
+    for (part in parts) {
+        val c = part.trim()
+        if (!GFM_SEP_CELL_REGEX.matches(c)) return null
+        val left = c.startsWith(":")
+        val right = c.endsWith(":")
+        aligns.add(
+            when {
+                left && right -> "center"
+                left -> "left"
+                right -> "right"
+                else -> null
+            }
+        )
+    }
+    return aligns
+}
+
+internal fun isGfmTableSeparator(line: String): Boolean = parseGfmTableAlignments(line) != null
+
+internal fun parseGfmTableCells(line: String): List<String>? {
+    val trimmed = line.trim()
+    if ('|' !in trimmed) return null
+    val hasOuterPipe = trimmed.startsWith("|") || (trimmed.endsWith("|") && !trimmed.endsWith("\\|"))
+    val start = if (trimmed.startsWith("|")) 1 else 0
+    val end = if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed.length - 1 else trimmed.length
+    if (start > end) return null
+
+    val cells = mutableListOf<String>()
+    val buf = StringBuilder()
+    var inBacktick = false
+    var sawUnescapedInnerPipe = false
+    var i = start
+    while (i < end) {
+        val ch = trimmed[i]
+        if (ch == '\\' && i + 1 < end && trimmed[i + 1] == '|') {
+            buf.append('|')
+            i += 2
+            continue
+        }
+        if (ch == '`') {
+            inBacktick = !inBacktick
+            buf.append(ch)
+            i++
+            continue
+        }
+        if (ch == '|' && !inBacktick) {
+            sawUnescapedInnerPipe = true
+            cells.add(buf.toString().trim())
+            buf.setLength(0)
+            i++
+            continue
+        }
+        buf.append(ch)
+        i++
+    }
+    if (!hasOuterPipe && !sawUnescapedInnerPipe) return null
+    cells.add(buf.toString().trim())
+    return cells
+}
+
 fun markdownToHtml(mdText: String): String {
     val lines = mdText.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     val out = mutableListOf<String>()
@@ -528,7 +598,9 @@ fun markdownToHtml(mdText: String): String {
         return esc
     }
 
-    for (rawLine in lines) {
+    var idx = 0
+    while (idx < lines.size) {
+        val rawLine = lines[idx]
         val stripped = rawLine.trim()
         if (stripped.startsWith("```")) {
             closeList()
@@ -539,15 +611,60 @@ fun markdownToHtml(mdText: String): String {
             } else {
                 inCode = true
             }
+            idx++
             continue
         }
         if (inCode) {
             codeLines.add(rawLine)
+            idx++
             continue
         }
         if (stripped.isEmpty()) {
             closeList()
+            idx++
             continue
+        }
+
+        if ('|' in stripped && idx + 1 < lines.size) {
+            val aligns = parseGfmTableAlignments(lines[idx + 1])
+            val headerCells = if (aligns != null) parseGfmTableCells(stripped) else null
+            if (aligns != null && headerCells != null && headerCells.size == aligns.size && headerCells.isNotEmpty()) {
+                closeList()
+                val colCount = headerCells.size
+                val thead = "<thead><tr>" + headerCells.mapIndexed { c, cellVal ->
+                    val al = aligns[c]
+                    val attr = if (al != null) """ align="$al"""" else ""
+                    "<th$attr>${inline(cellVal)}</th>"
+                }.joinToString("") + "</tr></thead>"
+                idx += 2
+                val bodyRows = mutableListOf<String>()
+                while (idx < lines.size) {
+                    val rowTrimmed = lines[idx].trim()
+                    if (rowTrimmed.isEmpty() || rowTrimmed.startsWith("```") || '|' !in rowTrimmed) {
+                        break
+                    }
+                    if (!rowTrimmed.startsWith("|") && (
+                            MD_HEADING_REGEX.matches(rowTrimmed) ||
+                                rowTrimmed.startsWith(">") ||
+                                MD_UL_REGEX.matches(rowTrimmed) ||
+                                MD_OL_REGEX.matches(rowTrimmed)
+                            )
+                    ) {
+                        break
+                    }
+                    val rowCells = parseGfmTableCells(rowTrimmed) ?: break
+                    val tr = "<tr>" + (0 until colCount).joinToString("") { c ->
+                        val al = aligns[c]
+                        val attr = if (al != null) """ align="$al"""" else ""
+                        "<td$attr>${inline(rowCells.getOrElse(c) { "" })}</td>"
+                    } + "</tr>"
+                    bodyRows.add(tr)
+                    idx++
+                }
+                val tbody = "<tbody>" + bodyRows.joinToString("") + "</tbody>"
+                out.add("<table>$thead$tbody</table>")
+                continue
+            }
         }
 
         val headingMatch = MD_HEADING_REGEX.matchEntire(stripped)
@@ -555,6 +672,7 @@ fun markdownToHtml(mdText: String): String {
             closeList()
             val lvl = headingMatch.groupValues[1].length
             out.add("<h$lvl>${inline(headingMatch.groupValues[2].trim())}</h$lvl>")
+            idx++
             continue
         }
 
@@ -567,6 +685,7 @@ fun markdownToHtml(mdText: String): String {
             }
             val checked = if (checklistMatch.groupValues[1].equals("x", ignoreCase = true)) "true" else "false"
             out.add("""<li data-checked="$checked">${inline(checklistMatch.groupValues[2].trim())}</li>""")
+            idx++
             continue
         }
 
@@ -578,6 +697,7 @@ fun markdownToHtml(mdText: String): String {
                 listMode = "ul"
             }
             out.add("<li>${inline(ulMatch.groupValues[1].trim())}</li>")
+            idx++
             continue
         }
 
@@ -589,6 +709,7 @@ fun markdownToHtml(mdText: String): String {
                 listMode = "ol"
             }
             out.add("<li>${inline(olMatch.groupValues[1].trim())}</li>")
+            idx++
             continue
         }
 
@@ -600,17 +721,20 @@ fun markdownToHtml(mdText: String): String {
             out.add(
                 """<figure class="rn-image-block" contenteditable="false" data-asset-id="$aid" data-width="100"><img data-asset-id="$aid" alt="$altEsc" /></figure>"""
             )
+            idx++
             continue
         }
 
         if (stripped.startsWith(">")) {
             closeList()
             out.add("<blockquote>${inline(stripped.trimStart('>').trim())}</blockquote>")
+            idx++
             continue
         }
 
         closeList()
         out.add("<p>${inline(stripped)}</p>")
+        idx++
     }
 
     if (inCode) {
@@ -641,6 +765,59 @@ fun htmlToMarkdown(htmlText: String): String {
         .replace(s) { m ->
             val inner = unescapeHtml(HTML_TAG_REGEX.replace(m.groupValues[1], ""))
             "\n```\n$inner\n```\n"
+        }
+
+    val trRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val cellRegex = Regex("<(th|td)([^>]*)>(.*?)</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    val alignAttrRegex = Regex("""\balign\s*=\s*["']?(left|center|right)["']?""", RegexOption.IGNORE_CASE)
+    val textAlignCssRegex = Regex("""text-align\s*:\s*(left|center|right)""", RegexOption.IGNORE_CASE)
+    val cellBreakRegex = Regex("(?:</p>|</div>|<br\\s*/?>)", RegexOption.IGNORE_CASE)
+    s = Regex("<table[^>]*>(.*?)</table>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .replace(s) { m ->
+            val rows = mutableListOf<List<String>>()
+            val rowAligns = mutableListOf<List<String?>>()
+            for (trMatch in trRegex.findAll(m.groupValues[1])) {
+                val vals = mutableListOf<String>()
+                val aligns = mutableListOf<String?>()
+                for (cMatch in cellRegex.findAll(trMatch.groupValues[1])) {
+                    val attrs = cMatch.groupValues[2]
+                    val al = (alignAttrRegex.find(attrs) ?: textAlignCssRegex.find(attrs))
+                        ?.groupValues?.get(1)?.lowercase()
+                    aligns.add(al)
+                    val flattened = cellBreakRegex.replace(cMatch.groupValues[3], " ")
+                    vals.add(
+                        inlineHtmlToMd(flattened)
+                            .replace(WS_REGEX, " ")
+                            .trim()
+                            .replace("|", "\\|")
+                    )
+                }
+                if (vals.isNotEmpty()) {
+                    rows.add(vals)
+                    rowAligns.add(aligns)
+                }
+            }
+            val colCount = rows.maxOfOrNull { it.size } ?: 0
+            if (rows.isEmpty() || colCount == 0) {
+                ""
+            } else {
+                val hdrAligns = rowAligns[0]
+                val delims = (0 until colCount).map { c ->
+                    when (hdrAligns.getOrElse(c) { null }) {
+                        "left" -> ":---"
+                        "center" -> ":---:"
+                        "right" -> "---:"
+                        else -> "---"
+                    }
+                }
+                val mdRows = mutableListOf<String>()
+                mdRows.add("| " + (0 until colCount).joinToString(" | ") { rows[0].getOrElse(it) { "" } } + " |")
+                mdRows.add("| " + delims.joinToString(" | ") + " |")
+                for (r in 1 until rows.size) {
+                    mdRows.add("| " + (0 until colCount).joinToString(" | ") { rows[r].getOrElse(it) { "" } } + " |")
+                }
+                "\n" + mdRows.joinToString("\n") + "\n"
+            }
         }
 
     for (lvl in 1..3) {
