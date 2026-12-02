@@ -1,0 +1,1148 @@
+package com.yellowdking.runnote.ui.editors
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.os.Build
+import android.provider.MediaStore
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
+import com.yellowdking.runnote.data.OcrClient
+import com.yellowdking.runnote.data.OcrConfig
+import com.yellowdking.runnote.data.OcrRecognizeResult
+import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.isGfmTableSeparator
+import com.yellowdking.runnote.data.parseGfmTableCells
+import com.yellowdking.runnote.ui.components.PillToggleGroup
+import com.yellowdking.runnote.ui.theme.RunNoteRadii
+import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStream
+import kotlin.math.max
+
+internal data class TextEmbedItem(
+    val assetId: String,
+    val mime: String,
+    val name: String,
+)
+
+internal data class OcrSourcePayload(
+    val bytes: ByteArray,
+    val mime: String,
+    val assetId: String? = null,
+)
+
+internal data class OcrSheetSession(
+    val sessionId: Long,
+    val payloads: List<OcrSourcePayload>,
+    val initialFormat: String,
+    val initialTextResult: String? = null,
+    val initialMarkdownResult: String? = null,
+    val allLongImages: Boolean = false,
+)
+
+internal fun readStreamBounded(input: InputStream, maxBytes: Int): ByteArray? {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(16_384)
+    var total = 0
+    while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        total += n
+        if (total > maxBytes) return null
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+/**
+ * Decodes [bytes] safely within [maxDim] on its longest oriented edge using power-of-2 [inSampleSize]
+ * plus EXIF orientation correction so ultra-tall screenshots (e.g. 16,384px) never exceed GL_MAX_TEXTURE_SIZE.
+ */
+fun decodeSampledImageBitmap(bytes: ByteArray, maxDim: Int): ImageBitmap? {
+    if (bytes.isEmpty() || maxDim <= 0 || OcrClient.isPdfPayload(bytes, "")) return null
+    return try {
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        val srcLong = max(srcW, srcH)
+        var inSample = 1
+        while (srcLong / (inSample * 2) >= maxDim) {
+            inSample *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = inSample }
+        var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+
+        val rotated = OcrClient.isRotated90Or270(orientation)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+        }
+
+        val orientedW = if (rotated) bmp.height else bmp.width
+        val orientedH = if (rotated) bmp.width else bmp.height
+        val orientedLong = max(orientedW, orientedH)
+        if (orientedLong > maxDim) {
+            val scale = maxDim.toFloat() / orientedLong.toFloat()
+            matrix.postScale(scale, scale)
+        }
+        if (!matrix.isIdentity) {
+            val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (transformed !== bmp) {
+                bmp.recycle()
+                bmp = transformed
+            }
+        }
+        bmp.asImageBitmap()
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OcrDualModeResultSheet(
+    session: OcrSheetSession,
+    ocrConfig: OcrConfig,
+    primaryActionLabel: String,
+    onDismiss: () -> Unit,
+    onCopy: (String) -> Unit,
+    onSaveIndexOnly: ((String, List<String>) -> Unit)? = null,
+    onPrimaryAction: (String, List<String>) -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
+
+    var selectedMode by remember(session.sessionId) { mutableStateOf(session.initialFormat) }
+    var cachedText by remember(session.sessionId) { mutableStateOf(session.initialTextResult) }
+    var cachedMarkdown by remember(session.sessionId) { mutableStateOf(session.initialMarkdownResult) }
+    var editableText by remember(session.sessionId) {
+        mutableStateOf(
+            if (session.initialFormat == "markdown") {
+                session.initialMarkdownResult.orEmpty()
+            } else {
+                session.initialTextResult.orEmpty()
+            }
+        )
+    }
+    var switchingBusy by remember(session.sessionId) { mutableStateOf(false) }
+    var inlineError by remember(session.sessionId) { mutableStateOf("") }
+
+    val assetIds = remember(session.sessionId) {
+        session.payloads.mapNotNull { it.assetId }
+    }
+
+    fun selectMode(nextMode: String) {
+        if (nextMode == selectedMode || switchingBusy) return
+        if (selectedMode == "markdown") {
+            cachedMarkdown = editableText
+        } else {
+            cachedText = editableText
+        }
+        selectedMode = nextMode
+        inlineError = ""
+
+        val hit = if (nextMode == "markdown") cachedMarkdown else cachedText
+        if (hit != null) {
+            editableText = hit
+            return
+        }
+        if (nextMode == "markdown" && session.allLongImages) {
+            val fallback = cachedText.orEmpty()
+            cachedMarkdown = fallback
+            editableText = fallback
+            return
+        }
+        switchingBusy = true
+        scope.launch {
+            val parts = mutableListOf<String>()
+            var lastErr = ""
+            withContext(Dispatchers.IO) {
+                for (item in session.payloads) {
+                    val reqFmt = if (nextMode == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
+                        "text"
+                    } else {
+                        nextMode
+                    }
+                    val res = runCatching {
+                        OcrClient.recognizeBytes(
+                            imageBytes = item.bytes,
+                            mime = item.mime,
+                            config = ocrConfig,
+                            format = reqFmt,
+                        )
+                    }.getOrElse {
+                        OcrRecognizeResult(ok = false, error = it.message ?: "识别失败")
+                    }
+                    if (res.ok && res.text.isNotBlank()) {
+                        parts.add(res.text.trim())
+                    } else if (res.error.isNotBlank()) {
+                        lastErr = res.error
+                    }
+                }
+            }
+            switchingBusy = false
+            if (parts.isNotEmpty()) {
+                val joined = parts.joinToString("\n\n")
+                if (nextMode == "markdown") {
+                    cachedMarkdown = joined
+                } else {
+                    cachedText = joined
+                }
+                if (selectedMode == nextMode) {
+                    editableText = joined
+                }
+            } else {
+                inlineError = lastErr.ifBlank { "未识别到文字" }
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.bgSurface,
+        shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("识图结果", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+                PillToggleGroup(
+                    options = listOf("text" to "文本", "markdown" to "表格"),
+                    selectedKey = selectedMode,
+                    onSelect = { selectMode(it) },
+                    modifier = Modifier.width(124.dp),
+                )
+            }
+
+            if (switchingBusy) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(28.dp),
+                        strokeWidth = 2.5.dp,
+                        color = colors.accent,
+                    )
+                }
+            } else {
+                OutlinedTextField(
+                    value = editableText,
+                    onValueChange = { editableText = it },
+                    minLines = 4,
+                    maxLines = 10,
+                    shape = RoundedCornerShape(RunNoteRadii.sm),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (inlineError.isNotEmpty()) {
+                Text(
+                    text = inlineError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.danger,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onCopy(editableText) },
+                    enabled = !switchingBusy && editableText.isNotBlank(),
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("复制", color = colors.textPrimary)
+                }
+                if (onSaveIndexOnly != null) {
+                    OutlinedButton(
+                        onClick = { onSaveIndexOnly(editableText.trim(), assetIds) },
+                        enabled = !switchingBusy && editableText.isNotBlank(),
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("仅存索引", color = colors.textPrimary)
+                    }
+                }
+                Button(
+                    onClick = { onPrimaryAction(editableText.trim(), assetIds) },
+                    enabled = !switchingBusy && editableText.isNotBlank(),
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.onAccent,
+                    ),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(primaryActionLabel)
+                }
+            }
+        }
+    }
+}
+
+private val PREVIEW_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_ORDERED_LIST_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
+private val PREVIEW_HR_LINE_REGEX = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
+private val PREVIEW_HEADING_BREAK_REGEX = Regex("""^#{1,3}\s+.*$""")
+
+private fun displayCellWeight(text: String): Int {
+    var total = 0
+    for (ch in text) {
+        total += if (ch.code > 0x7F) 2 else 1
+    }
+    return total
+}
+
+@Composable
+private fun GfmTablePreviewBlock(
+    headers: List<String>,
+    rows: List<List<String>>,
+    accent: Color,
+    codeBg: Color,
+    highlightBg: Color,
+) {
+    val colors = RunNoteTheme.colors
+    val colCount = headers.size
+    if (colCount == 0) return
+
+    val colWidths = remember(headers, rows) {
+        (0 until colCount).map { c ->
+            var maxW = displayCellWeight(headers[c])
+            for (r in rows) {
+                val w = displayCellWeight(r.getOrElse(c) { "" })
+                if (w > maxW) maxW = w
+            }
+            ((maxW * 8) + 28).coerceIn(80, 260).dp
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.sm),
+        color = colors.bgSurface,
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(colors.bgInset)
+                    .height(IntrinsicSize.Min),
+            ) {
+                for (c in 0 until colCount) {
+                    Box(
+                        modifier = Modifier
+                            .width(colWidths[c])
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = parseInlineMarkdown(headers[c], accent, codeBg, highlightBg),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    }
+                    if (c < colCount - 1) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(colors.borderSubtle),
+                        )
+                    }
+                }
+            }
+            for (r in rows) {
+                HorizontalDivider(color = colors.borderSubtle)
+                Row(
+                    modifier = Modifier.height(IntrinsicSize.Min),
+                ) {
+                    for (c in 0 until colCount) {
+                        Box(
+                            modifier = Modifier
+                                .width(colWidths[c])
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = parseInlineMarkdown(r.getOrElse(c) { "" }, accent, codeBg, highlightBg),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textPrimary,
+                            )
+                        }
+                        if (c < colCount - 1) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .fillMaxHeight()
+                                    .background(colors.borderSubtle),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MarkdownPreviewView(
+    markdown: String,
+    vault: VaultManager,
+    onPreviewAsset: (String) -> Unit,
+    onToggleTodoLine: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunNoteTheme.colors
+    if (markdown.isBlank()) {
+        Text(
+            text = "暂无正文",
+            style = MaterialTheme.typography.bodyLarge,
+            color = colors.textMuted,
+            modifier = modifier,
+        )
+        return
+    }
+    val highlightBg = colors.amber.copy(alpha = 0.28f)
+    val lines = remember(markdown) { markdown.split('\n') }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        var inCodeBlock = false
+        val codeBuffer = mutableListOf<String>()
+        var idx = 0
+
+        while (idx < lines.size) {
+            val rawLine = lines[idx]
+            val trimmed = rawLine.trimStart()
+            if (trimmed.startsWith("```")) {
+                if (!inCodeBlock) {
+                    inCodeBlock = true
+                    codeBuffer.clear()
+                } else {
+                    inCodeBlock = false
+                    val codeText = codeBuffer.joinToString("\n")
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                        color = colors.bgInset,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = codeText,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+                idx++
+            } else if (inCodeBlock) {
+                codeBuffer.add(rawLine)
+                idx++
+            } else if (idx + 1 < lines.size && isGfmTableSeparator(lines[idx + 1])) {
+                val headerCells = parseGfmTableCells(trimmed)
+                val sepCells = parseGfmTableCells(lines[idx + 1])
+                if (headerCells != null && sepCells != null && headerCells.size == sepCells.size) {
+                    val colCount = headerCells.size
+                    idx += 2
+                    val tableRows = mutableListOf<List<String>>()
+                    while (idx < lines.size) {
+                        val rowTrimmed = lines[idx].trim()
+                        if (rowTrimmed.isEmpty() || rowTrimmed.startsWith("```") || PREVIEW_HEADING_BREAK_REGEX.matches(rowTrimmed)) {
+                            break
+                        }
+                        val rowCells = parseGfmTableCells(rowTrimmed) ?: break
+                        tableRows.add((0 until colCount).map { c -> rowCells.getOrElse(c) { "" } })
+                        idx++
+                    }
+                    GfmTablePreviewBlock(
+                        headers = headerCells,
+                        rows = tableRows,
+                        accent = colors.accent,
+                        codeBg = colors.bgInset,
+                        highlightBg = highlightBg,
+                    )
+                } else {
+                    Text(
+                        text = parseInlineMarkdown(rawLine.trimEnd(), colors.accent, colors.bgInset, highlightBg),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = colors.textPrimary,
+                    )
+                    idx++
+                }
+            } else if (PREVIEW_HR_LINE_REGEX.matches(trimmed)) {
+                HorizontalDivider(
+                    color = colors.border,
+                    modifier = Modifier.padding(vertical = 6.dp),
+                )
+                idx++
+            } else {
+                val lineIdx = idx
+                val imgMatches = PREVIEW_INLINE_IMAGE_REGEX.findAll(trimmed).toList()
+                val textWithoutImages = if (imgMatches.isNotEmpty()) {
+                    PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, "").trim()
+                } else {
+                    trimmed
+                }
+
+                if (textWithoutImages.isNotEmpty()) {
+                    val orderedMatch = PREVIEW_ORDERED_LIST_REGEX.matchEntire(textWithoutImages)
+                    if (textWithoutImages.startsWith("- [ ] ") || textWithoutImages.startsWith("- [x] ", ignoreCase = true)) {
+                        val checked = textWithoutImages.startsWith("- [x] ", ignoreCase = true)
+                        val label = textWithoutImages.drop(6)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(RunNoteRadii.xs))
+                                .clickable { onToggleTodoLine(lineIdx) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                contentDescription = null,
+                                tint = if (checked) colors.accent else colors.textMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = parseInlineMarkdown(label, colors.accent, colors.bgInset, highlightBg),
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                                ),
+                                color = if (checked) colors.textMuted else colors.textPrimary,
+                            )
+                        }
+                    } else if (textWithoutImages.startsWith("# ")) {
+                        Text(
+                            text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    } else if (textWithoutImages.startsWith("## ")) {
+                        Text(
+                            text = parseInlineMarkdown(textWithoutImages.drop(3), colors.accent, colors.bgInset, highlightBg),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    } else if (textWithoutImages.startsWith("### ")) {
+                        Text(
+                            text = parseInlineMarkdown(textWithoutImages.drop(4), colors.accent, colors.bgInset, highlightBg),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    } else if (textWithoutImages.startsWith("> ")) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.xs),
+                            color = colors.bgInset,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(modifier = Modifier.padding(10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(20.dp)
+                                        .background(colors.accent, RoundedCornerShape(999.dp)),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgSurface, highlightBg),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                        }
+                    } else if (textWithoutImages.startsWith("- ") || textWithoutImages.startsWith("* ")) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 4.dp),
+                        ) {
+                            Text("•", style = MaterialTheme.typography.bodyLarge, color = colors.accent)
+                            Text(
+                                text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    } else if (orderedMatch != null) {
+                        val num = orderedMatch.groupValues[1]
+                        val itemText = orderedMatch.groupValues[2]
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 4.dp),
+                        ) {
+                            Text(
+                                text = "$num.",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.accent,
+                            )
+                            Text(
+                                text = parseInlineMarkdown(itemText, colors.accent, colors.bgInset, highlightBg),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = parseInlineMarkdown(
+                                PREVIEW_INLINE_IMAGE_REGEX.replace(rawLine, "").trimEnd(),
+                                colors.accent,
+                                colors.bgInset,
+                                highlightBg,
+                            ),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.textPrimary,
+                        )
+                    }
+                }
+
+                for (match in imgMatches) {
+                    val assetId = match.groupValues[2]
+                    if (assetId.isNotBlank()) {
+                        InlineAssetImageBlock(
+                            assetId = assetId,
+                            vault = vault,
+                            onClick = { onPreviewAsset(assetId) },
+                        )
+                    }
+                }
+                idx++
+            }
+        }
+        if (inCodeBlock && codeBuffer.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.sm),
+                color = colors.bgInset,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = codeBuffer.joinToString("\n"),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.textPrimary,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun parseInlineMarkdown(
+    text: String,
+    accent: Color,
+    codeBg: Color,
+    highlightBg: Color,
+): AnnotatedString = buildAnnotatedString {
+    var i = 0
+    while (i < text.length) {
+        when {
+            text.startsWith("==", i) -> {
+                val end = text.indexOf("==", i + 2)
+                if (end > i + 2) {
+                    withStyle(SpanStyle(background = highlightBg)) {
+                        append(text.substring(i + 2, end))
+                    }
+                    i = end + 2
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text.startsWith("**", i) -> {
+                val end = text.indexOf("**", i + 2)
+                if (end > i + 2) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        append(text.substring(i + 2, end))
+                    }
+                    i = end + 2
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text[i] == '`' -> {
+                val end = text.indexOf('`', i + 1)
+                if (end > i + 1) {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, color = accent)) {
+                        append(text.substring(i + 1, end))
+                    }
+                    i = end + 1
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text[i] == '*' -> {
+                val end = text.indexOf('*', i + 1)
+                if (end > i + 1) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        append(text.substring(i + 1, end))
+                    }
+                    i = end + 1
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            else -> {
+                append(text[i])
+                i++
+            }
+        }
+    }
+}
+
+@Composable
+internal fun EmbedPickerThumb(
+    index: Int,
+    assetId: String,
+    vault: VaultManager,
+    onClick: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(assetId) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val (bytes, _) = vault.getAssetBytes(assetId)
+                decodeSampledImageBitmap(bytes, maxDim = 512)
+            }.getOrNull()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier
+            .size(width = 112.dp, height = 96.dp)
+            .clip(RoundedCornerShape(RunNoteRadii.card))
+            .clickable(onClick = onClick),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                color = colors.bgSurface.copy(alpha = 0.88f),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp),
+            ) {
+                Text(
+                    text = "图 $index",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textPrimary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InlineAssetImageBlock(
+    assetId: String,
+    vault: VaultManager,
+    onClick: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(assetId) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val (bytes, _) = vault.getAssetBytes(assetId)
+                decodeSampledImageBitmap(bytes, maxDim = 2048)
+            }.getOrNull()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 120.dp, max = 340.dp)
+            .clip(RoundedCornerShape(RunNoteRadii.card))
+            .clickable(onClick = onClick),
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap!!,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(120.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun EmbedImageCard(
+    assetId: String,
+    vault: VaultManager,
+    ocrBusy: Boolean,
+    onPreview: () -> Unit,
+    onOcr: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(assetId) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val (bytes, _) = vault.getAssetBytes(assetId)
+                decodeSampledImageBitmap(bytes, maxDim = 512)
+            }.getOrNull()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgSurface,
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier
+            .size(width = 148.dp, height = 116.dp)
+            .clip(RoundedCornerShape(RunNoteRadii.card))
+            .clickable(onClick = onPreview),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.bgInset),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("图片", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                }
+            }
+
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(colors.bgSurface.copy(alpha = 0.85f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "移除图片",
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                color = colors.bgSurface.copy(alpha = 0.9f),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(RunNoteRadii.pill))
+                    .clickable(enabled = !ocrBusy, onClick = onOcr),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DocumentScanner,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = if (ocrBusy) "识别中" else "识图",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FullscreenImagePreviewDialog(
+    item: TextEmbedItem,
+    vault: VaultManager,
+    onDismiss: () -> Unit,
+    onMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var bitmap by remember(item.assetId) { mutableStateOf<ImageBitmap?>(null) }
+    var rawBytes by remember(item.assetId) { mutableStateOf<ByteArray?>(null) }
+    var rawMime by remember(item.assetId) { mutableStateOf(item.mime) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(item.assetId) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (bytes, mime) = vault.getAssetBytes(item.assetId)
+                rawBytes = bytes
+                rawMime = mime
+                bitmap = decodeSampledImageBitmap(bytes, maxDim = 4096)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.92f))
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 4f)
+                        offset = if (scale > 1f) offset + pan else Offset.Zero
+                    }
+                },
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y,
+                        ),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(onClick = {
+                        val bytes = rawBytes ?: return@IconButton
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                saveImageToGallery(context, bytes, rawMime, "runnote_${item.assetId.take(8)}")
+                            }
+                            onMessage(if (ok) "已保存到相册" else "保存失败")
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Download, contentDescription = "保存", tint = Color.White)
+                    }
+                    IconButton(onClick = {
+                        val bytes = rawBytes ?: return@IconButton
+                        shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.png")
+                    }) {
+                        Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun saveImageToGallery(context: Context, bytes: ByteArray, mime: String, name: String): Boolean {
+    return runCatching {
+        val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "$name.$ext")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/RunNote")
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return false
+        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+        true
+    }.getOrDefault(false)
+}
+
+private fun shareBytesAsFile(context: Context, bytes: ByteArray, mime: String, fileName: String) {
+    runCatching {
+        val dir = File(context.cacheDir, "shared_media").apply { mkdirs() }
+        val file = File(dir, fileName)
+        file.writeBytes(bytes)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享图片"))
+    }
+}
