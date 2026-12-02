@@ -37,6 +37,7 @@ import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.exportNoteAsMarkdown
 import com.yellowdking.runnote.data.makeNoteSummary
+import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.editors.EditorChromeHost
 import com.yellowdking.runnote.ui.editors.MindMapViewer
@@ -60,6 +61,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 
 private sealed interface AppRoute {
@@ -887,6 +891,35 @@ private fun RunNoteApp(
                                 onShare = onShareActive,
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
+                                ocrConfig = config.ocr,
+                                vault = vault,
+                                onCreateTextNote = { newTitle, mdBody ->
+                                    scope.launch {
+                                        saveCoordinator.awaitIdle()
+                                        val created = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                vault.createNote(
+                                                    type = "text",
+                                                    title = newTitle,
+                                                    notebookId = activeNote.notebookId,
+                                                    content = buildJsonObject {
+                                                        put("html", markdownToHtml(mdBody))
+                                                        put("markdown", mdBody)
+                                                        put("embeds", buildJsonArray {})
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        created.onSuccess { savedNote ->
+                                            latestEditedNotes[savedNote.id] = savedNote
+                                            editorMountToken++
+                                            refreshData()
+                                            route = AppRoute.Editor(savedNote)
+                                        }.onFailure { err ->
+                                            showError(err.message ?: "新建笔记失败")
+                                        }
+                                    }
+                                },
                             )
                             "mindmap" -> MindMapViewer(
                                 note = activeNote,
