@@ -1,25 +1,15 @@
 package com.yellowdking.runnote.ui.editors
 
 import android.Manifest
-import android.content.ContentValues
-import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
-import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,7 +22,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -43,17 +32,12 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckBox
-import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DocumentScanner
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.HorizontalRule
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,7 +48,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -76,7 +59,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,30 +68,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
@@ -143,23 +110,10 @@ private const val MAX_TEXT_HISTORY = 50
 private val ASSET_URI_REGEX = Regex("""asset://([A-Za-z0-9_-]+)""")
 private val DATA_ASSET_REGEX = Regex("""data-asset-id=["']([A-Za-z0-9_-]+)["']""")
 private val MD_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
-private val ORDERED_LIST_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
-private val HR_LINE_REGEX = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
-
-private data class TextEmbedItem(
-    val assetId: String,
-    val mime: String,
-    val name: String,
-)
 
 private data class TextUndoEntry(
     val title: String,
     val body: String,
-)
-
-private data class OcrResultDraft(
-    val assetIds: List<String>,
-    val text: String,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -196,7 +150,7 @@ fun TextNoteEditor(
 
     var editorMode by remember(note.id) { mutableStateOf("edit") } // "edit" | "preview"
     var ocrBusyId by remember(note.id) { mutableStateOf<String?>(null) }
-    var ocrDraft by remember { mutableStateOf<OcrResultDraft?>(null) }
+    var ocrSession by remember { mutableStateOf<OcrSheetSession?>(null) }
     var showOcrPickerSheet by remember { mutableStateOf(false) }
     var previewImageItem by remember { mutableStateOf<TextEmbedItem?>(null) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
@@ -224,7 +178,7 @@ fun TextNoteEditor(
             put("html", markdownToHtml(newBody))
             put("markdown", newBody)
             put("embeds", buildJsonArray {
-                newEmbeds.forEach { item ->
+                for (item in newEmbeds) {
                     add(buildJsonObject {
                         put("assetId", item.assetId)
                         put("mime", item.mime)
@@ -254,7 +208,6 @@ fun TextNoteEditor(
         saveStatus = "已保存"
     }
 
-    // 600ms debounced auto-save
     LaunchedEffect(title, bodyField.text) {
         if (hasDirtyChanges) {
             saveStatus = "未保存"
@@ -357,6 +310,87 @@ fun TextNoteEditor(
         updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)))
     }
 
+    fun runOcrPayloads(busyTag: String, payloads: List<OcrSourcePayload>) {
+        if (payloads.isEmpty()) return
+        if (!ocrConfig.configured) {
+            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
+            return
+        }
+        if (ocrBusyId != null) return
+        ocrBusyId = busyTag
+        scope.launch {
+            val hasPdf = payloads.any { OcrClient.isPdfPayload(it.bytes, it.mime) }
+            val initFmt = if (hasPdf) "markdown" else "text"
+            val texts = mutableListOf<String>()
+            var lastError = ""
+            var allLong = payloads.isNotEmpty()
+            withContext(Dispatchers.IO) {
+                for (item in payloads) {
+                    if (!OcrClient.isLongScreenshot(item.bytes)) {
+                        allLong = false
+                    }
+                    val reqFmt = if (initFmt == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
+                        "text"
+                    } else {
+                        initFmt
+                    }
+                    val res = runCatching {
+                        OcrClient.recognizeBytes(
+                            imageBytes = item.bytes,
+                            mime = item.mime,
+                            config = ocrConfig,
+                            format = reqFmt,
+                        )
+                    }.getOrElse {
+                        OcrRecognizeResult(ok = false, error = it.message ?: "识别失败")
+                    }
+                    if (res.ok && res.text.isNotBlank()) {
+                        texts.add(res.text.trim())
+                    } else if (res.error.isNotBlank()) {
+                        lastError = res.error
+                    }
+                }
+            }
+            ocrBusyId = null
+            if (texts.isNotEmpty()) {
+                val joined = texts.joinToString("\n\n")
+                ocrSession = OcrSheetSession(
+                    sessionId = System.currentTimeMillis(),
+                    payloads = payloads,
+                    initialFormat = initFmt,
+                    initialTextResult = if (initFmt == "text") joined else null,
+                    initialMarkdownResult = if (initFmt == "markdown") joined else null,
+                    allLongImages = allLong,
+                )
+            } else {
+                snackbarHostState.showSnackbar(lastError.ifBlank { "未识别到文字" })
+            }
+        }
+    }
+
+    fun runOcrForAssets(assetIds: List<String>) {
+        if (assetIds.isEmpty() || ocrBusyId != null) return
+        if (!ocrConfig.configured) {
+            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
+            return
+        }
+        scope.launch {
+            val payloads = withContext(Dispatchers.IO) {
+                assetIds.mapNotNull { id ->
+                    runCatching {
+                        val (bytes, mime) = vault.getAssetBytes(id)
+                        OcrSourcePayload(bytes = bytes, mime = mime, assetId = id)
+                    }.getOrNull()
+                }
+            }
+            if (payloads.isEmpty()) {
+                snackbarHostState.showSnackbar("读取图片失败")
+            } else {
+                runOcrPayloads(busyTag = assetIds.first(), payloads = payloads)
+            }
+        }
+    }
+
     fun insertImageBytesAndAutoIndex(bytes: ByteArray, mime: String) {
         scope.launch {
             val saved = withContext(Dispatchers.IO) {
@@ -372,18 +406,17 @@ fun TextNoteEditor(
                 val text = bodyField.text
                 val pos = bodyField.selection.max.coerceIn(0, text.length)
                 val prefix = if (pos > 0 && text[pos - 1] != '\n') "\n" else ""
-                val suffix = if (pos < text.length && text[pos] != '\n') "\n" else "\n"
+                val suffix = "\n"
                 val insert = "$prefix$mdTag$suffix"
                 val nextBody = text.substring(0, pos) + insert + text.substring(pos)
                 pushUndo(title, text)
                 bodyField = TextFieldValue(nextBody, TextRange((pos + insert.length).coerceAtMost(nextBody.length)))
                 commitSave(newBody = nextBody, newEmbeds = nextEmbeds)
 
-                // Silent background OCR auto-indexing when enabled
                 if (ocrConfig.autoIndex && ocrConfig.configured) {
                     launch(Dispatchers.IO) {
                         runCatching {
-                            val res = OcrClient.recognizeBytes(
+                            val res = OcrClient.enqueueAutoIndex(
                                 imageBytes = bytes,
                                 mime = item.mime,
                                 config = ocrConfig,
@@ -409,8 +442,9 @@ fun TextNoteEditor(
             val readRes = withContext(Dispatchers.IO) {
                 runCatching {
                     val mime = context.contentResolver.getType(uri) ?: "image/png"
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("无法读取图片")
+                    val bytes = context.contentResolver.openInputStream(uri)?.use {
+                        readStreamBounded(it, OcrClient.MAX_RAW_UPLOAD_BYTES)
+                    } ?: error("文件体积过大")
                     bytes to mime
                 }
             }
@@ -418,6 +452,34 @@ fun TextNoteEditor(
                 insertImageBytesAndAutoIndex(bytes, mime)
             }.onFailure { err ->
                 snackbarHostState.showSnackbar(err.message ?: "读取图片失败")
+            }
+        }
+    }
+
+    val ocrFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val crMime = context.contentResolver.getType(uri).orEmpty()
+                    val stream = context.contentResolver.openInputStream(uri) ?: error("无法读取文件")
+                    val bytes = stream.use { readStreamBounded(it, OcrClient.MAX_RAW_UPLOAD_BYTES) }
+                        ?: error("文件体积过大")
+                    if (bytes.isEmpty()) error("文件为空")
+                    val effMime = if (OcrClient.isPdfPayload(bytes, crMime)) {
+                        "application/pdf"
+                    } else {
+                        crMime.ifBlank { "image/png" }
+                    }
+                    OcrSourcePayload(bytes = bytes, mime = effMime, assetId = null)
+                }
+            }
+            loaded.onSuccess { payload ->
+                runOcrPayloads(busyTag = "_external_file_", payloads = listOf(payload))
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "读取文件失败")
             }
         }
     }
@@ -472,45 +534,6 @@ fun TextNoteEditor(
             launchCameraCapture()
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-
-    fun runOcrForAssets(assetIds: List<String>) {
-        if (assetIds.isEmpty()) return
-        if (!ocrConfig.configured) {
-            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-            return
-        }
-        if (ocrBusyId != null) return
-        ocrBusyId = assetIds.first()
-        scope.launch {
-            val texts = mutableListOf<String>()
-            var lastError = ""
-            withContext(Dispatchers.IO) {
-                for (id in assetIds) {
-                    val res = runCatching {
-                        val (bytes, mime) = vault.getAssetBytes(id)
-                        OcrClient.recognizeBytes(
-                            imageBytes = bytes,
-                            mime = mime,
-                            config = ocrConfig,
-                        )
-                    }.getOrElse {
-                        OcrRecognizeResult(ok = false, error = it.message ?: "识别失败")
-                    }
-                    if (res.ok && res.text.isNotBlank()) {
-                        texts.add(res.text.trim())
-                    } else if (res.error.isNotBlank()) {
-                        lastError = res.error
-                    }
-                }
-            }
-            ocrBusyId = null
-            if (texts.isNotEmpty()) {
-                ocrDraft = OcrResultDraft(assetIds = assetIds, text = texts.joinToString("\n\n"))
-            } else {
-                snackbarHostState.showSnackbar(lastError.ifBlank { "未识别到文字" })
-            }
         }
     }
 
@@ -638,34 +661,34 @@ fun TextNoteEditor(
                                 Spacer(Modifier.width(4.dp))
                                 Text("相册", color = colors.textPrimary)
                             }
-                            if (embeds.isNotEmpty()) {
-                                TextButton(
-                                    onClick = {
-                                        if (embeds.size == 1) {
-                                            runOcrForAssets(listOf(embeds.first().assetId))
-                                        } else {
-                                            showOcrPickerSheet = true
-                                        }
-                                    },
-                                    enabled = ocrBusyId == null,
-                                ) {
-                                    if (ocrBusyId != null) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = colors.accent,
-                                        )
+                            TextButton(
+                                onClick = {
+                                    if (!ocrConfig.configured) {
+                                        scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
+                                    } else if (embeds.isEmpty()) {
+                                        ocrFilePicker.launch(arrayOf("image/*", "application/pdf"))
                                     } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.DocumentScanner,
-                                            contentDescription = null,
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(18.dp),
-                                        )
+                                        showOcrPickerSheet = true
                                     }
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("识图", color = colors.textPrimary)
+                                },
+                                enabled = ocrBusyId == null,
+                            ) {
+                                if (ocrBusyId != null) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DocumentScanner,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
+                                Spacer(Modifier.width(4.dp))
+                                Text("识图", color = colors.textPrimary)
                             }
                         }
 
@@ -690,7 +713,6 @@ fun TextNoteEditor(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            // Sticky Header: Title + Edit/Preview toggle never scroll away!
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -733,7 +755,6 @@ fun TextNoteEditor(
 
             HorizontalDivider(color = colors.borderSubtle)
 
-            // Scrollable content pane
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -749,7 +770,7 @@ fun TextNoteEditor(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        embeds.forEach { item ->
+                        for (item in embeds) {
                             EmbedImageCard(
                                 assetId = item.assetId,
                                 vault = vault,
@@ -838,7 +859,7 @@ fun TextNoteEditor(
                                 .fillMaxWidth()
                                 .padding(top = 4.dp, bottom = 32.dp),
                         ) {
-                            unreferencedEmbeds.forEach { item ->
+                            for (item in unreferencedEmbeds) {
                                 InlineAssetImageBlock(
                                     assetId = item.assetId,
                                     vault = vault,
@@ -854,7 +875,7 @@ fun TextNoteEditor(
         }
     }
 
-    if (showOcrPickerSheet && embeds.isNotEmpty()) {
+    if (showOcrPickerSheet) {
         ModalBottomSheet(
             onDismissRequest = { showOcrPickerSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -873,129 +894,102 @@ fun TextNoteEditor(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("选择图片识图", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-                    Button(
-                        onClick = {
-                            showOcrPickerSheet = false
-                            runOcrForAssets(embeds.map { it.assetId })
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                    ) {
-                        Text("全部识图 (${embeds.size})")
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    embeds.forEachIndexed { index, item ->
-                        EmbedPickerThumb(
-                            index = index + 1,
-                            assetId = item.assetId,
-                            vault = vault,
+                    Text("识图", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
                             onClick = {
                                 showOcrPickerSheet = false
-                                runOcrForAssets(listOf(item.assetId))
+                                ocrFilePicker.launch(arrayOf("image/*", "application/pdf"))
                             },
-                        )
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                        ) {
+                            Text("选择文件", color = colors.textPrimary)
+                        }
+                        if (embeds.isNotEmpty()) {
+                            Button(
+                                onClick = {
+                                    showOcrPickerSheet = false
+                                    runOcrForAssets(embeds.map { it.assetId })
+                                },
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = colors.onAccent,
+                                ),
+                            ) {
+                                Text(if (embeds.size == 1) "识图当前图片" else "全部识图 (${embeds.size})")
+                            }
+                        }
+                    }
+                }
+                if (embeds.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        for ((index, item) in embeds.withIndex()) {
+                            EmbedPickerThumb(
+                                index = index + 1,
+                                assetId = item.assetId,
+                                vault = vault,
+                                onClick = {
+                                    showOcrPickerSheet = false
+                                    runOcrForAssets(listOf(item.assetId))
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    ocrDraft?.let { draft ->
-        var editableText by remember(draft.assetIds, draft.text) { mutableStateOf(draft.text) }
-        ModalBottomSheet(
-            onDismissRequest = { ocrDraft = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = colors.bgSurface,
-            shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("识图结果", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-                OutlinedTextField(
-                    value = editableText,
-                    onValueChange = { editableText = it },
-                    minLines = 3,
-                    maxLines = 8,
-                    shape = RoundedCornerShape(RunNoteRadii.sm),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(editableText))
-                            ocrDraft = null
-                            scope.launch { snackbarHostState.showSnackbar("已复制") }
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("复制", color = colors.textPrimary)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val textToSave = editableText.trim()
-                            ocrDraft = null
-                            if (textToSave.isNotEmpty()) {
-                                scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        vault.updateNoteOcrText(currentMetaNote.id, textToSave, append = true)
-                                        draft.assetIds.forEach { id -> vault.recordNoteOcrAsset(currentMetaNote.id, id) }
-                                    }
-                                    snackbarHostState.showSnackbar("已存入检索索引")
-                                }
+    ocrSession?.let { activeSession ->
+        OcrDualModeResultSheet(
+            session = activeSession,
+            ocrConfig = ocrConfig,
+            primaryActionLabel = "插入正文",
+            onDismiss = { ocrSession = null },
+            onCopy = { copied ->
+                clipboard.setText(AnnotatedString(copied))
+                ocrSession = null
+                scope.launch { snackbarHostState.showSnackbar("已复制") }
+            },
+            onSaveIndexOnly = { textToSave, assetIds ->
+                ocrSession = null
+                if (textToSave.isNotEmpty()) {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            vault.updateNoteOcrText(currentMetaNote.id, textToSave, append = true)
+                            for (id in assetIds) {
+                                vault.recordNoteOcrAsset(currentMetaNote.id, id)
                             }
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("仅存索引", color = colors.textPrimary)
-                    }
-                    Button(
-                        onClick = {
-                            val textToInsert = editableText.trim()
-                            ocrDraft = null
-                            if (textToInsert.isNotEmpty()) {
-                                scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        vault.updateNoteOcrText(currentMetaNote.id, textToInsert, append = true)
-                                        draft.assetIds.forEach { id -> vault.recordNoteOcrAsset(currentMetaNote.id, id) }
-                                    }
-                                    val nextBody = if (bodyField.text.isBlank()) textToInsert else "${bodyField.text}\n\n$textToInsert"
-                                    pushUndo(title, bodyField.text)
-                                    bodyField = TextFieldValue(nextBody, TextRange(nextBody.length))
-                                    commitSave(newBody = nextBody)
-                                    snackbarHostState.showSnackbar("已插入正文")
-                                }
-                            }
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("插入正文")
+                        }
+                        snackbarHostState.showSnackbar("已存入检索索引")
                     }
                 }
-            }
-        }
+            },
+            onPrimaryAction = { textToInsert, assetIds ->
+                ocrSession = null
+                if (textToInsert.isNotEmpty()) {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            vault.updateNoteOcrText(currentMetaNote.id, textToInsert, append = true)
+                            for (id in assetIds) {
+                                vault.recordNoteOcrAsset(currentMetaNote.id, id)
+                            }
+                        }
+                        val nextBody = if (bodyField.text.isBlank()) textToInsert else "${bodyField.text}\n\n$textToInsert"
+                        pushUndo(title, bodyField.text)
+                        bodyField = TextFieldValue(nextBody, TextRange(nextBody.length))
+                        commitSave(newBody = nextBody)
+                        snackbarHostState.showSnackbar("已插入正文")
+                    }
+                }
+            },
+        )
     }
 
     previewImageItem?.let { item ->
@@ -1005,109 +999,6 @@ fun TextNoteEditor(
             onDismiss = { previewImageItem = null },
             onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
         )
-    }
-}
-
-@Composable
-private fun EmbedPickerThumb(
-    index: Int,
-    assetId: String,
-    vault: VaultManager,
-    onClick: () -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
-
-    LaunchedEffect(assetId) {
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, _) = vault.getAssetBytes(assetId)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
-        }
-    }
-
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgInset,
-        border = BorderStroke(1.dp, colors.border),
-        modifier = Modifier
-            .size(width = 112.dp, height = 96.dp)
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onClick),
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(RunNoteRadii.pill),
-                color = colors.bgSurface.copy(alpha = 0.88f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(6.dp),
-            ) {
-                Text(
-                    text = "图 $index",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textPrimary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun InlineAssetImageBlock(
-    assetId: String,
-    vault: VaultManager,
-    onClick: () -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
-
-    LaunchedEffect(assetId) {
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, _) = vault.getAssetBytes(assetId)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
-        }
-    }
-
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgInset,
-        border = BorderStroke(1.dp, colors.borderSubtle),
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 120.dp, max = 340.dp)
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onClick),
-    ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(120.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
-            }
-        }
     }
 }
 
@@ -1151,487 +1042,6 @@ private fun FormatIconButton(
             tint = colors.textSecondary,
             modifier = Modifier.size(18.dp),
         )
-    }
-}
-
-@Composable
-private fun MarkdownPreviewView(
-    markdown: String,
-    vault: VaultManager,
-    onPreviewAsset: (String) -> Unit,
-    onToggleTodoLine: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = RunNoteTheme.colors
-    if (markdown.isBlank()) {
-        Text(
-            text = "暂无正文",
-            style = MaterialTheme.typography.bodyLarge,
-            color = colors.textMuted,
-            modifier = modifier,
-        )
-        return
-    }
-    val highlightBg = colors.amber.copy(alpha = 0.28f)
-    val lines = remember(markdown) { markdown.split('\n') }
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        var inCodeBlock = false
-        val codeBuffer = mutableListOf<String>()
-
-        lines.forEachIndexed { idx, rawLine ->
-            val trimmed = rawLine.trimStart()
-            if (trimmed.startsWith("```")) {
-                if (!inCodeBlock) {
-                    inCodeBlock = true
-                    codeBuffer.clear()
-                } else {
-                    inCodeBlock = false
-                    val codeText = codeBuffer.joinToString("\n")
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
-                        color = colors.bgInset,
-                        border = BorderStroke(1.dp, colors.borderSubtle),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = codeText,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = colors.textPrimary,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
-            } else if (inCodeBlock) {
-                codeBuffer.add(rawLine)
-            } else if (HR_LINE_REGEX.matches(trimmed)) {
-                HorizontalDivider(
-                    color = colors.border,
-                    modifier = Modifier.padding(vertical = 6.dp),
-                )
-            } else {
-                // Extract any inline asset images on this line so they render as real images, never raw hash text!
-                val imgMatches = MD_INLINE_IMAGE_REGEX.findAll(trimmed).toList()
-                val textWithoutImages = if (imgMatches.isNotEmpty()) {
-                    MD_INLINE_IMAGE_REGEX.replace(trimmed, "").trim()
-                } else {
-                    trimmed
-                }
-
-                if (textWithoutImages.isNotEmpty()) {
-                    val orderedMatch = ORDERED_LIST_REGEX.matchEntire(textWithoutImages)
-                    if (textWithoutImages.startsWith("- [ ] ") || textWithoutImages.startsWith("- [x] ", ignoreCase = true)) {
-                        val checked = textWithoutImages.startsWith("- [x] ", ignoreCase = true)
-                        val label = textWithoutImages.drop(6)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(RunNoteRadii.xs))
-                                .clickable { onToggleTodoLine(idx) }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
-                                contentDescription = null,
-                                tint = if (checked) colors.accent else colors.textMuted,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Text(
-                                text = parseInlineMarkdown(label, colors.accent, colors.bgInset, highlightBg),
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
-                                ),
-                                color = if (checked) colors.textMuted else colors.textPrimary,
-                            )
-                        }
-                    } else if (textWithoutImages.startsWith("# ")) {
-                        Text(
-                            text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        )
-                    } else if (textWithoutImages.startsWith("## ")) {
-                        Text(
-                            text = parseInlineMarkdown(textWithoutImages.drop(3), colors.accent, colors.bgInset, highlightBg),
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        )
-                    } else if (textWithoutImages.startsWith("### ")) {
-                        Text(
-                            text = parseInlineMarkdown(textWithoutImages.drop(4), colors.accent, colors.bgInset, highlightBg),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        )
-                    } else if (textWithoutImages.startsWith("> ")) {
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.xs),
-                            color = colors.bgInset,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(modifier = Modifier.padding(10.dp)) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(3.dp)
-                                        .height(20.dp)
-                                        .background(colors.accent, RoundedCornerShape(999.dp)),
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgSurface, highlightBg),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = colors.textSecondary,
-                                )
-                            }
-                        }
-                    } else if (textWithoutImages.startsWith("- ") || textWithoutImages.startsWith("* ")) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(start = 4.dp),
-                        ) {
-                            Text("•", style = MaterialTheme.typography.bodyLarge, color = colors.accent)
-                            Text(
-                                text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = colors.textPrimary,
-                            )
-                        }
-                    } else if (orderedMatch != null) {
-                        val num = orderedMatch.groupValues[1]
-                        val itemText = orderedMatch.groupValues[2]
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(start = 4.dp),
-                        ) {
-                            Text(
-                                text = "$num.",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium,
-                                color = colors.accent,
-                            )
-                            Text(
-                                text = parseInlineMarkdown(itemText, colors.accent, colors.bgInset, highlightBg),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = colors.textPrimary,
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = parseInlineMarkdown(
-                                MD_INLINE_IMAGE_REGEX.replace(rawLine, "").trimEnd(),
-                                colors.accent,
-                                colors.bgInset,
-                                highlightBg,
-                            ),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = colors.textPrimary,
-                        )
-                    }
-                }
-
-                imgMatches.forEach { match ->
-                    val assetId = match.groupValues[2]
-                    if (assetId.isNotBlank()) {
-                        InlineAssetImageBlock(
-                            assetId = assetId,
-                            vault = vault,
-                            onClick = { onPreviewAsset(assetId) },
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun parseInlineMarkdown(
-    text: String,
-    accent: Color,
-    codeBg: Color,
-    highlightBg: Color,
-): AnnotatedString = buildAnnotatedString {
-    var i = 0
-    while (i < text.length) {
-        when {
-            text.startsWith("==", i) -> {
-                val end = text.indexOf("==", i + 2)
-                if (end > i + 2) {
-                    withStyle(SpanStyle(background = highlightBg)) {
-                        append(text.substring(i + 2, end))
-                    }
-                    i = end + 2
-                } else {
-                    append(text[i])
-                    i++
-                }
-            }
-            text.startsWith("**", i) -> {
-                val end = text.indexOf("**", i + 2)
-                if (end > i + 2) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append(text.substring(i + 2, end))
-                    }
-                    i = end + 2
-                } else {
-                    append(text[i])
-                    i++
-                }
-            }
-            text[i] == '`' -> {
-                val end = text.indexOf('`', i + 1)
-                if (end > i + 1) {
-                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, color = accent)) {
-                        append(text.substring(i + 1, end))
-                    }
-                    i = end + 1
-                } else {
-                    append(text[i])
-                    i++
-                }
-            }
-            text[i] == '*' -> {
-                val end = text.indexOf('*', i + 1)
-                if (end > i + 1) {
-                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                        append(text.substring(i + 1, end))
-                    }
-                    i = end + 1
-                } else {
-                    append(text[i])
-                    i++
-                }
-            }
-            else -> {
-                append(text[i])
-                i++
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmbedImageCard(
-    assetId: String,
-    vault: VaultManager,
-    ocrBusy: Boolean,
-    onPreview: () -> Unit,
-    onOcr: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
-
-    LaunchedEffect(assetId) {
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, _) = vault.getAssetBytes(assetId)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
-        }
-    }
-
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgSurface,
-        border = BorderStroke(1.dp, colors.border),
-        modifier = Modifier
-            .size(width = 148.dp, height = 116.dp)
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onPreview),
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(colors.bgInset),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("图片", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
-                }
-            }
-
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(colors.bgSurface.copy(alpha = 0.85f)),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "移除图片",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-
-            Surface(
-                shape = RoundedCornerShape(RunNoteRadii.pill),
-                color = colors.bgSurface.copy(alpha = 0.9f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(RunNoteRadii.pill))
-                    .clickable(enabled = !ocrBusy, onClick = onOcr),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DocumentScanner,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = if (ocrBusy) "识别中" else "识图",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textPrimary,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FullscreenImagePreviewDialog(
-    item: TextEmbedItem,
-    vault: VaultManager,
-    onDismiss: () -> Unit,
-    onMessage: (String) -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var bitmap by remember(item.assetId) { mutableStateOf<ImageBitmap?>(null) }
-    var rawBytes by remember(item.assetId) { mutableStateOf<ByteArray?>(null) }
-    var rawMime by remember(item.assetId) { mutableStateOf(item.mime) }
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-
-    LaunchedEffect(item.assetId) {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, mime) = vault.getAssetBytes(item.assetId)
-                rawBytes = bytes
-                rawMime = mime
-                bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }
-        }
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.92f))
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        scale = (scale * zoom).coerceIn(1f, 4f)
-                        offset = if (scale > 1f) offset + pan else Offset.Zero
-                    }
-                },
-        ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = offset.x,
-                            translationY = offset.y,
-                        ),
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    IconButton(onClick = {
-                        val bytes = rawBytes ?: return@IconButton
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                saveImageToGallery(context, bytes, rawMime, "runnote_${item.assetId.take(8)}")
-                            }
-                            onMessage(if (ok) "已保存到相册" else "保存失败")
-                        }
-                    }) {
-                        Icon(Icons.Rounded.Download, contentDescription = "保存", tint = Color.White)
-                    }
-                    IconButton(onClick = {
-                        val bytes = rawBytes ?: return@IconButton
-                        shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.png")
-                    }) {
-                        Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun saveImageToGallery(context: Context, bytes: ByteArray, mime: String, name: String): Boolean {
-    return runCatching {
-        val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "$name.$ext")
-            put(MediaStore.Images.Media.MIME_TYPE, mime)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/RunNote")
-            }
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return false
-        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
-        true
-    }.getOrDefault(false)
-}
-
-private fun shareBytesAsFile(context: Context, bytes: ByteArray, mime: String, fileName: String) {
-    runCatching {
-        val dir = File(context.cacheDir, "shared_media").apply { mkdirs() }
-        val file = File(dir, fileName)
-        file.writeBytes(bytes)
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "分享图片"))
     }
 }
 
