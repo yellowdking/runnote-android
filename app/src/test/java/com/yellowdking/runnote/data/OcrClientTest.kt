@@ -321,4 +321,130 @@ class OcrClientTest {
         assertTrue(results.all { it.ok && it.text == "并发识图成功" })
         assertEquals(1, handshakeCalls.get())
     }
+
+    @Test
+    fun pdfPassthroughPayloadLimitAndLongScreenshotScaling() = runTest {
+        // 1. > 15 MiB raw upload rejected before hitting network
+        val huge = ByteArray(OcrClient.MAX_RAW_UPLOAD_BYTES + 1)
+        val hugeRes = OcrClient.recognizeBytes(huge, mime = "application/pdf", host = "127.0.0.1", port = server.port)
+        assertFalse(hugeRes.ok)
+        assertEquals("PAYLOAD_TOO_LARGE", hugeRes.code)
+        assertEquals("文件体积过大", hugeRes.error)
+        assertEquals(0, server.requestCount)
+
+        // 2. application/pdf and %PDF- magic header bypass image decoding cleanly
+        val pdfBytes = "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".toByteArray(Charsets.US_ASCII)
+        val (out1, mime1) = OcrClient.preprocessImageForOcr(pdfBytes, "application/pdf")
+        assertEquals("application/pdf", mime1)
+        assertTrue(out1.contentEquals(pdfBytes))
+
+        val (out2, mime2) = OcrClient.preprocessImageForOcr(pdfBytes, "application/octet-stream")
+        assertEquals("application/pdf", mime2)
+        assertTrue(out2.contentEquals(pdfBytes))
+        assertFalse(OcrClient.isLongScreenshot(pdfBytes))
+
+        // 3. Aspect-ratio-aware scaling rules matching ocr-hub v0.5.0
+        assertFalse(OcrClient.isLongScreenshotDims(1920, 1080))
+        assertEquals(1.0f, OcrClient.computeTargetOcrScale(1920, 1080), 1e-5f)
+
+        assertFalse(OcrClient.isLongScreenshotDims(4000, 3000))
+        assertEquals(3840f / 4000f, OcrClient.computeTargetOcrScale(4000, 3000), 1e-5f)
+
+        // 1080x12000 ultra-long screenshot stays 1:1 instead of being crushed to 2048px
+        assertTrue(OcrClient.isLongScreenshotDims(1080, 12000))
+        assertEquals(1.0f, OcrClient.computeTargetOcrScale(1080, 12000), 1e-5f)
+
+        // Wide ultra-long screenshot caps shortEdge <= 1440
+        assertTrue(OcrClient.isLongScreenshotDims(2000, 12000))
+        assertEquals(1440f / 2000f, OcrClient.computeTargetOcrScale(2000, 12000), 1e-5f)
+
+        // Extreme height caps longEdge <= 16384
+        assertTrue(OcrClient.isLongScreenshotDims(1200, 20000))
+        assertEquals(16384f / 20000f, OcrClient.computeTargetOcrScale(1200, 20000), 1e-5f)
+    }
+
+    @Test
+    fun http429SingleBackoffRetryMarkdownFormatAndAutoIndexMutex() = runTest {
+        OcrClient.clearSessionCache()
+        val mdAttempts = AtomicInteger(0)
+        val persistent429Attempts = AtomicInteger(0)
+        val inFlight = AtomicInteger(0)
+        val maxInFlight = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val nowSec = System.currentTimeMillis() / 1000L
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"protocol":"OHP-v1","ticket":"v1.v050","server_nonce":"00112233445566778899aabbccddeeff","server_time":$nowSec,"expires_in":600}""")
+                    }
+                    "/v1/ocr?format=markdown" -> {
+                        assertEquals("application/pdf", request.getHeader("Content-Type"))
+                        val c = mdAttempts.incrementAndGet()
+                        if (c == 1) {
+                            MockResponse()
+                                .setResponseCode(429)
+                                .addHeader("Retry-After", "0.15")
+                                .setBody("""{"error":"rate_limited"}""")
+                        } else {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .addHeader("Content-Type", "text/plain; charset=utf-8")
+                                .setBody("| 项目 | 金额 |\n| --- | --- |\n| 云主机 | 120 |")
+                        }
+                    }
+                    "/v1/ocr?format=json" -> {
+                        persistent429Attempts.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(429)
+                            .addHeader("Retry-After", "0.1")
+                            .setBody("""{"error":"busy"}""")
+                    }
+                    "/v1/ocr?format=text" -> {
+                        val cur = inFlight.incrementAndGet()
+                        while (true) {
+                            val prev = maxInFlight.get()
+                            if (cur <= prev || maxInFlight.compareAndSet(prev, cur)) break
+                        }
+                        try {
+                            Thread.sleep(35)
+                        } finally {
+                            inFlight.decrementAndGet()
+                        }
+                        MockResponse().setResponseCode(200).setBody("串行索引文本")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val pdfBytes = "%PDF-1.4\n%%EOF".toByteArray(Charsets.US_ASCII)
+        val cfg = OcrConfig(host = "127.0.0.1", port = server.port, autoIndex = true, mode = "custom")
+
+        // Single 429 retries once and succeeds with GFM table output
+        val mdRes = OcrClient.recognizeBytes(pdfBytes, mime = "application/pdf", config = cfg, format = "markdown")
+        assertTrue(mdRes.ok)
+        assertEquals(2, mdAttempts.get())
+        assertTrue(mdRes.text.contains("| 项目 | 金额 |"))
+
+        // Persistent 429 stops after 1 retry (2 total attempts)
+        val fail429 = OcrClient.recognizeBytes(pdfBytes, mime = "application/pdf", config = cfg, format = "json")
+        assertFalse(fail429.ok)
+        assertEquals("RATE_LIMITED", fail429.code)
+        assertEquals(2, persistent429Attempts.get())
+
+        // enqueueAutoIndex serializes concurrent batch calls 1-at-a-time
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val batchResults = coroutineScope {
+            (1..4).map {
+                async(Dispatchers.IO) {
+                    OcrClient.enqueueAutoIndex(imageBytes = img, mime = "image/png", config = cfg)
+                }
+            }.awaitAll()
+        }
+        assertTrue(batchResults.all { it.ok && it.text == "串行索引文本" })
+        assertEquals(1, maxInFlight.get())
+    }
 }
