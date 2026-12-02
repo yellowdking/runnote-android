@@ -130,6 +130,7 @@ fun EditorTopBar(
     onRestoreFromTrash: (() -> Unit)? = null,
     onPermanentDelete: (() -> Unit)? = null,
     onFlushPending: (() -> Unit)? = null,
+    extraActions: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
@@ -215,6 +216,7 @@ fun EditorTopBar(
                     }
                 }
             } else {
+                extraActions?.invoke(this)
                 IconButton(onClick = {
                     onUpdateNoteMeta(note.copy(pinned = !note.pinned))
                 }) {
