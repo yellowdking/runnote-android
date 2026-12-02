@@ -806,4 +806,49 @@ class VaultCryptoAndManagerTest {
             assertEquals(expHdrs.getValue("X-OCR-Ticket").jsonPrimitive.content, hdrs["X-OCR-Ticket"])
         }
     }
+
+    @Test
+    fun gfmPipeTableMarkdownHtmlLosslessRoundTrip() {
+        val canonicalTableMd = listOf(
+            "# 财务核对",
+            "",
+            "| 科目 | 说明 | 金额 |",
+            "| :--- | :---: | ---: |",
+            "| 服务器 | 含 \\| 竖线与 **加粗** | `¥120` |",
+            "| 备份 | ==重点== *月度* |  |",
+            "",
+            "---",
+            "",
+            "普通段落保持不变",
+        ).joinToString("\n")
+
+        val html = markdownToHtml(canonicalTableMd)
+        assertTrue(html.contains("""<table><thead><tr><th align="left">科目</th><th align="center">说明</th><th align="right">金额</th></tr></thead><tbody>"""))
+        assertTrue(html.contains("""<td align="center">含 | 竖线与 <strong>加粗</strong></td>"""))
+        assertTrue(html.contains("""<td align="right"><code>¥120</code></td>"""))
+
+        // Note: --- horizontal rule in markdownToHtml is <p>---</p>, never misparsed as a table
+        val roundTrip = htmlToMarkdown(html)
+        assertEquals(canonicalTableMd, roundTrip)
+
+        // Desktop/iOS HTML table with internal <br> and <p> inside cells normalizes cleanly
+        val desktopHtml = """
+            <table>
+              <thead><tr><th>字段</th><th>取值</th></tr></thead>
+              <tbody>
+                <tr><td><p>表达式</p></td><td>a | b<br/>下一行</td></tr>
+              </tbody>
+            </table>
+        """.trimIndent()
+        val normalizedMd = htmlToMarkdown(desktopHtml)
+        assertEquals(
+            "| 字段 | 取值 |\n| --- | --- |\n| 表达式 | a \\| b 下一行 |",
+            normalizedMd,
+        )
+        assertEquals(normalizedMd, htmlToMarkdown(markdownToHtml(normalizedMd)))
+
+        // Single-column GFM table also round-trips cleanly
+        val singleColMd = "| 单列标题 |\n| --- |\n| 第一行 |"
+        assertEquals(singleColMd, htmlToMarkdown(markdownToHtml(singleColMd)))
+    }
 }
