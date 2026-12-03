@@ -12,6 +12,7 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -30,6 +31,7 @@ data class RelayPingResult(
 object RelayConfig {
     const val SYNCTOOL_APP_ID: String = "com.yellowdking.runnote"
     const val SYNCTOOL_SCHEMA: String = "runnote.note.v2"
+    const val SYNCTOOL_PROFILE_SCHEMA: String = "runnote.profile.v1"
     const val DEFAULT_DEVICE_LABEL: String = "润记 Android"
 
     private val BUILTIN_RELAY_DOMAIN: ByteArray =
@@ -210,7 +212,19 @@ object RelayConfig {
         }
     }
 
+    fun isCancelledError(err: Throwable?): Boolean {
+        if (err == null) return false
+        if (err is CancellationException || err.cause is CancellationException) return true
+        if (err is SyncError && err.code == ErrorCode.ERR_CANCELLED) return true
+        val cause = err.cause
+        if (cause is SyncError && cause.code == ErrorCode.ERR_CANCELLED) return true
+        return err.message == "已取消"
+    }
+
     fun mapSyncError(err: Throwable?, fallback: String = "同步操作失败"): String {
+        if (isCancelledError(err)) {
+            return "已取消"
+        }
         if (err is SyncError) {
             return when (err.code) {
                 ErrorCode.ERR_URI_INVALID -> "配对码或链接无效（扫码模式请复制完整链接）"
