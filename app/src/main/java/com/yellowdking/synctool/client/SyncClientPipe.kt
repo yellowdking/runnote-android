@@ -85,7 +85,14 @@ internal suspend fun SyncClient.receiveOneShotJoined(
     val sess = runResponderHandshake(joined, m1, oob, options.onSASDisplay, options.onSASConfirm)
     val (ctrlKey, ctrlNp) = Handshake.derivePipeCtrlKeys(sess.hs.th, sess.hs.sessionKey)
     try {
-        val (startWire, nextSeq) = waitForPeerRoomMessage(sess.roomId, sess.token, "sender", sess.lastSeq)
+        val (startWire, nextSeq) = try {
+            waitForPeerRoomMessage(sess.roomId, sess.token, "sender", sess.lastSeq)
+        } catch (t: Throwable) {
+            if (t is CancellationException || (t is SyncError && t.code == ErrorCode.ERR_CANCELLED)) {
+                closeRoomBestEffort(sess.roomId, sess.token, "cancelled")
+            }
+            throw t
+        }
         sess.lastSeq = nextSeq
 
         val cw = try {
@@ -263,7 +270,14 @@ internal suspend fun SyncClient.sendDirectViaPipe(
         throw t
     }
 
-    val (ackWire, _) = waitForPeerRoomMessage(roomId, created.senderToken, "receiver", created.seq)
+    val (ackWire, _) = try {
+        waitForPeerRoomMessage(roomId, created.senderToken, "receiver", created.seq)
+    } catch (t: Throwable) {
+        if (t is CancellationException || (t is SyncError && t.code == ErrorCode.ERR_CANCELLED)) {
+            closeRoomBestEffort(roomId, created.senderToken, "cancelled")
+        }
+        throw t
+    }
     val ack = try {
         val raw = KeysAndAuth.b64uDecode(ackWire.msgB64)
         ManifestCodec.json.decodeFromString(PipeAckPayload.serializer(), String(raw, StandardCharsets.UTF_8))
@@ -340,6 +354,8 @@ internal suspend fun SyncClient.downloadAndDeliverPipeParcel(
             rawMessage = "parcel app_id ${manifest.appId} does not match expected ${options.appId}",
         )
     }
+
+    options.onManifestReady?.invoke(manifest)
 
     val receivedBlobs = pullAndVerifyBlobs(
         st = st, itemId = "", expiresAt = 0L, msgIdRaw16 = msgIdRaw16, manifest = manifest,
