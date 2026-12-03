@@ -9,9 +9,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -59,6 +61,11 @@ private data class CachedOhpSession(
     val sessionKey: String,
     val expiresAtMs: Long,
     val clockOffsetSec: Double,
+)
+
+private data class CachedCapabilities(
+    val caps: Set<String>,
+    val expiresAtMs: Long,
 )
 
 /**
@@ -128,6 +135,8 @@ object OcrClient {
     private const val CLIENT_ID: String = "runnote/1.2"
     private const val USER_AGENT: String = "RunNote-Android/1.1"
     private const val TICKET_REFRESH_MARGIN_MS: Long = 60_000L
+    private const val CAPABILITIES_TTL_MS: Long = 10L * 60L * 1000L // 10 min
+    private const val EMPTY_CAPABILITIES_TTL_MS: Long = 2L * 60L * 1000L // 2 min
     private const val MAX_RESPONSE_BYTES: Int = 4 * 1024 * 1024
 
     private val HOST_SAFE_REGEX = Regex("^[A-Za-z0-9._:-]+$")
@@ -146,6 +155,7 @@ object OcrClient {
     private val rng = SecureRandom()
     private val sessionCache = ConcurrentHashMap<String, CachedOhpSession>()
     private val handshakeLocks = ConcurrentHashMap<String, Any>()
+    private val capabilitiesCache = ConcurrentHashMap<String, CachedCapabilities>()
 
     private val defaultHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -154,6 +164,8 @@ object OcrClient {
         .build()
 
     const val MAX_RAW_UPLOAD_BYTES: Int = 15 * 1024 * 1024
+    const val MAX_DIRECT_PDF_BATCH_BYTES: Long = 9_961_472L // 9.5 MiB
+    const val MAX_PAGES_PER_PDF_BATCH: Int = 10
     private const val MAX_OCR_UPLOAD_BYTES: Int = 8 * 1024 * 1024
     private const val MAX_STANDARD_LONG_EDGE: Int = 3840
     private const val MAX_SLICE_SHORT_EDGE: Int = 1440
@@ -165,6 +177,7 @@ object OcrClient {
 
     fun clearSessionCache() {
         sessionCache.clear()
+        capabilitiesCache.clear()
     }
 
     fun parseOcrEndpoint(hostOrUrl: String, port: Int = DEFAULT_OCR_PORT): ParsedOcrEndpoint {
@@ -498,9 +511,10 @@ object OcrClient {
         if (ep.baseUrl.isEmpty()) {
             return@withContext OcrPingResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
         }
+        capabilitiesCache.remove(ep.baseUrl)
         val t0 = System.nanoTime()
         try {
-            executeOhpRequest(
+            val (respBytes, _) = executeOhpRequest(
                 client = httpClient,
                 baseUrl = ep.baseUrl,
                 pathWithQuery = "/v1/models",
@@ -508,6 +522,13 @@ object OcrClient {
                 extraHeaders = mapOf("Accept" to "application/json"),
                 forceHandshake = true,
             )
+            parseCapabilitiesFromModelsJson(respBytes)?.let { caps ->
+                val ttl = if (caps.isNotEmpty()) CAPABILITIES_TTL_MS else EMPTY_CAPABILITIES_TTL_MS
+                capabilitiesCache[ep.baseUrl] = CachedCapabilities(
+                    caps = caps,
+                    expiresAtMs = System.currentTimeMillis() + ttl,
+                )
+            }
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
             OcrPingResult(ok = true, latencyMs = ms, statusText = "已连通 ${ms}ms")
         } catch (e: HttpStatusException) {
@@ -531,6 +552,386 @@ object OcrClient {
         } catch (_: IOException) {
             OcrPingResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
         }
+    }
+
+    private fun parseCapabilitiesFromModelsJson(respBytes: ByteArray): Set<String>? {
+        return try {
+            val obj = RunNoteJson.parseToJsonElement(respBytes.toString(Charsets.UTF_8)) as? JsonObject
+                ?: return null
+            val arr = obj["capabilities"] as? JsonArray ?: return emptySet()
+            arr.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }.toSet()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun fetchCapabilities(
+        config: OcrConfig,
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        val (epHost, epPort) = config.effectiveEndpoint()
+        val ep = runCatching { parseOcrEndpoint(epHost, epPort) }.getOrNull() ?: return@withContext emptySet()
+        if (ep.baseUrl.isEmpty()) return@withContext emptySet()
+        val nowMs = System.currentTimeMillis()
+        capabilitiesCache[ep.baseUrl]?.let { cached ->
+            if (nowMs < cached.expiresAtMs) return@withContext cached.caps
+        }
+        return@withContext try {
+            val (respBytes, _) = executeOhpRequest(
+                client = httpClient,
+                baseUrl = ep.baseUrl,
+                pathWithQuery = "/v1/models",
+                method = "GET",
+                extraHeaders = mapOf("Accept" to "application/json"),
+            )
+            val caps = parseCapabilitiesFromModelsJson(respBytes).orEmpty()
+            val ttl = if (caps.isNotEmpty()) CAPABILITIES_TTL_MS else EMPTY_CAPABILITIES_TTL_MS
+            capabilitiesCache[ep.baseUrl] = CachedCapabilities(caps = caps, expiresAtMs = nowMs + ttl)
+            caps
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    internal fun buildZonesQueryPath(
+        format: String = "json",
+        includeMarkdown: Boolean = true,
+        pagesSpec: String? = null,
+        pageMapSpec: String? = null,
+        zMain: NormalizedRect? = null,
+        zHeader: NormalizedRect? = null,
+        zFooter: NormalizedRect? = null,
+        mirrorEven: Boolean = false,
+    ): String {
+        val cleanFmt = format.trim().lowercase().takeIf { it in setOf("text", "json", "markdown") } ?: "json"
+        val params = ArrayList<String>(8)
+        params.add("format=$cleanFmt")
+        if (includeMarkdown) params.add("include_markdown=1")
+        if (!pagesSpec.isNullOrBlank()) params.add("pages=${pagesSpec.trim()}")
+        if (!pageMapSpec.isNullOrBlank()) params.add("page_map=${pageMapSpec.trim()}")
+        if (zMain != null) params.add("z_main=${zMain.toWireParam()}")
+        if (zHeader != null) params.add("z_header=${zHeader.toWireParam()}")
+        if (zFooter != null) params.add("z_footer=${zFooter.toWireParam()}")
+        params.add("mirror=${if (mirrorEven) "1" else "0"}")
+        return "/v1/ocr?" + params.joinToString("&")
+    }
+
+    internal fun parseZonesJsonBatch(
+        decoded: String,
+        batchPages: List<Int>,
+    ): List<PageZonePiece> {
+        val firstP = batchPages.firstOrNull() ?: 1
+        val lastP = batchPages.lastOrNull() ?: firstP
+        val obj = runCatching { RunNoteJson.parseToJsonElement(decoded) as? JsonObject }.getOrNull()
+            ?: return listOf(PageZonePiece(origPage = firstP, origEndPage = lastP, mainText = decoded.trim(), mainMarkdown = decoded.trim()))
+
+        val topText = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+        val topMd = obj["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+        val zonesObj = obj["zones"] as? JsonObject
+        if (zonesObj == null) {
+            return listOf(
+                PageZonePiece(
+                    origPage = firstP,
+                    origEndPage = lastP,
+                    mainText = topText,
+                    mainMarkdown = topMd.ifBlank { topText },
+                )
+            )
+        }
+
+        val mainObj = zonesObj["main"] as? JsonObject
+        val headerObj = zonesObj["header"] as? JsonObject
+        val footerObj = zonesObj["footer"] as? JsonObject
+
+        val mainBatchTxt = mainObj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim().ifBlank { topText }
+        val mainBatchMd = mainObj?.get("markdown")?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim().ifBlank { topMd.ifBlank { mainBatchTxt } }
+        val headerBatchTxt = headerObj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+        val footerBatchTxt = footerObj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+
+        val mainPagesArr = mainObj?.get("pages") as? JsonArray
+        if (mainPagesArr != null && mainPagesArr.isNotEmpty()) {
+            val headerByPage = HashMap<Int, String>()
+            (headerObj?.get("pages") as? JsonArray)?.forEach { el ->
+                val pObj = el as? JsonObject ?: return@forEach
+                val pn = pObj["page"]?.jsonPrimitive?.intOrNull ?: return@forEach
+                headerByPage[pn] = pObj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+            }
+            val footerByPage = HashMap<Int, String>()
+            (footerObj?.get("pages") as? JsonArray)?.forEach { el ->
+                val pObj = el as? JsonObject ?: return@forEach
+                val pn = pObj["page"]?.jsonPrimitive?.intOrNull ?: return@forEach
+                footerByPage[pn] = pObj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+            }
+            val out = ArrayList<PageZonePiece>(mainPagesArr.size)
+            for ((idx, el) in mainPagesArr.withIndex()) {
+                val pObj = el as? JsonObject ?: continue
+                val pNum = pObj["page"]?.jsonPrimitive?.intOrNull ?: batchPages.getOrElse(idx) { firstP + idx }
+                val pTxt = pObj["text"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+                val pMd = pObj["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("\r\n", "\n").trim()
+                out.add(
+                    PageZonePiece(
+                        origPage = pNum,
+                        origEndPage = pNum,
+                        mainText = pTxt,
+                        mainMarkdown = pMd.ifBlank { pTxt },
+                        headerText = headerByPage[pNum] ?: if (idx == 0 && headerByPage.isEmpty()) headerBatchTxt else "",
+                        footerText = footerByPage[pNum] ?: if (idx == 0 && footerByPage.isEmpty()) footerBatchTxt else "",
+                    )
+                )
+            }
+            if (out.isNotEmpty()) return out
+        }
+
+        return listOf(
+            PageZonePiece(
+                origPage = firstP,
+                origEndPage = lastP,
+                mainText = mainBatchTxt,
+                mainMarkdown = mainBatchMd,
+                headerText = headerBatchTxt,
+                footerText = footerBatchTxt,
+            )
+        )
+    }
+
+    /**
+     * Uploads raw PDF bytes (<= 9.5 MiB) to an ocr-hub v0.6.0 endpoint in <= 10-page batches,
+     * preserving native PDF vector text layers and cross-batch stitching.
+     */
+    suspend fun recognizePdfBytesZones(
+        pdfBytes: ByteArray,
+        totalPages: Int,
+        zones: PdfZonesConfig,
+        config: OcrConfig,
+        onProgress: ((Int, Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): MultiZoneRecognizeResult = withContext(Dispatchers.IO) {
+        val (epHost, epPort) = config.effectiveEndpoint()
+        val ep = try {
+            parseOcrEndpoint(epHost, epPort)
+        } catch (_: IllegalArgumentException) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "服务地址无效", code = "INVALID_ENDPOINT")
+        }
+        if (ep.baseUrl.isEmpty()) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
+        }
+        if (pdfBytes.isEmpty()) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "文件为空", code = "INVALID_IMAGE")
+        }
+        if (pdfBytes.size > MAX_RAW_UPLOAD_BYTES) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "文件体积过大", code = "PAYLOAD_TOO_LARGE")
+        }
+        if (zones.activeZoneCount == 0) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "请至少启用一个识别区域", code = "NO_ZONES")
+        }
+
+        val selectedPages = try {
+            DocumentCropEngine.parsePageSelection(zones.pageRangeSpec, totalPages)
+        } catch (e: IllegalArgumentException) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = e.message ?: "页码范围无效", code = "BAD_PAGES")
+        }
+
+        val batches = selectedPages.chunked(MAX_PAGES_PER_PDF_BATCH)
+        val pieces = ArrayList<PageZonePiece>()
+        var doneCount = 0
+        onProgress?.invoke(0, selectedPages.size)
+
+        try {
+            for (batch in batches) {
+                if (isCancelled?.invoke() == true) {
+                    return@withContext MultiZoneRecognizeResult(ok = false, error = "已取消", code = "CANCELLED")
+                }
+                val pagesSpec = DocumentCropEngine.formatCompactPageSpec(batch)
+                val pathWithQuery = buildZonesQueryPath(
+                    format = "json",
+                    includeMarkdown = zones.main != null,
+                    pagesSpec = pagesSpec,
+                    pageMapSpec = null,
+                    zMain = zones.main,
+                    zHeader = zones.header,
+                    zFooter = zones.footer,
+                    mirrorEven = zones.mirrorEven,
+                )
+                val (respBytes, _) = executeOhpRequest(
+                    client = httpClient,
+                    baseUrl = ep.baseUrl,
+                    pathWithQuery = pathWithQuery,
+                    method = "POST",
+                    body = pdfBytes,
+                    extraHeaders = mapOf("Content-Type" to "application/pdf", "Accept" to "application/json"),
+                )
+                pieces.addAll(parseZonesJsonBatch(respBytes.toString(Charsets.UTF_8), batch))
+                doneCount += batch.size
+                onProgress?.invoke(doneCount, selectedPages.size)
+            }
+        } catch (e: HttpStatusException) {
+            val (msg, code) = mapHttpError(e.code)
+            return@withContext MultiZoneRecognizeResult(ok = false, error = msg, code = code)
+        } catch (_: SocketTimeoutException) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "识别服务响应超时", code = "TIMEOUT")
+        } catch (_: IOException) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
+        }
+
+        DocumentCropEngine.assembleMultiZonePages(
+            pieces = pieces,
+            hasHeaderZone = zones.header != null,
+            hasFooterZone = zones.footer != null,
+        ).copy(processedPages = selectedPages.size)
+    }
+
+    /**
+     * Full Android PDF Multi-Zone orchestrator:
+     * 1. <= 9.5 MiB PDF + v0.6.0 server ("zones_v1"): sends lossless PDF in <= 10-page batches.
+     * 2. > 9.5 MiB PDF (e.g. 100+ MB scanned book) + v0.6.0 server: renders selected pages via PdfRenderer
+     *    at <= 2200px white-backed JPEG and calls v0.6.0 single-pass z_* with page_map=p.
+     * 3. Legacy v0.5.0 self-hosted server: renders cropped per-zone JPEGs locally and calls standard /v1/ocr.
+     */
+    suspend fun recognizePdfZones(
+        pdfSession: PdfPreviewSession,
+        zones: PdfZonesConfig,
+        config: OcrConfig,
+        onProgress: ((Int, Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
+        httpClient: OkHttpClient = defaultHttpClient,
+    ): MultiZoneRecognizeResult = withContext(Dispatchers.IO) {
+        val (epHost, epPort) = config.effectiveEndpoint()
+        val ep = try {
+            parseOcrEndpoint(epHost, epPort)
+        } catch (_: IllegalArgumentException) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "服务地址无效", code = "INVALID_ENDPOINT")
+        }
+        if (ep.baseUrl.isEmpty()) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
+        }
+        if (zones.activeZoneCount == 0) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "请至少启用一个识别区域", code = "NO_ZONES")
+        }
+
+        val selectedPages = try {
+            DocumentCropEngine.parsePageSelection(zones.pageRangeSpec, pdfSession.pageCount)
+        } catch (e: IllegalArgumentException) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = e.message ?: "页码范围无效", code = "BAD_PAGES")
+        }
+
+        val caps = fetchCapabilities(config, httpClient)
+        val hasZonesV1 = "zones_v1" in caps
+
+        if (hasZonesV1) {
+            val rawBytes = pdfSession.readRawBytesIfUnder(MAX_DIRECT_PDF_BATCH_BYTES)
+            if (rawBytes != null && rawBytes.isNotEmpty()) {
+                return@withContext recognizePdfBytesZones(
+                    pdfBytes = rawBytes,
+                    totalPages = pdfSession.pageCount,
+                    zones = zones,
+                    config = config,
+                    onProgress = onProgress,
+                    isCancelled = isCancelled,
+                    httpClient = httpClient,
+                )
+            }
+
+            // > 9.5 MiB book on v0.6.0 server -> per-page 2200px JPEG + server single-pass z_* with page_map=p
+            val pieces = ArrayList<PageZonePiece>(selectedPages.size)
+            onProgress?.invoke(0, selectedPages.size)
+            try {
+                for ((idx, pageNum) in selectedPages.withIndex()) {
+                    if (isCancelled?.invoke() == true) {
+                        return@withContext MultiZoneRecognizeResult(ok = false, error = "已取消", code = "CANCELLED")
+                    }
+                    val (jpegBytes, isLandscape) = pdfSession.renderPageCropJpeg(pageNum - 1, normRect = null, maxDim = 2200)
+                    val pathWithQuery = buildZonesQueryPath(
+                        format = "json",
+                        includeMarkdown = zones.main != null,
+                        pagesSpec = null,
+                        pageMapSpec = "$pageNum",
+                        zMain = zones.main,
+                        zHeader = zones.header,
+                        zFooter = zones.footer,
+                        mirrorEven = zones.mirrorEven && !isLandscape,
+                    )
+                    val (respBytes, _) = executeOhpRequest(
+                        client = httpClient,
+                        baseUrl = ep.baseUrl,
+                        pathWithQuery = pathWithQuery,
+                        method = "POST",
+                        body = jpegBytes,
+                        extraHeaders = mapOf("Content-Type" to "image/jpeg", "Accept" to "application/json"),
+                    )
+                    pieces.addAll(parseZonesJsonBatch(respBytes.toString(Charsets.UTF_8), listOf(pageNum)))
+                    onProgress?.invoke(idx + 1, selectedPages.size)
+                }
+            } catch (e: HttpStatusException) {
+                val (msg, code) = mapHttpError(e.code)
+                return@withContext MultiZoneRecognizeResult(ok = false, error = msg, code = code)
+            } catch (_: SocketTimeoutException) {
+                return@withContext MultiZoneRecognizeResult(ok = false, error = "识别服务响应超时", code = "TIMEOUT")
+            } catch (_: IOException) {
+                return@withContext MultiZoneRecognizeResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
+            }
+
+            return@withContext DocumentCropEngine.assembleMultiZonePages(
+                pieces = pieces,
+                hasHeaderZone = zones.header != null,
+                hasFooterZone = zones.footer != null,
+            ).copy(processedPages = selectedPages.size)
+        }
+
+        // Legacy v0.5.0 server fallback -> local PdfRenderer cropped JPEGs serialized 1-at-a-time
+        val pieces = ArrayList<PageZonePiece>(selectedPages.size)
+        onProgress?.invoke(0, selectedPages.size)
+        for ((idx, pageNum) in selectedPages.withIndex()) {
+            if (isCancelled?.invoke() == true) {
+                return@withContext MultiZoneRecognizeResult(ok = false, error = "已取消", code = "CANCELLED")
+            }
+            val (_, isLandscape) = pdfSession.renderPageCropJpeg(pageNum - 1, normRect = NormalizedRect(0.4, 0.4, 0.2, 0.2), maxDim = 256)
+            var mText = ""
+            var mMd = ""
+            var hText = ""
+            var fText = ""
+
+            if (zones.main != null) {
+                val box = zones.main.forDisplayPage(pageNum, zones.mirrorEven, isLandscape)
+                val (cropBytes, _) = pdfSession.renderPageCropJpeg(pageNum - 1, normRect = box, maxDim = 2200)
+                val rTxt = recognizeBytes(cropBytes, mime = "image/jpeg", config = config, format = "text", httpClient = httpClient)
+                if (!rTxt.ok && pieces.isEmpty()) {
+                    return@withContext MultiZoneRecognizeResult(ok = false, error = rTxt.error, code = rTxt.code)
+                }
+                mText = rTxt.text
+                val rMd = recognizeBytes(cropBytes, mime = "image/jpeg", config = config, format = "markdown", httpClient = httpClient)
+                mMd = if (rMd.ok && rMd.text.isNotBlank()) rMd.text else mText
+            }
+            if (zones.header != null) {
+                val box = zones.header.forDisplayPage(pageNum, zones.mirrorEven, isLandscape)
+                val (cropBytes, _) = pdfSession.renderPageCropJpeg(pageNum - 1, normRect = box, maxDim = 1800)
+                val rH = recognizeBytes(cropBytes, mime = "image/jpeg", config = config, format = "text", httpClient = httpClient)
+                if (rH.ok) hText = rH.text
+            }
+            if (zones.footer != null) {
+                val box = zones.footer.forDisplayPage(pageNum, zones.mirrorEven, isLandscape)
+                val (cropBytes, _) = pdfSession.renderPageCropJpeg(pageNum - 1, normRect = box, maxDim = 1800)
+                val rF = recognizeBytes(cropBytes, mime = "image/jpeg", config = config, format = "text", httpClient = httpClient)
+                if (rF.ok) fText = rF.text
+            }
+            pieces.add(
+                PageZonePiece(
+                    origPage = pageNum,
+                    origEndPage = pageNum,
+                    mainText = mText,
+                    mainMarkdown = mMd,
+                    headerText = hText,
+                    footerText = fText,
+                )
+            )
+            onProgress?.invoke(idx + 1, selectedPages.size)
+        }
+
+        DocumentCropEngine.assembleMultiZonePages(
+            pieces = pieces,
+            hasHeaderZone = zones.header != null,
+            hasFooterZone = zones.footer != null,
+        ).copy(processedPages = selectedPages.size)
     }
 
     suspend fun enqueueAutoIndex(
