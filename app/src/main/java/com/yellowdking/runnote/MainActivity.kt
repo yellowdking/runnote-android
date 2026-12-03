@@ -946,6 +946,22 @@ private fun RunNoteApp(
                                 onShare = onShareActive,
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
+                                onReplaceNoteAsset = { oldAssetId, newBytes, mime ->
+                                    saveCoordinator.awaitIdle()
+                                    val replaced = withContext(Dispatchers.IO) {
+                                        vault.replaceNoteAsset(
+                                            noteId = activeNote.id,
+                                            oldAssetId = oldAssetId,
+                                            newBytes = newBytes,
+                                            mime = mime,
+                                            markOcrIndexed = true,
+                                        )
+                                    }
+                                    latestEditedNotes[replaced.note.id] = replaced.note
+                                    scheduleAutoPushIfNeeded(replaced.summary)
+                                    refreshData()
+                                    replaced
+                                },
                             )
                         }
                     }
