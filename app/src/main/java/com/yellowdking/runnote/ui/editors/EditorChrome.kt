@@ -559,10 +559,9 @@ private fun VersionHistorySheet(
     var loading by remember(noteId) { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var refreshKey by remember { mutableIntStateOf(0) }
-    var selectedVersion by remember(noteId) { mutableStateOf<NoteVersion?>(null) }
+    var previewingVersion by remember(noteId) { mutableStateOf<NoteVersion?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
-    var pendingRestore by remember { mutableStateOf<NoteVersion?>(null) }
 
     LaunchedEffect(noteId, refreshKey) {
         loading = true
@@ -597,7 +596,7 @@ private fun VersionHistorySheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("版本历史", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+                Text("历史版本", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
                 OutlinedButton(
                     enabled = !busy,
                     shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -607,7 +606,7 @@ private fun VersionHistorySheet(
                             busy = true
                             awaitPendingSave?.invoke()
                             val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.createNoteSnapshot(noteId, "手动快照") }
+                                runCatching { vault.createNoteSnapshot(noteId, "手动") }
                             }
                             busy = false
                             res.onSuccess {
@@ -619,7 +618,7 @@ private fun VersionHistorySheet(
                         }
                     },
                 ) {
-                    Text("存为快照", color = colors.accent)
+                    Text("保存快照", color = colors.accent)
                 }
             }
 
@@ -649,18 +648,15 @@ private fun VersionHistorySheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 260.dp),
+                        .heightIn(max = 380.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(versions, key = { it.versionId }) { ver ->
-                        val isSelected = selectedVersion?.versionId == ver.versionId
+                        val badgeLabel = ver.label.trim().ifEmpty { if (!ver.auto) "手动" else "" }
                         Surface(
                             shape = RoundedCornerShape(RunNoteRadii.card),
-                            color = if (isSelected) colors.accentSoft else colors.bgInset,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSelected) colors.accent.copy(alpha = 0.45f) else colors.borderSubtle,
-                            ),
+                            color = colors.bgInset,
+                            border = BorderStroke(1.dp, colors.borderSubtle),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(RunNoteRadii.card))
@@ -672,56 +668,71 @@ private fun VersionHistorySheet(
                                         }
                                         previewLoading = false
                                         if (loaded != null) {
-                                            selectedVersion = loaded
+                                            previewingVersion = loaded
                                         } else {
                                             statusMsg = "读取版本失败"
                                         }
                                     }
                                 },
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Text(
-                                        text = formatVersionTime(ver.createdAt),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colors.textPrimary,
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                                        color = colors.bgSurface,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = ver.label.ifBlank { if (ver.auto) "自动" else "手动" },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (isSelected) colors.accent else colors.textMuted,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            text = formatVersionTime(ver.createdAt),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.textPrimary,
+                                        )
+                                        if (badgeLabel.isNotEmpty()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                                color = colors.bgSurface,
+                                            ) {
+                                                Text(
+                                                    text = badgeLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textMuted,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = ver.title.ifBlank { "未命名笔记" },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (ver.excerpt.isNotBlank()) {
+                                        Text(
+                                            text = ver.excerpt,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
+                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = ver.title.ifBlank { "未命名笔记" },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = "›",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.textMuted,
                                 )
-                                if (ver.excerpt.isNotBlank()) {
-                                    Text(
-                                        text = ver.excerpt,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
                             }
                         }
                     }
@@ -736,101 +747,35 @@ private fun VersionHistorySheet(
                     CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 }
             }
-
-            selectedVersion?.let { ver ->
-                val previewText = remember(ver.versionId) { buildVersionPreviewText(ver.note) }
-                Surface(
-                    shape = RoundedCornerShape(RunNoteRadii.card),
-                    color = colors.bgInset,
-                    border = BorderStroke(1.dp, colors.border),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = ver.note.title.ifBlank { "未命名笔记" },
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
-                        )
-                        Text(
-                            text = previewText.ifBlank { "空白内容" },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 120.dp)
-                                .verticalScroll(rememberScrollState()),
-                        )
-                        Button(
-                            onClick = { pendingRestore = ver },
-                            enabled = !busy,
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = colors.onAccent,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("恢复此版本")
-                        }
-                    }
-                }
-            }
         }
     }
 
-    pendingRestore?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingRestore = null },
-            containerColor = colors.bgSurface,
-            title = { Text("恢复此版本", color = colors.textPrimary) },
-            text = { Text("将替换当前笔记内容，并自动备份当前版本。", color = colors.textSecondary) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingRestore = null
-                        onFlushPending?.invoke()
-                        scope.launch {
-                            busy = true
-                            awaitPendingSave?.invoke()
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.restoreNoteVersion(noteId, target.versionId) }
-                            }
-                            busy = false
-                            res.onSuccess { restored ->
-                                onNoteRestored(restored)
-                            }.onFailure {
-                                statusMsg = it.message ?: "恢复失败"
-                            }
-                        }
-                    },
-                ) {
-                    Text("恢复", color = colors.accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRestore = null }) {
-                    Text("取消", color = colors.textSecondary)
+    previewingVersion?.let { target ->
+        HistoryPreviewModal(
+            version = target,
+            formattedTime = formatVersionTime(target.createdAt),
+            vault = vault,
+            busy = busy,
+            onBack = { previewingVersion = null },
+            onConfirmRestore = {
+                onFlushPending?.invoke()
+                scope.launch {
+                    busy = true
+                    awaitPendingSave?.invoke()
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching { vault.restoreNoteVersion(noteId, target.versionId) }
+                    }
+                    busy = false
+                    res.onSuccess { restored ->
+                        previewingVersion = null
+                        onNoteRestored(restored)
+                    }.onFailure {
+                        statusMsg = it.message ?: "恢复失败"
+                    }
                 }
             },
         )
     }
-}
-
-private fun buildVersionPreviewText(note: Note): String {
-    if (note.type == "text") {
-        val md = note.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-        if (md.isNotEmpty()) return md.take(360)
-        val html = note.content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val stripped = stripHtml(html)
-        if (stripped.isNotEmpty()) return stripped.take(360)
-    }
-    val (searchText, excerpt) = extractSearchAndExcerpt(note)
-    return excerpt.ifBlank { searchText }.take(360)
 }
 
 private fun formatVersionTime(iso: String): String {
