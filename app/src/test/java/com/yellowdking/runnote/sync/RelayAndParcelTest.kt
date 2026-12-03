@@ -10,6 +10,7 @@ import com.yellowdking.synctool.envelope.ReceivedParcel
 import com.yellowdking.synctool.envelope.SenderInfo
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -451,6 +452,407 @@ class RelayAndParcelTest {
             assertTrue("Expected non-blank mapping for $code", mapped.isNotBlank())
             assertFalse("Raw message leaked for $code: $mapped", mapped.contains("internal english detail"))
             assertFalse("Secret leaked for $code: $mapped", mapped.contains("secret999"))
+        }
+    }
+
+    @Test
+    fun profileRenameControlParcelSyncsLabelUpdatesVaultPeersAndIgnoresStale() = runBlocking {
+        val peerId = "0123456789abcdef0123456789abcdef"
+        val engine = SyncEngine(vault, File(tempDir, "sync_tmp").apply { mkdirs() })
+        try {
+            engine.keyStore.putDevice(
+                DeviceCard(
+                    deviceId = peerId,
+                    label = "旧电脑名",
+                    platform = "windows",
+                    signPk = "pk1",
+                    kemPk = "kem1",
+                    issuedAt = 1_760_000_000L,
+                    cardSig = "sig1",
+                    inboundTokenId = "dt_old1",
+                    pairedAt = 1_760_000_000L,
+                )
+            )
+            val note = vault.createNote(type = "text", title = "跨端改名联动笔记")
+            vault.recordNoteSynced(
+                noteId = note.id,
+                peerId = peerId,
+                peerLabel = "旧电脑名",
+                peerPlatform = "windows",
+                autoPush = true,
+            )
+
+            val controlParcel = ParcelCodec.encodeProfileRenameParcel(
+                deviceId = peerId,
+                label = "新主力 MacBook",
+                platform = "macos",
+                updatedAtSec = 1_760_000_500L,
+            )
+            assertEquals(RelayConfig.SYNCTOOL_APP_ID, controlParcel.appId)
+            assertEquals("runnote.profile.v1", controlParcel.schema)
+            assertTrue(controlParcel.blobs.isEmpty())
+            assertTrue(ParcelCodec.isProfileControlSchema(controlParcel.schema))
+
+            val controlManifest = Manifest(
+                msgId = "abcdef0123456789abcdef0123456789",
+                appId = controlParcel.appId,
+                schema = controlParcel.schema,
+                createdAt = 1_760_000_500L,
+                sender = SenderInfo(deviceId = peerId, label = "新主力 MacBook", platform = "macos"),
+                inlinePayload = controlParcel.inlinePayload,
+                blobs = emptyList(),
+            )
+            // Control parcel must never decode as a note
+            assertEquals(null, ParcelCodec.decodeReceivedParcel(ReceivedParcel("ctrl_1", controlManifest, emptyList())))
+
+            engine.observeVerifiedSenderManifest(controlManifest)
+            assertEquals("新主力 MacBook", engine.keyStore.getDevice(peerId)?.label)
+            assertEquals("macos", engine.keyStore.getDevice(peerId)?.platform)
+            assertEquals("新主力 MacBook", vault.getNote(note.id).syncMeta.peers[peerId]?.label)
+
+            // Out-of-order older packet must NOT revert label back to old name
+            val staleManifest = Manifest(
+                msgId = "11111111222222223333333344444444",
+                appId = RelayConfig.SYNCTOOL_APP_ID,
+                schema = RelayConfig.SYNCTOOL_SCHEMA,
+                createdAt = 1_760_000_200L,
+                sender = SenderInfo(deviceId = peerId, label = "旧电脑名", platform = "windows"),
+                inlinePayload = null,
+                blobs = emptyList(),
+            )
+            engine.observeVerifiedSenderManifest(staleManifest)
+            assertEquals("新主力 MacBook", engine.keyStore.getDevice(peerId)?.label)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
+    fun pruneInactiveDevicesHonorsMigrationClockSkewInboxProtectionAnd7DayCutoff() = runBlocking {
+        val activePeerId = "aaaa1111bbbb2222cccc3333dddd4444"
+        val idlePeerId = "555566667777888899990000aaaabbbb"
+        val baseTs = 1_765_000_000L
+
+        val engine = SyncEngine(vault, File(tempDir, "sync_tmp2").apply { mkdirs() })
+        try {
+            engine.keyStore.setRelaySettings(RelayMode.CUSTOM, "")
+            engine.keyStore.putDevice(
+                DeviceCard(
+                    deviceId = activePeerId,
+                    label = "活跃设备",
+                    platform = "windows",
+                    signPk = "pkA",
+                    kemPk = "kemA",
+                    issuedAt = baseTs - 900_000L,
+                    cardSig = "sigA",
+                    inboundTokenId = "dt_active",
+                    pairedAt = baseTs - 900_000L,
+                )
+            )
+            engine.keyStore.putDevice(
+                DeviceCard(
+                    deviceId = idlePeerId,
+                    label = "闲置设备",
+                    platform = "ios",
+                    signPk = "pkB",
+                    kemPk = "kemB",
+                    issuedAt = baseTs - 900_000L,
+                    cardSig = "sigB",
+                    inboundTokenId = "dt_idle",
+                    pairedAt = baseTs - 900_000L,
+                )
+            )
+            val note = vault.createNote(type = "text", title = "自动推送测试")
+            vault.setNoteAutoPush(note.id, idlePeerId, true)
+            assertTrue(vault.getNote(note.id).syncMeta.peers[idlePeerId]?.autoPush == true)
+
+            // 1. Legacy upgrade first-run migration initializes anchor to baseTs instead of surprise-wiping
+            val migratedPruned = engine.pruneInactiveDevices(
+                force = true,
+                nowEpochSec = baseTs,
+                protectedSenderIds = emptySet(),
+            )
+            assertEquals(0, migratedPruned)
+            assertEquals(2, engine.keyStore.listDevices().size)
+
+            // Record recent transfer on activePeerId at baseTs + 5 days
+            engine.keyStore.recordDeviceTransfer(activePeerId, baseTs + 5L * 86_400L)
+
+            val after7Days = baseTs + 7L * 86_400L + 60L
+
+            // 2. Clock rollback guard (now <= anchor or invalid clock) never prunes
+            assertEquals(0, engine.pruneInactiveDevices(force = true, nowEpochSec = baseTs - 100L, protectedSenderIds = emptySet()))
+            assertEquals(0, engine.pruneInactiveDevices(force = true, nowEpochSec = 1_600_000_000L, protectedSenderIds = emptySet()))
+
+            // 3. Pending inbox note from idlePeerId protects it from pruning
+            assertEquals(
+                0,
+                engine.pruneInactiveDevices(
+                    force = true,
+                    nowEpochSec = after7Days,
+                    protectedSenderIds = setOf(idlePeerId),
+                ),
+            )
+            assertEquals(2, engine.keyStore.listDevices().size)
+
+            // 4. Once inbox is clear and >= 7 days elapsed without transfer, idlePeerId is revoked & autoPush cleared
+            val pruned = engine.pruneInactiveDevices(
+                force = true,
+                nowEpochSec = after7Days,
+                protectedSenderIds = emptySet(),
+            )
+            assertEquals(1, pruned)
+            val remaining = engine.keyStore.listDevices()
+            assertEquals(1, remaining.size)
+            assertEquals(activePeerId, remaining[0].deviceId)
+            assertTrue("dt_idle" in engine.keyStore.listPendingTokenDeletes())
+            assertFalse(vault.getNote(note.id).syncMeta.peers[idlePeerId]?.autoPush == true)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
+    fun responderZeroClickSasRetryAndCancelClosesRelayRoom() = runBlocking {
+        val closeReasons = java.util.Collections.synchronizedList(ArrayList<String>())
+        val roomMessages = java.util.Collections.synchronizedList(ArrayList<Pair<Int, String>>())
+        var seqCounter = 0
+
+        val execPool = java.util.concurrent.Executors.newCachedThreadPool { r ->
+            Thread(r, "mock-relay").apply { isDaemon = true }
+        }
+        val httpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        httpServer.executor = execPool
+        httpServer.createContext("/") { ex ->
+            val reqBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val path = ex.requestURI.rawPath
+            val query = ex.requestURI.rawQuery.orEmpty()
+            var status = 200
+            var respJson = "{}"
+
+            if (path.endsWith("/events") && ex.requestMethod == "GET") {
+                val since = Regex("since=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                var unseen: List<String> = emptyList()
+                for (tick in 0 until 20) {
+                    synchronized(roomMessages) {
+                        unseen = roomMessages.filter { it.first > since }.map { it.second }
+                    }
+                    if (unseen.isNotEmpty()) break
+                    try {
+                        Thread.sleep(25L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                if ("mode=sse" in query) {
+                    val sseBytes = buildString {
+                        for (m in unseen) {
+                            append("event: message\ndata: ").append(m).append("\n\n")
+                        }
+                        if (unseen.isEmpty()) {
+                            append("event: reconnect\ndata: {}\n\n")
+                        }
+                    }.toByteArray(Charsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "text/event-stream")
+                    ex.sendResponseHeaders(200, sseBytes.size.toLong())
+                    runCatching { ex.responseBody.use { it.write(sseBytes) } }
+                    return@createContext
+                }
+                val pollBytes = """{"state":"active","messages":[${unseen.joinToString(",")}]}""".toByteArray(Charsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, pollBytes.size.toLong())
+                runCatching { ex.responseBody.use { it.write(pollBytes) } }
+                return@createContext
+            }
+
+            synchronized(roomMessages) {
+                when {
+                    path == "/v1/capabilities" -> {
+                        respJson = """{"proto_v":1,"server_version":"0.4.2","spool":{"enabled":false},"streaming":{"enabled":true}}"""
+                    }
+                    path == "/v1/rooms" && ex.requestMethod == "POST" -> {
+                        val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
+                        val roomId = obj["room_id"]!!.jsonPrimitive.content
+                        val m1B64 = obj["initial_msg_b64"]!!.jsonPrimitive.content
+                        roomMessages.clear()
+                        seqCounter = 1
+                        roomMessages.add(1 to """{"seq":1,"from":"sender","kind":"handshake","msg_b64":"$m1B64"}""")
+                        respJson = """{"room_id":"$roomId","pipe_id":"p_$roomId","sender_token":"tok_s","seq":1,"expires_at":1999999999}"""
+                    }
+                    path.endsWith("/join") && ex.requestMethod == "POST" -> {
+                        val roomId = path.removePrefix("/v1/rooms/").removeSuffix("/join")
+                        val msgs = roomMessages.joinToString(",") { it.second }
+                        respJson = """{"room_id":"$roomId","pipe_id":"p_$roomId","receiver_token":"tok_r","seq":$seqCounter,"expires_at":1999999999,"messages":[$msgs]}"""
+                    }
+                    path.endsWith("/messages") && ex.requestMethod == "POST" -> {
+                        val tokHdr = ex.requestHeaders.getFirst(com.yellowdking.synctool.crypto.KeysAndAuth.HEADER_ROOM_TOKEN).orEmpty()
+                        val fromRole = if (tokHdr.contains("tok_s")) "sender" else "receiver"
+                        val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
+                        val kind = obj["kind"]!!.jsonPrimitive.content
+                        val msgB64 = obj["msg_b64"]!!.jsonPrimitive.content
+                        seqCounter++
+                        roomMessages.add(seqCounter to """{"seq":$seqCounter,"from":"$fromRole","kind":"$kind","msg_b64":"$msgB64"}""")
+                        respJson = """{"seq":$seqCounter}"""
+                    }
+                    path.endsWith("/close") && ex.requestMethod == "POST" -> {
+                        val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
+                        closeReasons.add(obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty())
+                        respJson = """{"closed":true}"""
+                    }
+                }
+            }
+
+            val bytes = respJson.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        httpServer.start()
+
+        val relayProfile = com.yellowdking.synctool.envelope.RelayProfile(
+            relayId = "local_test_relay",
+            endpoint = "http://127.0.0.1:${httpServer.address.port}",
+            accessKey = "A".repeat(43),
+            legacySpkiSha256 = "",
+        )
+        val clientA = com.yellowdking.synctool.client.SyncClient(
+            com.yellowdking.synctool.client.SyncClientConfig(
+                relay = relayProfile,
+                appId = RelayConfig.SYNCTOOL_APP_ID,
+                deviceLabel = "发起端手机",
+                platform = "android",
+                tempDir = File(tempDir, "cA").apply { mkdirs() },
+            )
+        )
+        val clientB = com.yellowdking.synctool.client.SyncClient(
+            com.yellowdking.synctool.client.SyncClientConfig(
+                relay = relayProfile,
+                appId = RelayConfig.SYNCTOOL_APP_ID,
+                deviceLabel = "响应端电脑",
+                platform = "windows",
+                tempDir = File(tempDir, "cB").apply { mkdirs() },
+            )
+        )
+        try {
+            // Part 1: Responder auto-confirms SAS (0 second click), Initiator retries once on typo then succeeds
+            val offerCodeDeferred = kotlinx.coroutines.CompletableDeferred<String>()
+            val displayedSasDeferred = kotlinx.coroutines.CompletableDeferred<String>()
+            val retryCounts = ArrayList<Int>()
+            var inputCallCount = 0
+
+            val jobA = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                clientA.initiateDeviceBind(
+                    com.yellowdking.synctool.client.PairOptions(
+                        mode = com.yellowdking.synctool.crypto.Handshake.MODE_COMMIT_SAS,
+                        onOfferReady = { info -> offerCodeDeferred.complete(info.displayCode) },
+                        onSASInput = {
+                            val realSas = displayedSasDeferred.await()
+                            inputCallCount++
+                            if (inputCallCount == 1) {
+                                if (realSas == "000000") "999999" else "000000"
+                            } else {
+                                realSas
+                            }
+                        },
+                        onSASRetry = { rem -> retryCounts.add(rem) },
+                    )
+                )
+            }
+            val code1 = offerCodeDeferred.await()
+            val pairedOnB = clientB.acceptDeviceBind(
+                pairInput = code1,
+                options = com.yellowdking.synctool.client.PairOptions(
+                    onSASDisplay = { sas -> displayedSasDeferred.complete(sas) },
+                    onSASConfirm = { true }, // Zero second click!
+                ),
+            )
+            jobA.join()
+            assertEquals("发起端手机", pairedOnB.label)
+            assertEquals(listOf(2), retryCounts)
+
+            // Part 2: Responder displays SAS, hangs in waitForPeerRoomMessage, user cancels -> closes room with "cancelled"!
+            closeReasons.clear()
+            val offerCode2 = kotlinx.coroutines.CompletableDeferred<String>()
+            val holdSasInput = kotlinx.coroutines.CompletableDeferred<String>()
+            val sasShownOnB = kotlinx.coroutines.CompletableDeferred<String>()
+
+            val initJob2 = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching {
+                    clientA.initiateDeviceBind(
+                        com.yellowdking.synctool.client.PairOptions(
+                            mode = com.yellowdking.synctool.crypto.Handshake.MODE_COMMIT_SAS,
+                            onOfferReady = { info -> offerCode2.complete(info.displayCode) },
+                            onSASInput = { holdSasInput.await() },
+                        )
+                    )
+                }
+            }
+            val respJob2 = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching {
+                    clientB.acceptDeviceBind(
+                        pairInput = offerCode2.await(),
+                        options = com.yellowdking.synctool.client.PairOptions(
+                            onSASDisplay = { sas -> sasShownOnB.complete(sas) },
+                            onSASConfirm = { true },
+                        ),
+                    )
+                }
+            }
+            assertEquals(6, sasShownOnB.await().length)
+            kotlinx.coroutines.delay(120L)
+            respJob2.cancel()
+            respJob2.join()
+            holdSasInput.cancel()
+            initJob2.cancel()
+            initJob2.join()
+
+            assertTrue("Expected Responder cancellation to send room close reason=cancelled, got $closeReasons", "cancelled" in closeReasons)
+
+            // Part 3: Initiator cancels 6-digit SAS input dialog via CancellationException -> sends reason="cancelled" & maps to "已取消"
+            closeReasons.clear()
+            val offerCode3 = kotlinx.coroutines.CompletableDeferred<String>()
+            val sasInput3 = kotlinx.coroutines.CompletableDeferred<String>()
+            var initCancelErr: Throwable? = null
+
+            val initJob3 = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                try {
+                    clientA.initiateDeviceBind(
+                        com.yellowdking.synctool.client.PairOptions(
+                            mode = com.yellowdking.synctool.crypto.Handshake.MODE_COMMIT_SAS,
+                            onOfferReady = { info -> offerCode3.complete(info.displayCode) },
+                            onSASInput = { sasInput3.await() },
+                        )
+                    )
+                } catch (t: Throwable) {
+                    initCancelErr = t
+                }
+            }
+            val respJob3 = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching {
+                    clientB.acceptDeviceBind(
+                        pairInput = offerCode3.await(),
+                        options = com.yellowdking.synctool.client.PairOptions(
+                            onSASDisplay = {
+                                sasInput3.completeExceptionally(kotlinx.coroutines.CancellationException("已取消"))
+                            },
+                            onSASConfirm = { true },
+                        ),
+                    )
+                }
+            }
+            initJob3.join()
+            respJob3.cancel()
+            respJob3.join()
+
+            assertTrue("Initiator cancel should be recognized as cancelled", RelayConfig.isCancelledError(initCancelErr))
+            assertEquals("已取消", RelayConfig.mapSyncError(initCancelErr))
+            assertTrue("Expected Initiator SAS cancel to send room close reason=cancelled, got $closeReasons", "cancelled" in closeReasons)
+            assertFalse("Must NOT send rejected on user cancel: $closeReasons", "rejected" in closeReasons)
+        } finally {
+            clientA.close()
+            clientB.close()
+            httpServer.stop(0)
+            execPool.shutdownNow()
         }
     }
 }
