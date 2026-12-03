@@ -228,6 +228,9 @@ internal suspend fun SyncClient.runInitiatorHandshake(
                     matched = true
                     break
                 }
+                if (attempt < 2) {
+                    options.onSASRetry?.invoke(2 - attempt)
+                }
             }
             if (!matched) {
                 hs.zero()
