@@ -760,16 +760,20 @@ fun SettingsScreen(
                         Text("测试", color = colors.accent)
                     }
                 }
-                OutlinedTextField(
-                    value = deviceLabel,
-                    onValueChange = { deviceLabel = it },
-                    enabled = !relayBusy,
-                    label = { Text("本机名称") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(RunNoteRadii.sm),
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
-                if (relayMode == RelayMode.BUILTIN) {
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = deviceLabel,
+                        onValueChange = { deviceLabel = it.take(64) },
+                        enabled = !relayBusy,
+                        label = { Text("本机名称") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                        modifier = Modifier.weight(1f),
+                    )
                     OutlinedButton(
                         enabled = !relayBusy && deviceLabel.isNotBlank(),
                         onClick = {
@@ -778,15 +782,15 @@ fun SettingsScreen(
                                 syncEngine.setDeviceLabel(deviceLabel)
                                 relayStatus = syncEngine.getRelayStatus()
                                 relayBusy = false
-                                showToast("已保存本机名称")
+                                showToast("已保存")
                             }
                         },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("保存名称", color = colors.textPrimary)
+                        Text("保存", color = colors.textPrimary)
                     }
-                } else {
+                }
+                if (relayMode == RelayMode.CUSTOM) {
                     OutlinedTextField(
                         value = customRelayUri,
                         onValueChange = { customRelayUri = it },
@@ -802,28 +806,21 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(
-                        enabled = !relayBusy && (customRelayUri.isNotBlank() || (relayStatus.customUriSet && deviceLabel.isNotBlank())),
+                        enabled = !relayBusy && customRelayUri.isNotBlank(),
                         onClick = {
                             opScope.launch {
                                 relayBusy = true
-                                if (customRelayUri.isNotBlank()) {
-                                    relayPingOk = null
-                                    val res = syncEngine.configureCustomRelay(customRelayUri, deviceLabel)
-                                    relayStatus = syncEngine.getRelayStatus()
-                                    relayBusy = false
-                                    relayPingOk = res.ok
-                                    relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
-                                    if (res.ok) {
-                                        customRelayUri = ""
-                                        showToast("已保存自定义中继")
-                                    } else {
-                                        showToast(relayStatusText)
-                                    }
+                                relayPingOk = null
+                                val res = syncEngine.configureCustomRelay(customRelayUri, deviceLabel)
+                                relayStatus = syncEngine.getRelayStatus()
+                                relayBusy = false
+                                relayPingOk = res.ok
+                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
+                                if (res.ok) {
+                                    customRelayUri = ""
+                                    showToast("已保存自定义中继")
                                 } else {
-                                    syncEngine.setDeviceLabel(deviceLabel)
-                                    relayStatus = syncEngine.getRelayStatus()
-                                    relayBusy = false
-                                    showToast("已保存本机名称")
+                                    showToast(relayStatusText)
                                 }
                             }
                         },
@@ -831,7 +828,7 @@ fun SettingsScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("保存")
+                        Text("保存中继")
                     }
                     RelayDeployGuideCard(
                         onCopy = {
