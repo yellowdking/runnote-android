@@ -13,6 +13,8 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +23,16 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,8 +48,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.yellowdking.runnote.sync.RelayConfig
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -359,5 +372,148 @@ private fun decodeQrFromGalleryUri(context: android.content.Context, uri: androi
         }
     } catch (_: Throwable) {
         null
+    }
+}
+
+@Composable
+internal fun SasResponderDisplayDialog(
+    sas: String,
+    onCancel: () -> Unit,
+) {
+    val colors = com.yellowdking.runnote.ui.theme.RunNoteTheme.colors
+    val formattedSas = if (sas.length == 6) "${sas.take(3)} ${sas.drop(3)}" else sas
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = colors.bgSurface,
+        title = { Text("核验码", color = colors.textPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = formattedSas,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.accent,
+                )
+                Text(
+                    text = "等待对方输入 6 位码",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text("取消", color = colors.danger)
+            }
+        },
+    )
+}
+
+@Composable
+internal fun SasInitiatorInputDialog(
+    draft: String,
+    retryHint: String,
+    onDraftChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = com.yellowdking.runnote.ui.theme.RunNoteTheme.colors
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = colors.bgSurface,
+        title = { Text("输入 6 位核验码", color = colors.textPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (retryHint.isNotBlank()) {
+                    Text(
+                        text = retryHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.danger,
+                    )
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { raw -> onDraftChange(raw.filter { it.isDigit() }.take(6)) },
+                    placeholder = { Text("对方显示的 6 位数字", color = colors.textMuted) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { if (draft.length == 6) onSubmit() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = draft.length == 6,
+                onClick = onSubmit,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+            ) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text("取消", color = colors.danger)
+            }
+        },
+    )
+}
+
+@Composable
+fun RelayDeployGuideCard(
+    onCopy: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = com.yellowdking.runnote.ui.theme.RunNoteTheme.colors
+    val radii = com.yellowdking.runnote.ui.theme.RunNoteRadii
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(radii.card),
+        color = colors.bgSurface,
+        border = BorderStroke(1.dp, colors.border),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "自建中转部署命令（Docker，放行 TCP 54843）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onCopy) {
+                    Text("复制命令", color = colors.accent)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(radii.sm))
+                    .background(colors.bgInset)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(10.dp),
+            ) {
+                Text(
+                    text = RelayConfig.RELAY_DEPLOY_CMD,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    ),
+                    color = colors.textPrimary,
+                )
+            }
+        }
     }
 }
