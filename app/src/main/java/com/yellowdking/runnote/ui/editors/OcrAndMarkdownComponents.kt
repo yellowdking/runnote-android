@@ -667,6 +667,7 @@ internal fun MarkdownPreviewView(
     onPreviewAsset: (String) -> Unit,
     onToggleTodoLine: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    readOnly: Boolean = false,
 ) {
     val colors = RunNoteTheme.colors
     if (markdown.isBlank()) {
@@ -771,7 +772,7 @@ internal fun MarkdownPreviewView(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(RunNoteRadii.xs))
-                                .clickable { onToggleTodoLine(lineIdx) }
+                                .then(if (!readOnly) Modifier.clickable { onToggleTodoLine(lineIdx) } else Modifier)
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
