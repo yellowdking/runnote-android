@@ -10,9 +10,11 @@ import android.media.ExifInterface
 import android.os.Build
 import android.provider.MediaStore
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -45,6 +47,8 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,11 +59,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,6 +74,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -87,9 +94,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.yellowdking.runnote.data.MultiZoneRecognizeResult
+import com.yellowdking.runnote.data.NormalizedQuad
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.OcrRecognizeResult
+import com.yellowdking.runnote.data.PdfZonesConfig
+import com.yellowdking.runnote.data.Point2D
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.parseGfmTableCells
@@ -99,10 +110,48 @@ import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import kotlin.math.max
+import kotlin.math.min
+
+internal val ASSET_URI_REGEX = Regex("""asset://([A-Za-z0-9_-]+)""")
+internal val DATA_ASSET_REGEX = Regex("""data-asset-id=["']([A-Za-z0-9_-]+)["']""")
+
+internal data class PerspectiveCropRequest(
+    val requestId: Long,
+    val rawBytes: ByteArray,
+    val mime: String,
+    val assetId: String? = null,
+    val isCameraCapture: Boolean = false,
+)
+
+internal fun fitImageRectInStage(imgW: Int, imgH: Int, stageW: Float, stageH: Float): Rect {
+    if (imgW <= 0 || imgH <= 0 || stageW <= 0f || stageH <= 0f) {
+        return Rect(0f, 0f, stageW, stageH)
+    }
+    val scale = min(stageW / imgW.toFloat(), stageH / imgH.toFloat())
+    val rw = imgW * scale
+    val rh = imgH * scale
+    val left = (stageW - rw) * 0.5f
+    val top = (stageH - rh) * 0.5f
+    return Rect(left, top, left + rw, top + rh)
+}
+
+internal fun bilinearQuadPoint(quad: NormalizedQuad, u: Double, v: Double): Point2D {
+    val tl = quad.topLeft
+    val tr = quad.topRight
+    val br = quad.bottomRight
+    val bl = quad.bottomLeft
+    val x = (1 - u) * (1 - v) * tl.x + u * (1 - v) * tr.x + u * v * br.x + (1 - u) * v * bl.x
+    val y = (1 - u) * (1 - v) * tl.y + u * (1 - v) * tr.y + u * v * br.y + (1 - u) * v * bl.y
+    return Point2D(x, y)
+}
 
 internal data class TextEmbedItem(
     val assetId: String,
@@ -123,6 +172,8 @@ internal data class OcrSheetSession(
     val initialTextResult: String? = null,
     val initialMarkdownResult: String? = null,
     val allLongImages: Boolean = false,
+    val multiZones: MultiZoneRecognizeResult? = null,
+    val zonesConfig: PdfZonesConfig? = null,
 )
 
 internal fun readStreamBounded(input: InputStream, maxBytes: Int): ByteArray? {
@@ -214,17 +265,65 @@ internal fun OcrDualModeResultSheet(
     onDismiss: () -> Unit,
     onCopy: (String) -> Unit,
     onSaveIndexOnly: ((String, List<String>) -> Unit)? = null,
+    onRectifySingleImage: ((OcrSourcePayload) -> Unit)? = null,
     onPrimaryAction: (String, List<String>) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
     val scope = rememberCoroutineScope()
 
+    val zoneOptions = remember(session.sessionId) {
+        val mz = session.multiZones
+        val zc = session.zonesConfig
+        if (mz == null || zc == null || zc.activeZoneCount < 2) {
+            emptyList()
+        } else {
+            buildList {
+                add("merged" to "合并")
+                if (zc.main != null) add("main" to "正文")
+                if (zc.header != null) add("header" to "页眉")
+                if (zc.footer != null) add("footer" to "页脚")
+            }
+        }
+    }
+
+    val initialZoneKey = remember(session.sessionId) {
+        if (zoneOptions.isNotEmpty()) {
+            "merged"
+        } else if (session.zonesConfig != null) {
+            when {
+                session.zonesConfig.main != null -> "main"
+                session.zonesConfig.header != null -> "header"
+                else -> "footer"
+            }
+        } else {
+            "single"
+        }
+    }
+
+    val multiCache = remember(session.sessionId) {
+        mutableStateMapOf<String, String>().apply {
+            session.multiZones?.let { mz ->
+                put("merged:text", mz.merged.text)
+                put("merged:markdown", mz.merged.markdown)
+                put("main:text", mz.main.text)
+                put("main:markdown", mz.main.markdown)
+                put("header:text", mz.header.text)
+                put("header:markdown", mz.header.markdown)
+                put("footer:text", mz.footer.text)
+                put("footer:markdown", mz.footer.markdown)
+            }
+        }
+    }
+
+    var selectedZone by remember(session.sessionId) { mutableStateOf(initialZoneKey) }
     var selectedMode by remember(session.sessionId) { mutableStateOf(session.initialFormat) }
     var cachedText by remember(session.sessionId) { mutableStateOf(session.initialTextResult) }
     var cachedMarkdown by remember(session.sessionId) { mutableStateOf(session.initialMarkdownResult) }
     var editableText by remember(session.sessionId) {
         mutableStateOf(
-            if (session.initialFormat == "markdown") {
+            if (session.multiZones != null) {
+                multiCache["$initialZoneKey:${session.initialFormat}"].orEmpty()
+            } else if (session.initialFormat == "markdown") {
                 session.initialMarkdownResult.orEmpty()
             } else {
                 session.initialTextResult.orEmpty()
@@ -238,8 +337,25 @@ internal fun OcrDualModeResultSheet(
         session.payloads.mapNotNull { it.assetId }
     }
 
+    val singleImagePayload = remember(session.sessionId) {
+        session.payloads.singleOrNull()?.takeIf { !OcrClient.isPdfPayload(it.bytes, it.mime) }
+    }
+
+    fun selectZone(nextZone: String) {
+        if (nextZone == selectedZone || session.multiZones == null) return
+        multiCache["$selectedZone:$selectedMode"] = editableText
+        selectedZone = nextZone
+        editableText = multiCache["$nextZone:$selectedMode"].orEmpty()
+    }
+
     fun selectMode(nextMode: String) {
         if (nextMode == selectedMode || switchingBusy) return
+        if (session.multiZones != null) {
+            multiCache["$selectedZone:$selectedMode"] = editableText
+            selectedMode = nextMode
+            editableText = multiCache["$selectedZone:$nextMode"].orEmpty()
+            return
+        }
         if (selectedMode == "markdown") {
             cachedMarkdown = editableText
         } else {
@@ -325,11 +441,44 @@ internal fun OcrDualModeResultSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("识图结果", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onRectifySingleImage != null && singleImagePayload != null && session.multiZones == null) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            color = colors.bgInset,
+                            border = BorderStroke(1.dp, colors.border),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                .clickable(enabled = !switchingBusy) {
+                                    onRectifySingleImage(singleImagePayload)
+                                },
+                        ) {
+                            Text(
+                                text = "区域矫正",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    PillToggleGroup(
+                        options = listOf("text" to "文本", "markdown" to "表格"),
+                        selectedKey = selectedMode,
+                        onSelect = { selectMode(it) },
+                        modifier = Modifier.width(124.dp),
+                    )
+                }
+            }
+
+            if (zoneOptions.isNotEmpty()) {
                 PillToggleGroup(
-                    options = listOf("text" to "文本", "markdown" to "表格"),
-                    selectedKey = selectedMode,
-                    onSelect = { selectMode(it) },
-                    modifier = Modifier.width(124.dp),
+                    options = zoneOptions,
+                    selectedKey = selectedZone,
+                    onSelect = { selectZone(it) },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 
@@ -824,15 +973,18 @@ private fun parseInlineMarkdown(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun EmbedPickerThumb(
     index: Int,
     assetId: String,
     vault: VaultManager,
     onClick: () -> Unit,
+    onRectify: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+    var showMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(assetId) {
         bitmap = withContext(Dispatchers.IO) {
@@ -843,36 +995,62 @@ internal fun EmbedPickerThumb(
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgInset,
-        border = BorderStroke(1.dp, colors.border),
-        modifier = Modifier
-            .size(width = 112.dp, height = 96.dp)
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onClick),
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
+    Box {
+        Surface(
+            shape = RoundedCornerShape(RunNoteRadii.card),
+            color = colors.bgInset,
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier
+                .size(width = 112.dp, height = 96.dp)
+                .clip(RoundedCornerShape(RunNoteRadii.card))
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = if (onRectify != null) { { showMenu = true } } else null,
+                ),
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap!!,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface.copy(alpha = 0.88f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        text = "图 $index",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
             }
-            Surface(
-                shape = RoundedCornerShape(RunNoteRadii.pill),
-                color = colors.bgSurface.copy(alpha = 0.88f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(6.dp),
+        }
+        if (onRectify != null) {
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false },
             ) {
-                Text(
-                    text = "图 $index",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textPrimary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                DropdownMenuItem(
+                    text = { Text("区域矫正") },
+                    onClick = {
+                        showMenu = false
+                        onRectify()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("识图") },
+                    onClick = {
+                        showMenu = false
+                        onClick()
+                    },
                 )
             }
         }
@@ -927,6 +1105,7 @@ internal fun InlineAssetImageBlock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun EmbedImageCard(
     assetId: String,
@@ -934,10 +1113,12 @@ internal fun EmbedImageCard(
     ocrBusy: Boolean,
     onPreview: () -> Unit,
     onOcr: () -> Unit,
+    onRectify: (() -> Unit)? = null,
     onRemove: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
     var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+    var showMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(assetId) {
         bitmap = withContext(Dispatchers.IO) {
@@ -948,77 +1129,104 @@ internal fun EmbedImageCard(
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgSurface,
-        border = BorderStroke(1.dp, colors.border),
-        modifier = Modifier
-            .size(width = 148.dp, height = 116.dp)
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onPreview),
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(colors.bgInset),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("图片", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+    Box {
+        Surface(
+            shape = RoundedCornerShape(RunNoteRadii.card),
+            color = colors.bgSurface,
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier
+                .size(width = 148.dp, height = 116.dp)
+                .clip(RoundedCornerShape(RunNoteRadii.card))
+                .combinedClickable(
+                    onClick = onPreview,
+                    onLongClick = if (onRectify != null) { { showMenu = true } } else null,
+                ),
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap!!,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.bgInset),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("图片", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                    }
                 }
-            }
 
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(colors.bgSurface.copy(alpha = 0.85f)),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "移除图片",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-
-            Surface(
-                shape = RoundedCornerShape(RunNoteRadii.pill),
-                color = colors.bgSurface.copy(alpha = 0.9f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(RunNoteRadii.pill))
-                    .clickable(enabled = !ocrBusy, onClick = onOcr),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(colors.bgSurface.copy(alpha = 0.85f)),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.DocumentScanner,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = if (ocrBusy) "识别中" else "识图",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textPrimary,
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "移除图片",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
+
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface.copy(alpha = 0.9f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                        .clickable(enabled = !ocrBusy, onClick = onOcr),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DocumentScanner,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = if (ocrBusy) "识别中" else "识图",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textPrimary,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (onRectify != null) {
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("区域矫正") },
+                    onClick = {
+                        showMenu = false
+                        onRectify()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("识图") },
+                    onClick = {
+                        showMenu = false
+                        onOcr()
+                    },
+                )
             }
         }
     }
@@ -1029,6 +1237,7 @@ internal fun FullscreenImagePreviewDialog(
     item: TextEmbedItem,
     vault: VaultManager,
     onDismiss: () -> Unit,
+    onRectify: ((ByteArray, String) -> Unit)? = null,
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -1091,7 +1300,20 @@ internal fun FullscreenImagePreviewDialog(
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onRectify != null && rawBytes != null) {
+                        TextButton(
+                            onClick = {
+                                val b = rawBytes ?: return@TextButton
+                                onRectify(b, rawMime)
+                            },
+                        ) {
+                            Text("区域矫正", color = Color.White)
+                        }
+                    }
                     IconButton(onClick = {
                         val bytes = rawBytes ?: return@IconButton
                         scope.launch {
@@ -1145,4 +1367,75 @@ private fun shareBytesAsFile(context: Context, bytes: ByteArray, mime: String, f
         }
         context.startActivity(Intent.createChooser(intent, "分享图片"))
     }
+}
+
+@Composable
+internal fun FormatLabelButton(
+    label: String,
+    onClick: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.xs),
+        color = colors.bgInset,
+        modifier = Modifier
+            .clip(RoundedCornerShape(RunNoteRadii.xs))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.textPrimary,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+internal fun FormatIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    onClick: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.size(34.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = colors.textSecondary,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+internal fun parseAllEmbeds(content: JsonObject, markdown: String): List<TextEmbedItem> {
+    val result = LinkedHashMap<String, TextEmbedItem>()
+    val arr = content["embeds"] as? JsonArray
+    if (arr != null) {
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val id = obj["assetId"]?.jsonPrimitive?.contentOrNull ?: continue
+            val mime = obj["mime"]?.jsonPrimitive?.contentOrNull ?: "image/png"
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "image"
+            result[id] = TextEmbedItem(id, mime, name)
+        }
+    }
+    val html = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    for (match in ASSET_URI_REGEX.findAll("$markdown\n$html")) {
+        val id = match.groupValues[1]
+        if (id.isNotBlank() && !result.containsKey(id)) {
+            result[id] = TextEmbedItem(id, "image/png", "image")
+        }
+    }
+    for (match in DATA_ASSET_REGEX.findAll(html)) {
+        val id = match.groupValues[1]
+        if (id.isNotBlank() && !result.containsKey(id)) {
+            result[id] = TextEmbedItem(id, "image/png", "image")
+        }
+    }
+    return result.values.toList()
 }
