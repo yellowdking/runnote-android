@@ -110,6 +110,14 @@ class SyncClient(
         transport.setClockOffsetSec(offsetSec)
     }
 
+    suspend fun updateDeviceLabel(newLabel: String) {
+        val clean = newLabel.trim()
+        initMutex.withLock {
+            resolvedLabelInternal = clean
+        }
+        keyStore.setLocalLabel(clean)
+    }
+
     internal data class InitializedState(
         val deviceKeys: DeviceKeys,
         val mailboxKeys: MailboxKeys,
@@ -275,7 +283,14 @@ class SyncClient(
 
             sess.lastSeq = postRoomMessage(sess.roomId, sess.token, "handshake", frameA)
 
-            val (peerMsg, _) = waitForPeerRoomMessage(sess.roomId, sess.token, "receiver", sess.lastSeq)
+            val (peerMsg, _) = try {
+                waitForPeerRoomMessage(sess.roomId, sess.token, "receiver", sess.lastSeq)
+            } catch (t: Throwable) {
+                if (t is CancellationException || (t is SyncError && t.code == ErrorCode.ERR_CANCELLED)) {
+                    closeRoomBestEffort(sess.roomId, sess.token, "cancelled")
+                }
+                throw t
+            }
             val peerBind = decodeAndOpenPeerPairBind(sess, peerMsg, fromInitiator = false)
             val card = verifyAndSavePeerBind(st, peerBind, localBind.inboundTokenId, localBind.inboundTokenHash)
             bindSucceeded = true
@@ -317,7 +332,14 @@ class SyncClient(
         var registeredTokenId = ""
         var bindSucceeded = false
         try {
-            val (peerMsg, nextSeq) = waitForPeerRoomMessage(sess.roomId, sess.token, "sender", sess.lastSeq)
+            val (peerMsg, nextSeq) = try {
+                waitForPeerRoomMessage(sess.roomId, sess.token, "sender", sess.lastSeq)
+            } catch (t: Throwable) {
+                if (t is CancellationException || (t is SyncError && t.code == ErrorCode.ERR_CANCELLED)) {
+                    closeRoomBestEffort(sess.roomId, sess.token, "cancelled")
+                }
+                throw t
+            }
             sess.lastSeq = nextSeq
             val peerBind = decodeAndOpenPeerPairBind(sess, peerMsg, fromInitiator = true)
             verifyPeerBindCardOnly(peerBind, sess.roomId, sess.token)
@@ -452,7 +474,14 @@ class SyncClient(
                     throw t
                 }
 
-                val (ackWire, _) = waitForPeerRoomMessage(sess.roomId, sess.token, "receiver", sess.lastSeq)
+                val (ackWire, _) = try {
+                    waitForPeerRoomMessage(sess.roomId, sess.token, "receiver", sess.lastSeq)
+                } catch (t: Throwable) {
+                    if (t is CancellationException || (t is SyncError && t.code == ErrorCode.ERR_CANCELLED)) {
+                        closeRoomBestEffort(sess.roomId, sess.token, "cancelled")
+                    }
+                    throw t
+                }
                 verifyOneshotPipeAck(sess, ctrlKey, ctrlNp, ackWire, prep.msgId)
                 closeRoomBestEffort(sess.roomId, sess.token, "completed")
                 SendResult(
