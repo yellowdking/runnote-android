@@ -616,102 +616,173 @@ class RelayAndParcelTest {
     fun responderZeroClickSasRetryAndCancelClosesRelayRoom() = runBlocking {
         val closeReasons = java.util.Collections.synchronizedList(ArrayList<String>())
         val roomMessages = java.util.Collections.synchronizedList(ArrayList<Pair<Int, String>>())
+        val activeSockets = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
         var seqCounter = 0
 
-        val execPool = java.util.concurrent.Executors.newCachedThreadPool { r ->
-            Thread(r, "mock-relay").apply { isDaemon = true }
-        }
-        val httpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
-        httpServer.executor = execPool
-        httpServer.createContext("/") { ex ->
-            val reqBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
-            val path = ex.requestURI.rawPath
-            val query = ex.requestURI.rawQuery.orEmpty()
-            var status = 200
-            var respJson = "{}"
-
-            if (path.endsWith("/events") && ex.requestMethod == "GET") {
-                val since = Regex("since=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                var unseen: List<String> = emptyList()
-                for (tick in 0 until 20) {
-                    synchronized(roomMessages) {
-                        unseen = roomMessages.filter { it.first > since }.map { it.second }
-                    }
-                    if (unseen.isNotEmpty()) break
-                    try {
-                        Thread.sleep(25L)
-                    } catch (_: InterruptedException) {
+        val serverSocket = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread(
+            {
+                while (!serverSocket.isClosed) {
+                    val clientSock = try {
+                        serverSocket.accept()
+                    } catch (_: Throwable) {
                         break
                     }
-                }
-                if ("mode=sse" in query) {
-                    val sseBytes = buildString {
-                        for (m in unseen) {
-                            append("event: message\ndata: ").append(m).append("\n\n")
-                        }
-                        if (unseen.isEmpty()) {
-                            append("event: reconnect\ndata: {}\n\n")
-                        }
-                    }.toByteArray(Charsets.UTF_8)
-                    ex.responseHeaders.add("Content-Type", "text/event-stream")
-                    ex.sendResponseHeaders(200, sseBytes.size.toLong())
-                    runCatching { ex.responseBody.use { it.write(sseBytes) } }
-                    return@createContext
-                }
-                val pollBytes = """{"state":"active","messages":[${unseen.joinToString(",")}]}""".toByteArray(Charsets.UTF_8)
-                ex.responseHeaders.add("Content-Type", "application/json")
-                ex.sendResponseHeaders(200, pollBytes.size.toLong())
-                runCatching { ex.responseBody.use { it.write(pollBytes) } }
-                return@createContext
-            }
+                    activeSockets.add(clientSock)
+                    Thread(
+                        {
+                            try {
+                                clientSock.use { sock ->
+                                    sock.soTimeout = 10_000
+                                    val rawIn = java.io.BufferedInputStream(sock.getInputStream())
+                                    val headerBuf = java.io.ByteArrayOutputStream()
+                                    var state = 0
+                                    while (state < 4) {
+                                        val b = rawIn.read()
+                                        if (b < 0) return@use
+                                        headerBuf.write(b)
+                                        state = when {
+                                            state == 0 && b == '\r'.code -> 1
+                                            state == 1 && b == '\n'.code -> 2
+                                            state == 1 && b == '\r'.code -> 1
+                                            state == 2 && b == '\r'.code -> 3
+                                            state == 3 && b == '\n'.code -> 4
+                                            state == 3 && b == '\r'.code -> 1
+                                            else -> 0
+                                        }
+                                    }
+                                    val headerLines = String(headerBuf.toByteArray(), Charsets.ISO_8859_1).split("\r\n")
+                                    val reqParts = headerLines.firstOrNull().orEmpty().split(" ")
+                                    if (reqParts.size < 2) return@use
+                                    val reqMethod = reqParts[0]
+                                    val rawTarget = reqParts[1]
+                                    val qIdx = rawTarget.indexOf('?')
+                                    val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+                                    val query = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
+                                    val headersLower = HashMap<String, String>()
+                                    for (i in 1 until headerLines.size) {
+                                        val line = headerLines[i]
+                                        val cIdx = line.indexOf(':')
+                                        if (cIdx > 0) {
+                                            headersLower[line.substring(0, cIdx).trim().lowercase()] =
+                                                line.substring(cIdx + 1).trim()
+                                        }
+                                    }
+                                    val contentLen = headersLower["content-length"]?.toIntOrNull() ?: 0
+                                    val bodyBytes = ByteArray(contentLen)
+                                    var readOff = 0
+                                    while (readOff < contentLen) {
+                                        val n = rawIn.read(bodyBytes, readOff, contentLen - readOff)
+                                        if (n < 0) break
+                                        readOff += n
+                                    }
+                                    val reqBody = String(bodyBytes, 0, readOff, Charsets.UTF_8)
 
-            synchronized(roomMessages) {
-                when {
-                    path == "/v1/capabilities" -> {
-                        respJson = """{"proto_v":1,"server_version":"0.4.2","spool":{"enabled":false},"streaming":{"enabled":true}}"""
-                    }
-                    path == "/v1/rooms" && ex.requestMethod == "POST" -> {
-                        val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
-                        val roomId = obj["room_id"]!!.jsonPrimitive.content
-                        val m1B64 = obj["initial_msg_b64"]!!.jsonPrimitive.content
-                        roomMessages.clear()
-                        seqCounter = 1
-                        roomMessages.add(1 to """{"seq":1,"from":"sender","kind":"handshake","msg_b64":"$m1B64"}""")
-                        respJson = """{"room_id":"$roomId","pipe_id":"p_$roomId","sender_token":"tok_s","seq":1,"expires_at":1999999999}"""
-                    }
-                    path.endsWith("/join") && ex.requestMethod == "POST" -> {
-                        val roomId = path.removePrefix("/v1/rooms/").removeSuffix("/join")
-                        val msgs = roomMessages.joinToString(",") { it.second }
-                        respJson = """{"room_id":"$roomId","pipe_id":"p_$roomId","receiver_token":"tok_r","seq":$seqCounter,"expires_at":1999999999,"messages":[$msgs]}"""
-                    }
-                    path.endsWith("/messages") && ex.requestMethod == "POST" -> {
-                        val tokHdr = ex.requestHeaders.getFirst(com.yellowdking.synctool.crypto.KeysAndAuth.HEADER_ROOM_TOKEN).orEmpty()
-                        val fromRole = if (tokHdr.contains("tok_s")) "sender" else "receiver"
-                        val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
-                        val kind = obj["kind"]!!.jsonPrimitive.content
-                        val msgB64 = obj["msg_b64"]!!.jsonPrimitive.content
-                        seqCounter++
-                        roomMessages.add(seqCounter to """{"seq":$seqCounter,"from":"$fromRole","kind":"$kind","msg_b64":"$msgB64"}""")
-                        respJson = """{"seq":$seqCounter}"""
-                    }
-                    path.endsWith("/close") && ex.requestMethod == "POST" -> {
-                        val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
-                        closeReasons.add(obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty())
-                        respJson = """{"closed":true}"""
+                                    fun writeHttpResponse(contentType: String, payload: ByteArray) {
+                                        val out = sock.getOutputStream()
+                                        val head = (
+                                            "HTTP/1.1 200 OK\r\n" +
+                                                "Content-Type: $contentType\r\n" +
+                                                "Content-Length: ${payload.size}\r\n" +
+                                                "Connection: close\r\n\r\n"
+                                            ).toByteArray(Charsets.ISO_8859_1)
+                                        out.write(head)
+                                        out.write(payload)
+                                        out.flush()
+                                    }
+
+                                    if (path.endsWith("/events") && reqMethod == "GET") {
+                                        val since = Regex("since=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                        var unseen: List<String> = emptyList()
+                                        for (tick in 0 until 20) {
+                                            synchronized(roomMessages) {
+                                                unseen = roomMessages.filter { it.first > since }.map { it.second }
+                                            }
+                                            if (unseen.isNotEmpty()) break
+                                            try {
+                                                Thread.sleep(25L)
+                                            } catch (_: InterruptedException) {
+                                                break
+                                            }
+                                        }
+                                        if ("mode=sse" in query) {
+                                            val sseBytes = buildString {
+                                                for (m in unseen) {
+                                                    append("event: message\ndata: ").append(m).append("\n\n")
+                                                }
+                                                if (unseen.isEmpty()) {
+                                                    append("event: reconnect\ndata: {}\n\n")
+                                                }
+                                            }.toByteArray(Charsets.UTF_8)
+                                            runCatching { writeHttpResponse("text/event-stream", sseBytes) }
+                                            return@use
+                                        }
+                                        val pollBytes = """{"state":"active","messages":[${unseen.joinToString(",")}]}""".toByteArray(Charsets.UTF_8)
+                                        runCatching { writeHttpResponse("application/json", pollBytes) }
+                                        return@use
+                                    }
+
+                                    var respJson = "{}"
+                                    synchronized(roomMessages) {
+                                        when {
+                                            path == "/v1/capabilities" -> {
+                                                respJson = """{"proto_v":1,"server_version":"0.4.2","spool":{"enabled":false},"streaming":{"enabled":true}}"""
+                                            }
+                                            path == "/v1/rooms" && reqMethod == "POST" -> {
+                                                val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
+                                                val roomId = obj["room_id"]!!.jsonPrimitive.content
+                                                val m1B64 = obj["initial_msg_b64"]!!.jsonPrimitive.content
+                                                roomMessages.clear()
+                                                seqCounter = 1
+                                                roomMessages.add(1 to """{"seq":1,"from":"sender","kind":"handshake","msg_b64":"$m1B64"}""")
+                                                respJson = """{"room_id":"$roomId","pipe_id":"p_$roomId","sender_token":"tok_s","seq":1,"expires_at":1999999999}"""
+                                            }
+                                            path.endsWith("/join") && reqMethod == "POST" -> {
+                                                val roomId = path.removePrefix("/v1/rooms/").removeSuffix("/join")
+                                                val msgs = roomMessages.joinToString(",") { it.second }
+                                                respJson = """{"room_id":"$roomId","pipe_id":"p_$roomId","receiver_token":"tok_r","seq":$seqCounter,"expires_at":1999999999,"messages":[$msgs]}"""
+                                            }
+                                            path.endsWith("/messages") && reqMethod == "POST" -> {
+                                                val tokKey = com.yellowdking.synctool.crypto.KeysAndAuth.HEADER_ROOM_TOKEN.lowercase()
+                                                val tokHdr = headersLower[tokKey].orEmpty()
+                                                val fromRole = if (tokHdr.contains("tok_s")) "sender" else "receiver"
+                                                val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
+                                                val kind = obj["kind"]!!.jsonPrimitive.content
+                                                val msgB64 = obj["msg_b64"]!!.jsonPrimitive.content
+                                                seqCounter++
+                                                roomMessages.add(seqCounter to """{"seq":$seqCounter,"from":"$fromRole","kind":"$kind","msg_b64":"$msgB64"}""")
+                                                respJson = """{"seq":$seqCounter}"""
+                                            }
+                                            path.endsWith("/close") && reqMethod == "POST" -> {
+                                                val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
+                                                closeReasons.add(obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty())
+                                                respJson = """{"closed":true}"""
+                                            }
+                                        }
+                                    }
+
+                                    runCatching { writeHttpResponse("application/json", respJson.toByteArray(Charsets.UTF_8)) }
+                                }
+                            } finally {
+                                activeSockets.remove(clientSock)
+                            }
+                        },
+                        "mock-relay-conn",
+                    ).apply {
+                        isDaemon = true
+                        start()
                     }
                 }
-            }
-
-            val bytes = respJson.toByteArray(Charsets.UTF_8)
-            ex.responseHeaders.add("Content-Type", "application/json")
-            ex.sendResponseHeaders(status, bytes.size.toLong())
-            ex.responseBody.use { it.write(bytes) }
+            },
+            "mock-relay-accept",
+        ).apply {
+            isDaemon = true
+            start()
         }
-        httpServer.start()
 
         val relayProfile = com.yellowdking.synctool.envelope.RelayProfile(
             relayId = "local_test_relay",
-            endpoint = "http://127.0.0.1:${httpServer.address.port}",
+            endpoint = "http://127.0.0.1:${serverSocket.localPort}",
             accessKey = "A".repeat(43),
             legacySpkiSha256 = "",
         )
@@ -851,8 +922,11 @@ class RelayAndParcelTest {
         } finally {
             clientA.close()
             clientB.close()
-            httpServer.stop(0)
-            execPool.shutdownNow()
+            runCatching { serverSocket.close() }
+            synchronized(activeSockets) {
+                activeSockets.toList()
+            }.forEach { runCatching { it.close() } }
+            acceptThread.join(1_000L)
         }
     }
 }
