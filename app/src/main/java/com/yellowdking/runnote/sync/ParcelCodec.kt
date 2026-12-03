@@ -8,6 +8,7 @@ import com.yellowdking.runnote.data.computeNoteContentHash
 import com.yellowdking.runnote.data.htmlToMarkdown
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.synctool.envelope.BlobInput
+import com.yellowdking.synctool.envelope.Manifest
 import com.yellowdking.synctool.envelope.ParcelInput
 import com.yellowdking.synctool.envelope.ReceivedParcel
 import java.nio.charset.StandardCharsets
@@ -70,7 +71,54 @@ data class DecodedNoteParcel(
     val assets: List<DecodedParcelAsset>,
 )
 
+data class IncomingNotePreview(
+    val title: String,
+    val noteType: String,
+    val senderLabel: String,
+)
+
 object ParcelCodec {
+    private val CONTROL_SCHEMAS = setOf(
+        RelayConfig.SYNCTOOL_PROFILE_SCHEMA,
+        "runnote.peer_meta.v1",
+        "runnote.device.v1",
+    )
+
+    fun isProfileControlSchema(schema: String?): Boolean {
+        val clean = schema?.trim()?.lowercase().orEmpty()
+        return clean in CONTROL_SCHEMAS
+    }
+
+    fun encodeProfileRenameParcel(
+        deviceId: String,
+        label: String,
+        platform: String = "android",
+        updatedAtSec: Long = System.currentTimeMillis() / 1000L,
+    ): ParcelInput {
+        val cleanLabel = label.trim().take(64)
+        val payload = buildJsonObject {
+            put("op", "device_rename")
+            put("deviceId", deviceId.trim().lowercase())
+            put("label", cleanLabel)
+            put("platform", platform.trim().ifEmpty { "android" })
+            put("updatedAt", updatedAtSec)
+        }
+        return ParcelInput(
+            appId = RelayConfig.SYNCTOOL_APP_ID,
+            schema = RelayConfig.SYNCTOOL_PROFILE_SCHEMA,
+            inlinePayload = payload,
+            blobs = emptyList(),
+        )
+    }
+
+    fun extractIncomingPreview(manifest: Manifest, resolvedSenderLabel: String? = null): IncomingNotePreview {
+        val inline = manifest.inlinePayload
+        val title = inline?.get("title")?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null } ?: "同步笔记"
+        val noteType = inline?.get("noteType")?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null } ?: "text"
+        val sender = resolvedSenderLabel?.trim()?.ifEmpty { null }
+            ?: manifest.sender.label.trim().ifEmpty { "对方设备" }
+        return IncomingNotePreview(title = title, noteType = noteType, senderLabel = sender)
+    }
     private val ASSET_ID_RE = Regex("^[a-f0-9]{64}$", RegexOption.IGNORE_CASE)
     private val HTML_ASSET_RE = Regex("""data-asset-id=["']([a-f0-9]{64})["']""", RegexOption.IGNORE_CASE)
     private val MD_ASSET_RE = Regex("""asset://([a-f0-9]{64})""", RegexOption.IGNORE_CASE)
@@ -239,6 +287,7 @@ object ParcelCodec {
     }
 
     fun decodeReceivedParcel(received: ReceivedParcel): DecodedNoteParcel? {
+        if (isProfileControlSchema(received.manifest.schema)) return null
         val inlineObj = received.manifest.inlinePayload
         val inlineMeta = if (inlineObj != null) {
             runCatching {
