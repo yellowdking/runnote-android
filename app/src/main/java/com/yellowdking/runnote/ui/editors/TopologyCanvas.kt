@@ -112,6 +112,7 @@ internal fun TopologyCanvasStage(
     onEditNode: (TopologyNode) -> Unit,
     onEditLink: (TopologyLink) -> Unit,
     onEditGroup: (TopologyGroup) -> Unit,
+    readOnly: Boolean = false,
 ) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current.density
@@ -129,6 +130,7 @@ internal fun TopologyCanvasStage(
     val latestSelectedGroupId by rememberUpdatedState(selectedGroupId)
     val latestZoom by rememberUpdatedState(zoom)
     val latestPanPx by rememberUpdatedState(panPx)
+    val latestReadOnly by rememberUpdatedState(readOnly)
 
     Surface(
         modifier = Modifier
@@ -157,7 +159,7 @@ internal fun TopologyCanvasStage(
 
                         var target: DragTarget = DragTarget.Canvas
                         var enclosedNodeIds: Set<String> = emptySet()
-                        if (latestLinkingFrom == null) {
+                        if (!latestReadOnly && latestLinkingFrom == null) {
                             val selGrp = latestSelectedGroupId?.let { id ->
                                 latestGroups.firstOrNull { it.id == id }
                             }
@@ -394,7 +396,7 @@ internal fun TopologyCanvasStage(
                                 }
                                 onCommitSave()
                             }
-                        } else if (!wasMultiTouch) {
+                        } else if (!wasMultiTouch && !latestReadOnly) {
                             val tapZoom = latestZoom
                             val curLinkFrom = latestLinkingFrom
                             if (target is DragTarget.PortLink && curLinkFrom == null) {
@@ -870,29 +872,31 @@ internal fun TopologyCanvasStage(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
-                    IconButton(
-                        enabled = undoAvailable,
-                        onClick = onUndo,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Undo,
-                            contentDescription = "撤销",
-                            tint = if (undoAvailable) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    IconButton(
-                        enabled = redoAvailable,
-                        onClick = onRedo,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Redo,
-                            contentDescription = "重做",
-                            tint = if (redoAvailable) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                            modifier = Modifier.size(16.dp),
-                        )
+                    if (!readOnly) {
+                        IconButton(
+                            enabled = undoAvailable,
+                            onClick = onUndo,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Undo,
+                                contentDescription = "撤销",
+                                tint = if (undoAvailable) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        IconButton(
+                            enabled = redoAvailable,
+                            onClick = onRedo,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Redo,
+                                contentDescription = "重做",
+                                tint = if (redoAvailable) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onFitToCanvas,
@@ -933,16 +937,18 @@ internal fun TopologyCanvasStage(
                             .clickable { onToggleShowGrid() }
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                     )
-                    Text(
-                        text = "吸附",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (gridSnap) colors.accent else colors.textMuted,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(RunNoteRadii.pill))
-                            .background(if (gridSnap) colors.accentSoft else colors.bgInset)
-                            .clickable { onToggleGridSnap() }
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
+                    if (!readOnly) {
+                        Text(
+                            text = "吸附",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (gridSnap) colors.accent else colors.textMuted,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                .background(if (gridSnap) colors.accentSoft else colors.bgInset)
+                                .clickable { onToggleGridSnap() }
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
                     Text(
                         text = "−",
                         style = MaterialTheme.typography.labelMedium,
