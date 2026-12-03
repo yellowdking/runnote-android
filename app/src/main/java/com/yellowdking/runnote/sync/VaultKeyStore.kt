@@ -32,6 +32,9 @@ data class PersistedSyncState(
     val replayWatermarkTs: Long = 0L,
     val sealedManifestCache: Map<String, String> = emptyMap(),
     val sealedCheckpoints: Map<String, String> = emptyMap(),
+    val deviceLastTransferAt: Map<String, Long> = emptyMap(),
+    val deviceLabelUpdatedAt: Map<String, Long> = emptyMap(),
+    val deviceTransferInitialized: Boolean = false,
 )
 
 /**
@@ -57,6 +60,9 @@ class VaultKeyStore(
     private var replayWatermarkTs: Long = 0L
     private val sealedManifestCache = LinkedHashMap<String, String>()
     private val sealedCheckpoints = LinkedHashMap<String, String>()
+    private val deviceLastTransferAt = LinkedHashMap<String, Long>()
+    private val deviceLabelUpdatedAt = LinkedHashMap<String, Long>()
+    private var deviceTransferInitialized: Boolean = false
 
     private fun ensureLoadedLocked() {
         if (loaded) return
@@ -92,6 +98,11 @@ class VaultKeyStore(
                 sealedManifestCache.putAll(state.sealedManifestCache)
                 sealedCheckpoints.clear()
                 sealedCheckpoints.putAll(state.sealedCheckpoints)
+                deviceLastTransferAt.clear()
+                state.deviceLastTransferAt.forEach { (k, v) -> deviceLastTransferAt[k.trim().lowercase()] = v }
+                deviceLabelUpdatedAt.clear()
+                state.deviceLabelUpdatedAt.forEach { (k, v) -> deviceLabelUpdatedAt[k.trim().lowercase()] = v }
+                deviceTransferInitialized = state.deviceTransferInitialized
             }
         }
         loaded = true
@@ -127,6 +138,9 @@ class VaultKeyStore(
             replayWatermarkTs = replayWatermarkTs,
             sealedManifestCache = LinkedHashMap(sealedManifestCache),
             sealedCheckpoints = LinkedHashMap(sealedCheckpoints),
+            deviceLastTransferAt = LinkedHashMap(deviceLastTransferAt),
+            deviceLabelUpdatedAt = LinkedHashMap(deviceLabelUpdatedAt),
+            deviceTransferInitialized = deviceTransferInitialized,
         )
         val jsonBytes = RunNoteJson.encodeToString(state).toByteArray(StandardCharsets.UTF_8)
         try {
@@ -168,6 +182,9 @@ class VaultKeyStore(
         replayWatermarkTs = 0L
         sealedManifestCache.clear()
         sealedCheckpoints.clear()
+        deviceLastTransferAt.clear()
+        deviceLabelUpdatedAt.clear()
+        deviceTransferInitialized = false
         loaded = false
     }
 
@@ -250,8 +267,70 @@ class VaultKeyStore(
 
     override suspend fun deleteDevice(deviceId: String): Unit = mutex.withLock {
         ensureLoadedLocked()
-        devices.remove(deviceId.trim().lowercase())
+        val cleanId = deviceId.trim().lowercase()
+        devices.remove(cleanId)
+        deviceLastTransferAt.remove(cleanId)
+        deviceLabelUpdatedAt.remove(cleanId)
         persistLocked()
+    }
+
+    suspend fun recordDeviceTransfer(deviceId: String, tsSec: Long) = mutex.withLock {
+        ensureLoadedLocked()
+        val cleanId = deviceId.trim().lowercase()
+        if (cleanId.isEmpty() || tsSec <= 0L) return@withLock
+        val prev = deviceLastTransferAt[cleanId] ?: 0L
+        if (tsSec > prev || !deviceTransferInitialized) {
+            deviceLastTransferAt[cleanId] = maxOf(prev, tsSec)
+            deviceTransferInitialized = true
+            persistLocked()
+        }
+    }
+
+    suspend fun getDeviceLastTransferMap(): Pair<Boolean, Map<String, Long>> = mutex.withLock {
+        ensureLoadedLocked()
+        deviceTransferInitialized to LinkedHashMap(deviceLastTransferAt)
+    }
+
+    suspend fun markDeviceTransferInitialized(initialMap: Map<String, Long>) = mutex.withLock {
+        ensureLoadedLocked()
+        for ((k, v) in initialMap) {
+            val cleanId = k.trim().lowercase()
+            if (cleanId.isNotEmpty() && v > 0L) {
+                deviceLastTransferAt[cleanId] = maxOf(deviceLastTransferAt[cleanId] ?: 0L, v)
+            }
+        }
+        deviceTransferInitialized = true
+        persistLocked()
+    }
+
+    suspend fun updatePairedDeviceLabelIfNewer(
+        deviceId: String,
+        newLabel: String,
+        newPlatform: String = "",
+        msgTsSec: Long = 0L,
+    ): Boolean = mutex.withLock {
+        ensureLoadedLocked()
+        val cleanId = deviceId.trim().lowercase()
+        val cleanLabel = newLabel.trim().take(64)
+        if (cleanId.isEmpty() || cleanLabel.isEmpty()) return@withLock false
+        val card = devices[cleanId] ?: return@withLock false
+        if (card.revoked) return@withLock false
+
+        val prevTs = deviceLabelUpdatedAt[cleanId] ?: 0L
+        if (msgTsSec > 0L && prevTs > 0L && msgTsSec < prevTs) {
+            return@withLock false
+        }
+        val nextTs = maxOf(prevTs, msgTsSec.coerceAtLeast(1L))
+        val effPlatform = newPlatform.trim().ifEmpty { card.platform }
+        val labelChanged = card.label != cleanLabel || card.platform != effPlatform
+        if (labelChanged) {
+            devices[cleanId] = card.copy(label = cleanLabel, platform = effPlatform)
+        }
+        if (labelChanged || nextTs != prevTs) {
+            deviceLabelUpdatedAt[cleanId] = nextTs
+            persistLocked()
+        }
+        labelChanged
     }
 
     override suspend fun addPendingTokenDelete(tokenId: String): Unit = mutex.withLock {
