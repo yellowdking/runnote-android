@@ -447,4 +447,94 @@ class OcrClientTest {
         assertTrue(batchResults.all { it.ok && it.text == "串行索引文本" })
         assertEquals(1, maxInFlight.get())
     }
+
+    @Test
+    fun ocrHubV060CapabilitiesZonesQueryAndMultiBatchStitching() = runTest {
+        OcrClient.clearSessionCache()
+        val queryPath = OcrClient.buildZonesQueryPath(
+            format = "json",
+            includeMarkdown = true,
+            pagesSpec = "1-10",
+            pageMapSpec = null,
+            zMain = NormalizedRect.DEFAULT_MAIN,
+            zHeader = NormalizedRect.DEFAULT_HEADER,
+            zFooter = null,
+            mirrorEven = true,
+        )
+        assertEquals(
+            "/v1/ocr?format=json&include_markdown=1&pages=1-10&z_main=0.0500_0.0900_0.9000_0.8100&z_header=0.0500_0.0200_0.9000_0.0700&mirror=1",
+            queryPath,
+        )
+
+        val batchCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path ?: ""
+                return when {
+                    p == "/v1/handshake" -> {
+                        val nowSec = System.currentTimeMillis() / 1000L
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"protocol":"OHP-v1","ticket":"v1.v060","server_nonce":"00112233445566778899aabbccddeeff","server_time":$nowSec,"expires_in":600}""")
+                    }
+                    p == "/v1/models" -> {
+                        MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"data":[{"id":"ocr-default"}],"capabilities":["zones_v1","pages_v1","dual_markdown"]}""")
+                    }
+                    p.startsWith("/v1/ocr?format=json&include_markdown=1&pages=1-10") -> {
+                        batchCalls.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(
+                                """{"text":"跨批次连续句子测试前半部分在第一批末尾未结束","zones":{"main":{"text":"跨批次连续句子测试前半部分在第一批末尾未结束","markdown":"跨批次连续句子测试前半部分在第一批末尾未结束"},"header":{"text":"第一章 系统概览"},"footer":{"text":"10"}}}"""
+                            )
+                    }
+                    p.startsWith("/v1/ocr?format=json&include_markdown=1&pages=11-12") -> {
+                        batchCalls.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(
+                                """{"text":"紧接着在第二批开头无缝衔接完成。","zones":{"main":{"text":"紧接着在第二批开头无缝衔接完成。","markdown":"紧接着在第二批开头无缝衔接完成。"},"header":{"text":"第一章 系统概览"},"footer":{"text":"注：实验环境为 Linux 6.8。"}}}"""
+                            )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val cfg = OcrConfig(host = "127.0.0.1", port = server.port, autoIndex = true, mode = "custom")
+        val caps = OcrClient.fetchCapabilities(cfg)
+        assertTrue("zones_v1" in caps)
+        OcrClient.clearSessionCache()
+        assertTrue("zones_v1" in OcrClient.fetchCapabilities(cfg))
+
+        val pdfBytes = "%PDF-1.7\n%%EOF".toByteArray(Charsets.US_ASCII)
+        val zones = PdfZonesConfig(
+            main = NormalizedRect.DEFAULT_MAIN,
+            header = NormalizedRect.DEFAULT_HEADER,
+            footer = NormalizedRect.DEFAULT_FOOTER,
+            mirrorEven = true,
+            pageRangeSpec = "1-12",
+        )
+        val progressSteps = ArrayList<Pair<Int, Int>>()
+        val res = OcrClient.recognizePdfBytesZones(
+            pdfBytes = pdfBytes,
+            totalPages = 15,
+            zones = zones,
+            config = cfg,
+            onProgress = { d, t -> progressSteps.add(d to t) },
+        )
+        assertTrue(res.ok)
+        assertEquals(2, batchCalls.get())
+        assertEquals(12, res.processedPages)
+        assertEquals("跨批次连续句子测试前半部分在第一批末尾未结束紧接着在第二批开头无缝衔接完成。", res.main.text)
+        assertEquals("[P1-12] 第一章 系统概览", res.header.text)
+        assertEquals("[P11-12] 注：实验环境为 Linux 6.8。", res.footer.text)
+        assertTrue(res.merged.text.startsWith("> 第一章 系统概览（P1-12）"))
+        assertEquals(12 to 12, progressSteps.last())
+    }
 }
