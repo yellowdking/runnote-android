@@ -332,7 +332,14 @@ internal fun parseRoomInput(pairInput: String): Pair<String, ByteArray> {
 internal suspend fun SyncClient.joinAndReadRawM1(roomId: String): Pair<RoomJoinResp, ByteArray> {
     var joined = joinRoom(roomId)
     if (joined.messages.isEmpty()) {
-        val (m1Wire, nextSeq) = waitForPeerRoomMessage(roomId, joined.receiverToken, "sender", joined.seq)
+        val (m1Wire, nextSeq) = try {
+            waitForPeerRoomMessage(roomId, joined.receiverToken, "sender", joined.seq)
+        } catch (t: Throwable) {
+            if (t is CancellationException || (t is SyncError && t.code == ErrorCode.ERR_CANCELLED)) {
+                closeRoomBestEffort(roomId, joined.receiverToken, "cancelled")
+            }
+            throw t
+        }
         joined = joined.copy(seq = nextSeq, messages = listOf(m1Wire))
     }
     val rawM1 = try {
