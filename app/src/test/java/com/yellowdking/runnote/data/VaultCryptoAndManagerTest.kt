@@ -851,4 +851,59 @@ class VaultCryptoAndManagerTest {
         val singleColMd = "| 单列标题 |\n| --- |\n| 第一行 |"
         assertEquals(singleColMd, htmlToMarkdown(markdownToHtml(singleColMd)))
     }
+
+    @Test
+    fun replaceNoteAssetCreatesNewSha256PreservesHistoryAndMarksOcrIndexed() {
+        val dir = File(tmpDir.root, "vault_replace_asset")
+        val vm = newVault(dir)
+        vm.initVault(mode = "local")
+
+        val origBytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val (oldAid, _) = vm.saveAsset(origBytes, "image/jpeg")
+        val initMd = "# 课堂笔记\n\n![图片](asset://$oldAid)\n"
+        val created = vm.createNote(
+            type = "text",
+            title = "斜拍课件",
+            content = buildJsonObject {
+                put("markdown", initMd)
+                put("html", markdownToHtml(initMd))
+                put("embeds", buildJsonArray {
+                    add(buildJsonObject {
+                        put("assetId", oldAid)
+                        put("mime", "image/jpeg")
+                        put("name", "image")
+                    })
+                })
+            },
+        )
+        val revBefore = created.syncMeta.rev
+
+        val rectifiedBytes = byteArrayOf(9, 10, 11, 12, 13, 14, 15, 16)
+        val res = vm.replaceNoteAsset(
+            noteId = created.id,
+            oldAssetId = oldAid,
+            newBytes = rectifiedBytes,
+            mime = "image/jpeg",
+            markOcrIndexed = true,
+        )
+        assertTrue(res.newAssetId != oldAid)
+        assertEquals(64, res.newAssetId.length)
+        assertTrue(File(vm.assetsDir, "$oldAid.rna").isFile)
+        assertTrue(File(vm.assetsDir, "${res.newAssetId}.rna").isFile)
+
+        val updatedMd = res.note.content["markdown"]!!.jsonPrimitive.content
+        val updatedHtml = res.note.content["html"]!!.jsonPrimitive.content
+        assertTrue(updatedMd.contains("asset://${res.newAssetId}"))
+        assertFalse(updatedMd.contains(oldAid))
+        assertTrue(updatedHtml.contains("""data-asset-id="${res.newAssetId}""""))
+        assertFalse(updatedHtml.contains(oldAid))
+        assertTrue(res.note.syncMeta.rev > revBefore)
+        assertTrue(res.newAssetId in res.note.syncMeta.ocrAssetIds)
+
+        // History snapshot preserves oldAid so pruneOrphanAssets keeps BOTH .rna files
+        assertTrue(vm.listNoteHistory(created.id).isNotEmpty())
+        assertEquals(0, vm.pruneOrphanAssets())
+        assertTrue(File(vm.assetsDir, "$oldAid.rna").isFile)
+        assertTrue(File(vm.assetsDir, "${res.newAssetId}.rna").isFile)
+    }
 }
