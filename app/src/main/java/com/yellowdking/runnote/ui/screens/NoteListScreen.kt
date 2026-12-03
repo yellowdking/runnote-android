@@ -515,7 +515,7 @@ fun NoteListScreen(
                 }
             }
 
-            if (trashedOnly && displayItems.isNotEmpty()) {
+            if (trashedOnly) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -525,12 +525,18 @@ fun NoteListScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "共 ${displayItems.size} 篇",
+                        text = if (displayItems.isNotEmpty()) {
+                            "30 天后自动清除 · 共 ${displayItems.size} 篇"
+                        } else {
+                            "30 天后自动清除"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textMuted,
                     )
-                    TextButton(onClick = { showEmptyTrashConfirm = true }) {
-                        Text("清空废纸篓", color = colors.danger)
+                    if (displayItems.isNotEmpty()) {
+                        TextButton(onClick = { showEmptyTrashConfirm = true }) {
+                            Text("清空废纸篓", color = colors.danger)
+                        }
                     }
                 }
             }
