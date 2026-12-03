@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -59,12 +60,14 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.sync.InboxItem
+import com.yellowdking.runnote.sync.IncomingNotePreview
 import com.yellowdking.runnote.sync.PairOfferInfo
 import com.yellowdking.runnote.sync.PairedDevice
 import com.yellowdking.runnote.sync.RelayConfig
@@ -72,11 +75,13 @@ import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayStatus
 import com.yellowdking.runnote.sync.SmartAcceptResult
 import com.yellowdking.runnote.sync.SyncEngine
+import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.components.QrCodeImage
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.synctool.crypto.Handshake
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -87,6 +92,8 @@ import kotlinx.coroutines.withContext
 fun ShareSyncSheet(
     syncEngine: SyncEngine,
     noteToShare: NoteSummary?,
+    initialInboxCount: Int = 0,
+    onOpenReceivedNote: ((String) -> Unit)? = null,
     onNotesChanged: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -110,7 +117,13 @@ fun ShareSyncSheet(
     var busy by remember { mutableStateOf(false) }
 
     var activeTab by remember {
-        mutableStateOf(if (noteToShare != null) "send" else "inbox")
+        mutableStateOf(
+            when {
+                noteToShare != null -> "send"
+                initialInboxCount > 0 -> "inbox"
+                else -> "inbox"
+            }
+        )
     }
     var offerMode by remember { mutableIntStateOf(Handshake.MODE_QR_OOB) }
 
@@ -120,34 +133,21 @@ fun ShareSyncSheet(
     var oneshotRecvInput by remember { mutableStateOf("") }
     var showScanner by remember { mutableStateOf(false) }
 
-    // Responder SAS display (Android shows 6 digits, user enters on peer)
-    var pendingSasCode by remember { mutableStateOf<String?>(null) }
-    var sasDeferred by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
+    var liveIncomingPreview by remember { mutableStateOf<IncomingNotePreview?>(null) }
+    var lastReceivedSummary by remember { mutableStateOf<NoteSummary?>(null) }
 
-    // Initiator SAS input (Peer shows 6 digits, user types on Android)
+    // Responder SAS display (Android displays 6 digits, zero second click needed)
+    var displayingSasCode by remember { mutableStateOf<String?>(null) }
+
+    // Initiator SAS input (Peer displays 6 digits, user types on Android)
     var awaitingSasInput by remember { mutableStateOf(false) }
     var sasInputDraft by remember { mutableStateOf("") }
+    var sasRetryHint by remember { mutableStateOf("") }
     var sasInputDeferred by remember { mutableStateOf<CompletableDeferred<String>?>(null) }
 
     fun postStatus(msg: String, isErr: Boolean = false) {
         statusMessage = msg
         statusIsError = isErr
-    }
-
-    suspend fun awaitSasConfirm(sas: String): Boolean {
-        val deferred = CompletableDeferred<Boolean>()
-        withContext(Dispatchers.Main) {
-            sasDeferred = deferred
-            pendingSasCode = sas
-        }
-        return try {
-            deferred.await()
-        } finally {
-            withContext(Dispatchers.Main) {
-                pendingSasCode = null
-                sasDeferred = null
-            }
-        }
     }
 
     suspend fun awaitSasInput(): String {
@@ -183,7 +183,12 @@ fun ShareSyncSheet(
         if (noteToShare != null) {
             autoPushPeers = syncEngine.getNoteAutoPushPeers(noteToShare.id)
         }
-        syncEngine.listInbox().onSuccess { inbox = it }
+        syncEngine.listInbox().onSuccess { items ->
+            inbox = items
+            if (noteToShare == null && items.isNotEmpty()) {
+                activeTab = "inbox"
+            }
+        }
     }
 
     fun runPing() {
@@ -207,29 +212,47 @@ fun ShareSyncSheet(
         }
         scope.launch {
             busy = true
+            liveIncomingPreview = null
+            lastReceivedSummary = null
             postStatus("正在连接…", isErr = false)
             val res = syncEngine.acceptSmartInput(
                 rawInput = clean,
                 deviceLabel = deviceLabel,
-                onSasRequired = { sas -> awaitSasConfirm(sas) },
+                onSasDisplay = { sas ->
+                    scope.launch(Dispatchers.Main) { displayingSasCode = sas }
+                },
+                onIncomingManifest = { prev ->
+                    scope.launch(Dispatchers.Main) {
+                        displayingSasCode = null
+                        liveIncomingPreview = prev
+                        postStatus("正在接收：${prev.title}")
+                    }
+                },
                 onStatusHint = { hint ->
-                    withContext(Dispatchers.Main) { postStatus(hint, isErr = false) }
+                    withContext(Dispatchers.Main) {
+                        displayingSasCode = null
+                        postStatus(hint, isErr = false)
+                    }
                 },
             )
+            displayingSasCode = null
+            liveIncomingPreview = null
             busy = false
             res.onSuccess { out ->
                 clearField()
                 when (out) {
                     is SmartAcceptResult.Received -> {
+                        lastReceivedSummary = out.merged.summary
                         postStatus("已接收：${out.merged.summary.title}")
                         onNotesChanged()
                         refreshAll(preservePing = true)
                     }
                     is SmartAcceptResult.Paired -> {
                         if (out.pulledNotes.isNotEmpty()) {
-                            val firstTitle = out.pulledNotes.first().summary.title
-                            val suffix = if (out.pulledNotes.size > 1) " 等 ${out.pulledNotes.size} 条" else ""
-                            postStatus("已配对 ${out.device.label}，并接收：$firstTitle$suffix")
+                            val firstSummary = out.pulledNotes.first().summary
+                            lastReceivedSummary = firstSummary
+                            val suffix = if (out.pulledNotes.size > 1) " 等 ${out.pulledNotes.size} 篇" else ""
+                            postStatus("已配对 ${out.device.label}，并接收：${firstSummary.title}$suffix")
                             onNotesChanged()
                         } else {
                             postStatus("已配对：${out.device.label}")
@@ -238,7 +261,8 @@ fun ShareSyncSheet(
                     }
                 }
             }.onFailure { err ->
-                postStatus(err.message ?: "连接失败", isErr = true)
+                val cancelled = RelayConfig.isCancelledError(err)
+                postStatus(if (cancelled) "已取消" else (err.message ?: "连接失败"), isErr = !cancelled)
             }
         }
     }
@@ -250,8 +274,8 @@ fun ShareSyncSheet(
 
     ModalBottomSheet(
         onDismissRequest = {
-            sasDeferred?.complete(false)
-            sasInputDeferred?.completeExceptionally(IllegalStateException("已取消"))
+            displayingSasCode = null
+            sasInputDeferred?.completeExceptionally(CancellationException("已取消"))
             syncEngine.cancelPairingOffer()
             onDismiss()
         },
@@ -294,11 +318,11 @@ fun ShareSyncSheet(
                 ) {
                     Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("扫码连接 / 接收")
+                    Text("扫码")
                 }
             }
 
-            // Relay toggle + status bar
+            // Relay toggle + status + persistent local device label
             Surface(
                 shape = RoundedCornerShape(RunNoteRadii.card),
                 color = colors.bgInset,
@@ -361,15 +385,37 @@ fun ShareSyncSheet(
                         }
                     }
 
-                    if (selectedMode == RelayMode.CUSTOM) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         OutlinedTextField(
                             value = deviceLabel,
-                            onValueChange = { deviceLabel = it },
+                            onValueChange = { deviceLabel = it.take(64) },
                             label = { Text("本机名称") },
                             singleLine = true,
                             shape = RoundedCornerShape(RunNoteRadii.sm),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.weight(1f),
                         )
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    busy = true
+                                    syncEngine.setDeviceLabel(deviceLabel)
+                                    busy = false
+                                    postStatus("已保存")
+                                    refreshAll(preservePing = true)
+                                }
+                            },
+                            enabled = !busy && deviceLabel.isNotBlank(),
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                        ) {
+                            Text("保存", color = colors.textPrimary)
+                        }
+                    }
+
+                    if (selectedMode == RelayMode.CUSTOM) {
                         OutlinedTextField(
                             value = customUriInput,
                             onValueChange = { customUriInput = it },
@@ -393,31 +439,21 @@ fun ShareSyncSheet(
                             onClick = {
                                 scope.launch {
                                     busy = true
-                                    if (customUriInput.isBlank() && relayStatus.customUriSet) {
-                                        syncEngine.setDeviceLabel(deviceLabel)
-                                        val res = syncEngine.ping()
-                                        busy = false
-                                        pingOk = res.ok
-                                        pingStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "已保存名称" }
-                                        postStatus("已保存本机名称")
-                                        refreshAll(preservePing = true)
-                                    } else {
-                                        val res = syncEngine.configureCustomRelay(customUriInput, deviceLabel)
-                                        busy = false
-                                        pingOk = res.ok
-                                        pingStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
-                                        postStatus(if (res.ok) "已保存自定义中继" else pingStatusText, isErr = !res.ok)
-                                        if (res.ok) customUriInput = ""
-                                        refreshAll(preservePing = true)
-                                    }
+                                    val res = syncEngine.configureCustomRelay(customUriInput, deviceLabel)
+                                    busy = false
+                                    pingOk = res.ok
+                                    pingStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
+                                    postStatus(if (res.ok) "已保存自定义中继" else pingStatusText, isErr = !res.ok)
+                                    if (res.ok) customUriInput = ""
+                                    refreshAll(preservePing = true)
                                 }
                             },
-                            enabled = !busy && (customUriInput.isNotBlank() || relayStatus.customUriSet),
+                            enabled = !busy && customUriInput.isNotBlank(),
                             shape = RoundedCornerShape(RunNoteRadii.pill),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(if (customUriInput.isBlank() && relayStatus.customUriSet) "保存本机名称" else "保存中继")
+                            Text("保存中继")
                         }
                         RelayDeployGuideCard(
                             onCopy = {
@@ -437,7 +473,84 @@ fun ShareSyncSheet(
                 )
             }
 
-            // Active Offer Panel (shown at top of tabs whenever activeOffer != null so user never misses QR/code)
+            // Live Mode A incoming preview or completed card
+            liveIncomingPreview?.let { prev ->
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.card),
+                    color = colors.bgInset,
+                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.accent,
+                        )
+                        NoteTypeBadge(type = prev.noteType)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "正在接收：${prev.title}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "来自 ${prev.senderLabel}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                            )
+                        }
+                    }
+                }
+            }
+
+            lastReceivedSummary?.let { received ->
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.card),
+                    color = colors.bgInset,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            NoteTypeBadge(type = received.type)
+                            Text(
+                                text = received.title,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (onOpenReceivedNote != null) {
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onOpenReceivedNote(received.id) },
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                            ) {
+                                Text("打开")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Active Offer Panel
             activeOffer?.let { offer ->
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.card),
@@ -478,7 +591,7 @@ fun ShareSyncSheet(
                                 )
                             }
                             Text(
-                                text = "在电脑端输入此配对码",
+                                text = "在对方设备输入此 8 位码",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textSecondary,
                             )
@@ -494,7 +607,7 @@ fun ShareSyncSheet(
                                     offer.pairUri
                                 }
                                 clipboard.setText(AnnotatedString(textToCopy))
-                                postStatus(if (offer.mode == Handshake.MODE_COMMIT_SAS) "已复制配对码" else "已复制完整链接")
+                                postStatus(if (offer.mode == Handshake.MODE_COMMIT_SAS) "已复制配对码" else "已复制链接")
                             }) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -516,11 +629,11 @@ fun ShareSyncSheet(
                 }
             }
 
-            // Function tabs
+            // Unified function tabs: 发送 / 接收 / 设备
             val tabs = buildList {
                 if (noteToShare != null) add("send" to "发送")
                 add("inbox" to if (inbox.isNotEmpty()) "接收 (${inbox.size})" else "接收")
-                add("pair" to "设备与配对")
+                add("pair" to "设备")
             }
             PillToggleGroup(
                 options = tabs,
@@ -554,7 +667,7 @@ fun ShareSyncSheet(
                                     ) {
                                         Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("绑定电脑 / 其他设备")
+                                        Text("配对设备")
                                     }
                                 }
                             }
@@ -637,9 +750,9 @@ fun ShareSyncSheet(
                         }
 
                         Spacer(Modifier.height(2.dp))
-                        Text("临时分享（无需配对）", style = MaterialTheme.typography.titleSmall, color = colors.textSecondary)
+                        Text("临时分享", style = MaterialTheme.typography.titleSmall, color = colors.textSecondary)
                         PillToggleGroup(
-                            options = listOf("qr" to "二维码", "sas" to "配对码（适合电脑）"),
+                            options = listOf("qr" to "二维码", "sas" to "8 位码"),
                             selectedKey = if (offerMode == Handshake.MODE_COMMIT_SAS) "sas" else "qr",
                             onSelect = { key ->
                                 offerMode = if (key == "sas") Handshake.MODE_COMMIT_SAS else Handshake.MODE_QR_OOB
@@ -650,6 +763,7 @@ fun ShareSyncSheet(
                                 scope.launch {
                                     busy = true
                                     offerIsOneshot = true
+                                    sasRetryHint = ""
                                     val res = syncEngine.sendOneshot(
                                         noteId = noteToShare.id,
                                         mode = offerMode,
@@ -657,15 +771,21 @@ fun ShareSyncSheet(
                                         onOfferReady = { info ->
                                             withContext(Dispatchers.Main) { activeOffer = info }
                                         },
-                                        onSasRequired = { sas -> awaitSasConfirm(sas) },
                                         onSasInputRequired = { awaitSasInput() },
+                                        onSasRetry = { rem ->
+                                            scope.launch(Dispatchers.Main) {
+                                                sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
+                                            }
+                                        },
                                     )
                                     busy = false
                                     activeOffer = null
+                                    sasRetryHint = ""
                                     res.onSuccess {
-                                        postStatus("临时发送成功")
-                                    }.onFailure {
-                                        postStatus(it.message ?: "发送失败", isErr = true)
+                                        postStatus("已发送")
+                                    }.onFailure { err ->
+                                        val cancelled = RelayConfig.isCancelledError(err)
+                                        postStatus(if (cancelled) "已取消" else (err.message ?: "发送失败"), isErr = !cancelled)
                                     }
                                 }
                             },
@@ -688,7 +808,11 @@ fun ShareSyncSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("待接收", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                            Text(
+                                text = if (inbox.size >= 2) "待接收 ${inbox.size} 篇" else "待接收",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.textPrimary,
+                            )
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 if (inboxRefreshing) {
                                     CircularProgressIndicator(
@@ -701,6 +825,7 @@ fun ShareSyncSheet(
                                         scope.launch {
                                             inboxRefreshing = true
                                             val res = syncEngine.listInbox()
+                                            devices = syncEngine.listDevices()
                                             inboxRefreshing = false
                                             res.onSuccess { inbox = it }
                                                 .onFailure { postStatus(it.message ?: "获取收件箱失败", isErr = true) }
@@ -709,14 +834,17 @@ fun ShareSyncSheet(
                                         Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = colors.textSecondary)
                                     }
                                 }
-                                if (inbox.isNotEmpty()) {
+                                if (inbox.size >= 2) {
                                     TextButton(onClick = {
                                         scope.launch {
                                             busy = true
                                             val res = syncEngine.pullAllInbox()
                                             busy = false
                                             res.onSuccess { list ->
-                                                postStatus("已接收 ${list.size} 条笔记")
+                                                if (list.size == 1) {
+                                                    lastReceivedSummary = list.first().summary
+                                                }
+                                                postStatus("已接收 ${list.size} 篇")
                                                 onNotesChanged()
                                                 refreshAll(preservePing = true)
                                             }.onFailure {
@@ -745,10 +873,30 @@ fun ShareSyncSheet(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(item.title, style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text("来自 ${item.senderLabel}", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                NoteTypeBadge(type = item.noteType)
+                                                Text(
+                                                    text = item.title,
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = colors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Text(
+                                                text = "来自 ${item.senderLabel}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textMuted,
+                                            )
                                         }
+                                        Spacer(Modifier.width(8.dp))
                                         Button(
                                             onClick = {
                                                 scope.launch {
@@ -756,6 +904,7 @@ fun ShareSyncSheet(
                                                     val res = syncEngine.pullInbox(item.itemId)
                                                     busy = false
                                                     res.onSuccess {
+                                                        lastReceivedSummary = it.summary
                                                         postStatus("已接收：${it.summary.title}")
                                                         onNotesChanged()
                                                         refreshAll(preservePing = true)
@@ -782,7 +931,7 @@ fun ShareSyncSheet(
                         OutlinedTextField(
                             value = oneshotRecvInput,
                             onValueChange = { oneshotRecvInput = it },
-                            placeholder = { Text("粘贴链接、配对码或点右侧扫码", color = colors.textMuted) },
+                            placeholder = { Text("粘贴链接、8 位码或扫码", color = colors.textMuted) },
                             singleLine = true,
                             trailingIcon = {
                                 IconButton(onClick = { showScanner = true }) {
@@ -801,16 +950,16 @@ fun ShareSyncSheet(
                             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("立即连接 / 接收")
+                            Text("接收")
                         }
                     }
                 }
 
                 "pair" -> {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("发起绑定", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                        Text("发起配对", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
                         PillToggleGroup(
-                            options = listOf("qr" to "二维码", "sas" to "配对码（适合连电脑）"),
+                            options = listOf("qr" to "二维码", "sas" to "8 位码"),
                             selectedKey = if (offerMode == Handshake.MODE_COMMIT_SAS) "sas" else "qr",
                             onSelect = { key ->
                                 offerMode = if (key == "sas") Handshake.MODE_COMMIT_SAS else Handshake.MODE_QR_OOB
@@ -821,6 +970,7 @@ fun ShareSyncSheet(
                                 scope.launch {
                                     busy = true
                                     offerIsOneshot = false
+                                    sasRetryHint = ""
                                     val res = syncEngine.pairOffer(
                                         mode = offerMode,
                                         deviceLabel = deviceLabel,
@@ -828,16 +978,22 @@ fun ShareSyncSheet(
                                         onOfferReady = { info ->
                                             withContext(Dispatchers.Main) { activeOffer = info }
                                         },
-                                        onSasRequired = { sas -> awaitSasConfirm(sas) },
                                         onSasInputRequired = { awaitSasInput() },
+                                        onSasRetry = { rem ->
+                                            scope.launch(Dispatchers.Main) {
+                                                sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
+                                            }
+                                        },
                                     )
                                     busy = false
                                     activeOffer = null
+                                    sasRetryHint = ""
                                     res.onSuccess { dev ->
                                         postStatus("已配对：${dev.label}")
                                         refreshAll(preservePing = true)
-                                    }.onFailure {
-                                        postStatus(it.message ?: "配对失败", isErr = true)
+                                    }.onFailure { err ->
+                                        val cancelled = RelayConfig.isCancelledError(err)
+                                        postStatus(if (cancelled) "已取消" else (err.message ?: "配对失败"), isErr = !cancelled)
                                     }
                                 }
                             },
@@ -850,7 +1006,7 @@ fun ShareSyncSheet(
                         }
 
                         Spacer(Modifier.height(2.dp))
-                        Text("加入对方设备", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                        Text("加入配对", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
                         OutlinedTextField(
                             value = pairAcceptInput,
                             onValueChange = { pairAcceptInput = it },
@@ -899,6 +1055,7 @@ fun ShareSyncSheet(
                                         IconButton(onClick = {
                                             scope.launch {
                                                 syncEngine.revokeDevice(dev.deviceId)
+                                                onNotesChanged()
                                                 refreshAll(preservePing = true)
                                             }
                                         }) {
@@ -924,140 +1081,34 @@ fun ShareSyncSheet(
         )
     }
 
-    // Responder SAS Display Dialog
-    pendingSasCode?.let { sas ->
-        AlertDialog(
-            onDismissRequest = {},
-            containerColor = colors.bgSurface,
-            title = { Text("核验码", color = colors.textPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = sas,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = colors.accent,
-                    )
-                    Text(
-                        text = "在对方设备输入此 6 位码后点完成",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        sasDeferred?.complete(true)
-                        pendingSasCode = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                ) {
-                    Text("完成")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    sasDeferred?.complete(false)
-                    pendingSasCode = null
-                }) {
-                    Text("取消", color = colors.danger)
-                }
+    displayingSasCode?.let { sas ->
+        SasResponderDisplayDialog(
+            sas = sas,
+            onCancel = {
+                displayingSasCode = null
+                syncEngine.cancelPairingOffer()
+                busy = false
+                postStatus("已取消")
             },
         )
     }
 
-    // Initiator SAS Input Dialog (when Android initiated mode=2 8-char code)
     if (awaitingSasInput) {
-        AlertDialog(
-            onDismissRequest = {},
-            containerColor = colors.bgSurface,
-            title = { Text("输入 6 位核验码", color = colors.textPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = sasInputDraft,
-                    onValueChange = { raw -> sasInputDraft = raw.filter { it.isDigit() }.take(6) },
-                    placeholder = { Text("对方屏幕显示的 6 位数字", color = colors.textMuted) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = sasInputDraft.length == 6,
-                    onClick = {
-                        val code = sasInputDraft
-                        sasInputDeferred?.complete(code)
-                        awaitingSasInput = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                ) {
-                    Text("确认")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    sasInputDeferred?.completeExceptionally(IllegalStateException("已取消"))
+        SasInitiatorInputDialog(
+            draft = sasInputDraft,
+            retryHint = sasRetryHint,
+            onDraftChange = { sasInputDraft = it },
+            onSubmit = {
+                if (sasInputDraft.length == 6) {
+                    sasInputDeferred?.complete(sasInputDraft)
                     awaitingSasInput = false
-                }) {
-                    Text("取消", color = colors.danger)
                 }
+            },
+            onCancel = {
+                sasInputDeferred?.completeExceptionally(CancellationException("已取消"))
+                awaitingSasInput = false
+                postStatus("已取消", isErr = false)
             },
         )
-    }
-}
-
-@Composable
-fun RelayDeployGuideCard(
-    onCopy: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = RunNoteTheme.colors
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgSurface,
-        border = BorderStroke(1.dp, colors.border),
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "自建中转部署命令（Docker，放行 TCP 54843）",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.textSecondary,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onCopy) {
-                    Text("复制命令", color = colors.accent)
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(RunNoteRadii.sm))
-                    .background(colors.bgInset)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(10.dp),
-            ) {
-                Text(
-                    text = RelayConfig.RELAY_DEPLOY_CMD,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                    ),
-                    color = colors.textPrimary,
-                )
-            }
-        }
     }
 }
