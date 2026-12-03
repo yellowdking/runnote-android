@@ -87,8 +87,11 @@ import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.OcrRecognizeResult
+import com.yellowdking.runnote.data.PdfPreviewSession
+import com.yellowdking.runnote.data.ReplacedAssetResult
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.htmlToMarkdown
+import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
@@ -107,13 +110,12 @@ import kotlinx.serialization.json.put
 import java.io.File
 
 private const val MAX_TEXT_HISTORY = 50
-private val ASSET_URI_REGEX = Regex("""asset://([A-Za-z0-9_-]+)""")
-private val DATA_ASSET_REGEX = Regex("""data-asset-id=["']([A-Za-z0-9_-]+)["']""")
 private val MD_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
 
 private data class TextUndoEntry(
     val title: String,
     val body: String,
+    val embeds: List<TextEmbedItem>,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -127,6 +129,7 @@ fun TextNoteEditor(
     onShare: () -> Unit,
     onSaveNote: (Note) -> Unit,
     onDeleteNote: () -> Unit,
+    onReplaceNoteAsset: (suspend (oldAssetId: String, newBytes: ByteArray, mime: String) -> ReplacedAssetResult)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val context = LocalContext.current
@@ -153,15 +156,22 @@ fun TextNoteEditor(
     var ocrSession by remember { mutableStateOf<OcrSheetSession?>(null) }
     var showOcrPickerSheet by remember { mutableStateOf(false) }
     var previewImageItem by remember { mutableStateOf<TextEmbedItem?>(null) }
+    var cropRequest by remember { mutableStateOf<PerspectiveCropRequest?>(null) }
+    var activePdfSession by remember { mutableStateOf<PdfPreviewSession?>(null) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraIsRectify by remember { mutableStateOf(false) }
 
     val undoStack = remember(note.id) { mutableStateListOf<TextUndoEntry>() }
     val redoStack = remember(note.id) { mutableStateListOf<TextUndoEntry>() }
 
-    fun pushUndo(prevTitle: String = title, prevBody: String = bodyField.text) {
+    fun pushUndo(
+        prevTitle: String = title,
+        prevBody: String = bodyField.text,
+        prevEmbeds: List<TextEmbedItem> = embeds,
+    ) {
         val top = undoStack.lastOrNull()
-        if (top != null && top.title == prevTitle && top.body == prevBody) return
-        undoStack.add(TextUndoEntry(prevTitle, prevBody))
+        if (top != null && top.title == prevTitle && top.body == prevBody && top.embeds == prevEmbeds) return
+        undoStack.add(TextUndoEntry(prevTitle, prevBody, prevEmbeds))
         if (undoStack.size > MAX_TEXT_HISTORY) {
             undoStack.removeAt(0)
         }
@@ -310,7 +320,11 @@ fun TextNoteEditor(
         updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)))
     }
 
-    fun runOcrPayloads(busyTag: String, payloads: List<OcrSourcePayload>) {
+    fun runOcrPayloads(
+        busyTag: String,
+        payloads: List<OcrSourcePayload>,
+        indexToVaultOnSuccess: Boolean = false,
+    ) {
         if (payloads.isEmpty()) return
         if (!ocrConfig.configured) {
             scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
@@ -320,7 +334,7 @@ fun TextNoteEditor(
         ocrBusyId = busyTag
         scope.launch {
             val hasPdf = payloads.any { OcrClient.isPdfPayload(it.bytes, it.mime) }
-            val initFmt = if (hasPdf) "markdown" else "text"
+            val fetchFmt = if (hasPdf) "markdown" else "text"
             val texts = mutableListOf<String>()
             var lastError = ""
             var allLong = payloads.isNotEmpty()
@@ -329,10 +343,10 @@ fun TextNoteEditor(
                     if (!OcrClient.isLongScreenshot(item.bytes)) {
                         allLong = false
                     }
-                    val reqFmt = if (initFmt == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
+                    val reqFmt = if (fetchFmt == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
                         "text"
                     } else {
-                        initFmt
+                        fetchFmt
                     }
                     val res = runCatching {
                         OcrClient.recognizeBytes(
@@ -350,16 +364,27 @@ fun TextNoteEditor(
                         lastError = res.error
                     }
                 }
+                if (indexToVaultOnSuccess && texts.isNotEmpty()) {
+                    val indexedText = texts.joinToString("\n\n")
+                    runCatching {
+                        vault.updateNoteOcrText(currentMetaNote.id, indexedText, append = true)
+                        for (item in payloads) {
+                            item.assetId?.let { vault.recordNoteOcrAsset(currentMetaNote.id, it) }
+                        }
+                    }
+                }
             }
             ocrBusyId = null
             if (texts.isNotEmpty()) {
                 val joined = texts.joinToString("\n\n")
+                val hasTable = hasPdf && joined.lineSequence().any { isGfmTableSeparator(it) }
+                val uiInitFmt = if (hasTable) "markdown" else "text"
                 ocrSession = OcrSheetSession(
                     sessionId = System.currentTimeMillis(),
                     payloads = payloads,
-                    initialFormat = initFmt,
-                    initialTextResult = if (initFmt == "text") joined else null,
-                    initialMarkdownResult = if (initFmt == "markdown") joined else null,
+                    initialFormat = uiInitFmt,
+                    initialTextResult = if (uiInitFmt == "text") joined else null,
+                    initialMarkdownResult = if (fetchFmt == "markdown") joined else null,
                     allLongImages = allLong,
                 )
             } else {
@@ -456,24 +481,58 @@ fun TextNoteEditor(
         }
     }
 
+    fun openCropForAsset(assetId: String) {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { vault.getAssetBytes(assetId) }
+            }
+            loaded.onSuccess { (bytes, mime) ->
+                cropRequest = PerspectiveCropRequest(
+                    requestId = System.currentTimeMillis(),
+                    rawBytes = bytes,
+                    mime = mime,
+                    assetId = assetId,
+                    isCameraCapture = false,
+                )
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "读取图片失败")
+            }
+        }
+    }
+
     val ocrFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
+            val crMime = context.contentResolver.getType(uri).orEmpty()
+            val headerBytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { ins ->
+                        val hdr = ByteArray(8)
+                        val n = ins.read(hdr)
+                        if (n > 0) hdr.copyOf(n) else ByteArray(0)
+                    }
+                }.getOrNull() ?: ByteArray(0)
+            }
+            val isPdf = OcrClient.isPdfPayload(headerBytes, crMime) ||
+                uri.toString().substringBefore('?').endsWith(".pdf", ignoreCase = true)
+
+            if (isPdf) {
+                // Open PDF via seekable ParcelFileDescriptor (no 15 MiB upfront cap — supports 100+ MB books!)
+                runCatching { PdfPreviewSession.openUri(context, uri) }
+                    .onSuccess { session -> activePdfSession = session }
+                    .onFailure { err -> snackbarHostState.showSnackbar(err.message ?: "无法打开 PDF") }
+                return@launch
+            }
+
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
-                    val crMime = context.contentResolver.getType(uri).orEmpty()
                     val stream = context.contentResolver.openInputStream(uri) ?: error("无法读取文件")
                     val bytes = stream.use { readStreamBounded(it, OcrClient.MAX_RAW_UPLOAD_BYTES) }
                         ?: error("文件体积过大")
                     if (bytes.isEmpty()) error("文件为空")
-                    val effMime = if (OcrClient.isPdfPayload(bytes, crMime)) {
-                        "application/pdf"
-                    } else {
-                        crMime.ifBlank { "image/png" }
-                    }
-                    OcrSourcePayload(bytes = bytes, mime = effMime, assetId = null)
+                    OcrSourcePayload(bytes = bytes, mime = crMime.ifBlank { "image/png" }, assetId = null)
                 }
             }
             loaded.onSuccess { payload ->
@@ -488,7 +547,9 @@ fun TextNoteEditor(
         contract = ActivityResultContracts.TakePicture(),
     ) { success ->
         val file = pendingCameraFile
+        val shouldRectify = pendingCameraIsRectify
         pendingCameraFile = null
+        pendingCameraIsRectify = false
         if (!success || file == null || !file.exists()) {
             file?.delete()
             return@rememberLauncherForActivityResult
@@ -498,21 +559,33 @@ fun TextNoteEditor(
                 runCatching { file.readBytes() }.getOrNull().also { file.delete() }
             }
             if (bytes != null && bytes.isNotEmpty()) {
-                insertImageBytesAndAutoIndex(bytes, "image/jpeg")
+                if (shouldRectify) {
+                    cropRequest = PerspectiveCropRequest(
+                        requestId = System.currentTimeMillis(),
+                        rawBytes = bytes,
+                        mime = "image/jpeg",
+                        assetId = null,
+                        isCameraCapture = true,
+                    )
+                } else {
+                    insertImageBytesAndAutoIndex(bytes, "image/jpeg")
+                }
             } else {
                 snackbarHostState.showSnackbar("读取照片失败")
             }
         }
     }
 
-    fun launchCameraCapture() {
+    fun launchCameraCapture(rectifyAfterCapture: Boolean = false) {
         runCatching {
             val dir = File(context.cacheDir, "shared_media").apply { mkdirs() }
             val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
             val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             pendingCameraFile = file
+            pendingCameraIsRectify = rectifyAfterCapture
             takePictureLauncher.launch(uri)
         }.onFailure {
+            pendingCameraIsRectify = false
             scope.launch { snackbarHostState.showSnackbar("无法启动相机") }
         }
     }
@@ -521,17 +594,19 @@ fun TextNoteEditor(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            launchCameraCapture()
+            launchCameraCapture(rectifyAfterCapture = pendingCameraIsRectify)
         } else {
+            pendingCameraIsRectify = false
             scope.launch { snackbarHostState.showSnackbar("需要相机权限以拍照") }
         }
     }
 
-    fun requestCameraAndCapture() {
+    fun requestCameraAndCapture(rectifyAfterCapture: Boolean = false) {
+        pendingCameraIsRectify = rectifyAfterCapture
         val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         if (hasPerm) {
-            launchCameraCapture()
+            launchCameraCapture(rectifyAfterCapture = rectifyAfterCapture)
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -579,10 +654,11 @@ fun TextNoteEditor(
                             IconButton(
                                 onClick = {
                                     if (undoStack.isNotEmpty()) {
-                                        redoStack.add(TextUndoEntry(title, bodyField.text))
+                                        redoStack.add(TextUndoEntry(title, bodyField.text, embeds))
                                         val prev = undoStack.removeAt(undoStack.lastIndex)
                                         title = prev.title
                                         bodyField = TextFieldValue(prev.body, TextRange(prev.body.length))
+                                        embeds = prev.embeds
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -600,10 +676,11 @@ fun TextNoteEditor(
                             IconButton(
                                 onClick = {
                                     if (redoStack.isNotEmpty()) {
-                                        undoStack.add(TextUndoEntry(title, bodyField.text))
+                                        undoStack.add(TextUndoEntry(title, bodyField.text, embeds))
                                         val next = redoStack.removeAt(redoStack.lastIndex)
                                         title = next.title
                                         bodyField = TextFieldValue(next.body, TextRange(next.body.length))
+                                        embeds = next.embeds
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -665,8 +742,6 @@ fun TextNoteEditor(
                                 onClick = {
                                     if (!ocrConfig.configured) {
                                         scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-                                    } else if (embeds.isEmpty()) {
-                                        ocrFilePicker.launch(arrayOf("image/*", "application/pdf"))
                                     } else {
                                         showOcrPickerSheet = true
                                     }
@@ -777,7 +852,9 @@ fun TextNoteEditor(
                                 ocrBusy = ocrBusyId == item.assetId,
                                 onPreview = { previewImageItem = item },
                                 onOcr = { runOcrForAssets(listOf(item.assetId)) },
+                                onRectify = { openCropForAsset(item.assetId) },
                                 onRemove = {
+                                    pushUndo(title, bodyField.text, embeds)
                                     val nextEmbeds = embeds.filterNot { it.assetId == item.assetId }
                                     embeds = nextEmbeds
                                     val cleanedBody = bodyField.text
@@ -895,31 +972,45 @@ fun TextNoteEditor(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("识图", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
+                    if (embeds.isNotEmpty()) {
+                        Button(
                             onClick = {
                                 showOcrPickerSheet = false
-                                ocrFilePicker.launch(arrayOf("image/*", "application/pdf"))
+                                runOcrForAssets(embeds.map { it.assetId })
                             },
                             shape = RoundedCornerShape(RunNoteRadii.pill),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent,
+                            ),
                         ) {
-                            Text("选择文件", color = colors.textPrimary)
+                            Text(if (embeds.size == 1) "识图当前图片" else "全部识图 (${embeds.size})")
                         }
-                        if (embeds.isNotEmpty()) {
-                            Button(
-                                onClick = {
-                                    showOcrPickerSheet = false
-                                    runOcrForAssets(embeds.map { it.assetId })
-                                },
-                                shape = RoundedCornerShape(RunNoteRadii.pill),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.accent,
-                                    contentColor = colors.onAccent,
-                                ),
-                            ) {
-                                Text(if (embeds.size == 1) "识图当前图片" else "全部识图 (${embeds.size})")
-                            }
-                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showOcrPickerSheet = false
+                            requestCameraAndCapture(rectifyAfterCapture = true)
+                        },
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("拍照矫正", color = colors.textPrimary)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showOcrPickerSheet = false
+                            ocrFilePicker.launch(arrayOf("image/*", "application/pdf"))
+                        },
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("选择文件", color = colors.textPrimary)
                     }
                 }
                 if (embeds.isNotEmpty()) {
@@ -937,6 +1028,10 @@ fun TextNoteEditor(
                                 onClick = {
                                     showOcrPickerSheet = false
                                     runOcrForAssets(listOf(item.assetId))
+                                },
+                                onRectify = {
+                                    showOcrPickerSheet = false
+                                    openCropForAsset(item.assetId)
                                 },
                             )
                         }
@@ -971,6 +1066,16 @@ fun TextNoteEditor(
                     }
                 }
             },
+            onRectifySingleImage = { srcPayload ->
+                ocrSession = null
+                cropRequest = PerspectiveCropRequest(
+                    requestId = System.currentTimeMillis(),
+                    rawBytes = srcPayload.bytes,
+                    mime = srcPayload.mime,
+                    assetId = srcPayload.assetId,
+                    isCameraCapture = false,
+                )
+            },
             onPrimaryAction = { textToInsert, assetIds ->
                 ocrSession = null
                 if (textToInsert.isNotEmpty()) {
@@ -982,7 +1087,7 @@ fun TextNoteEditor(
                             }
                         }
                         val nextBody = if (bodyField.text.isBlank()) textToInsert else "${bodyField.text}\n\n$textToInsert"
-                        pushUndo(title, bodyField.text)
+                        pushUndo(title, bodyField.text, embeds)
                         bodyField = TextFieldValue(nextBody, TextRange(nextBody.length))
                         commitSave(newBody = nextBody)
                         snackbarHostState.showSnackbar("已插入正文")
@@ -997,78 +1102,137 @@ fun TextNoteEditor(
             item = item,
             vault = vault,
             onDismiss = { previewImageItem = null },
+            onRectify = { rawBytes, rawMime ->
+                previewImageItem = null
+                cropRequest = PerspectiveCropRequest(
+                    requestId = System.currentTimeMillis(),
+                    rawBytes = rawBytes,
+                    mime = rawMime,
+                    assetId = item.assetId,
+                    isCameraCapture = false,
+                )
+            },
             onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
         )
     }
-}
 
-@Composable
-private fun FormatLabelButton(
-    label: String,
-    onClick: () -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.xs),
-        color = colors.bgInset,
-        modifier = Modifier
-            .clip(RoundedCornerShape(RunNoteRadii.xs))
-            .clickable(onClick = onClick),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = colors.textPrimary,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+    cropRequest?.let { req ->
+        PerspectiveCropDialog(
+            request = req,
+            onDismiss = { cropRequest = null },
+            onConfirm = { rectifiedBytes, toggleChecked ->
+                cropRequest = null
+                scope.launch {
+                    if (req.isCameraCapture) {
+                        if (toggleChecked) {
+                            val saved = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val (aid, resolvedMime) = vault.saveAsset(rectifiedBytes, "image/jpeg")
+                                    vault.recordNoteOcrAsset(currentMetaNote.id, aid)
+                                    TextEmbedItem(assetId = aid, mime = resolvedMime, name = "image")
+                                }
+                            }
+                            saved.onSuccess { newItem ->
+                                pushUndo(title, bodyField.text, embeds)
+                                val nextEmbeds = if (embeds.any { it.assetId == newItem.assetId }) embeds else embeds + newItem
+                                embeds = nextEmbeds
+                                val mdTag = "![图片](asset://${newItem.assetId})"
+                                val text = bodyField.text
+                                val pos = bodyField.selection.max.coerceIn(0, text.length)
+                                val prefix = if (pos > 0 && text[pos - 1] != '\n') "\n" else ""
+                                val insert = "$prefix$mdTag\n"
+                                val nextBody = text.substring(0, pos) + insert + text.substring(pos)
+                                bodyField = TextFieldValue(nextBody, TextRange((pos + insert.length).coerceAtMost(nextBody.length)))
+                                commitSave(newBody = nextBody, newEmbeds = nextEmbeds)
+                                runOcrPayloads(
+                                    busyTag = newItem.assetId,
+                                    payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = newItem.mime, assetId = newItem.assetId)),
+                                    indexToVaultOnSuccess = true,
+                                )
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar(err.message ?: "保存图片失败")
+                            }
+                        } else {
+                            runOcrPayloads(
+                                busyTag = "_camera_rectified_",
+                                payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = "image/jpeg", assetId = null)),
+                            )
+                        }
+                    } else if (req.assetId != null) {
+                        if (toggleChecked) {
+                            // Ensure any pending body edits are persisted before replacing the asset in Vault
+                            flushPendingIfDirty()
+                            val replaceRes = runCatching {
+                                if (onReplaceNoteAsset != null) {
+                                    onReplaceNoteAsset(req.assetId, rectifiedBytes, "image/jpeg")
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        vault.replaceNoteAsset(
+                                            noteId = currentMetaNote.id,
+                                            oldAssetId = req.assetId,
+                                            newBytes = rectifiedBytes,
+                                            mime = "image/jpeg",
+                                            markOcrIndexed = true,
+                                        )
+                                    }
+                                }
+                            }
+                            replaceRes.onSuccess { replaced ->
+                                pushUndo(title, bodyField.text, embeds)
+                                val nextMd = replaced.note.content["markdown"]?.jsonPrimitive?.contentOrNull
+                                    ?: bodyField.text.replace("asset://${req.assetId}", "asset://${replaced.newAssetId}")
+                                val nextEmbeds = parseAllEmbeds(replaced.note.content, nextMd)
+                                currentMetaNote = replaced.note
+                                embeds = nextEmbeds
+                                bodyField = TextFieldValue(nextMd, TextRange(bodyField.selection.start.coerceIn(0, nextMd.length)))
+                                hasDirtyChanges = false
+                                saveStatus = "已保存"
+                                runOcrPayloads(
+                                    busyTag = replaced.newAssetId,
+                                    payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = replaced.mime, assetId = replaced.newAssetId)),
+                                    indexToVaultOnSuccess = true,
+                                )
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar(err.message ?: "替换原图失败")
+                            }
+                        } else {
+                            // Default OFF: OCR-only rectification without mutating note asset
+                            runOcrPayloads(
+                                busyTag = req.assetId,
+                                payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = "image/jpeg", assetId = req.assetId)),
+                            )
+                        }
+                    } else {
+                        runOcrPayloads(
+                            busyTag = "_external_rectified_",
+                            payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = "image/jpeg", assetId = null)),
+                        )
+                    }
+                }
+            },
         )
     }
-}
 
-@Composable
-private fun FormatIconButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    description: String,
-    onClick: () -> Unit,
-) {
-    val colors = RunNoteTheme.colors
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(34.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = description,
-            tint = colors.textSecondary,
-            modifier = Modifier.size(18.dp),
+    activePdfSession?.let { pdfSess ->
+        PdfZoneOcrDialog(
+            pdfSession = pdfSess,
+            ocrConfig = ocrConfig,
+            onDismiss = { activePdfSession = null },
+            onCompleted = { multiRes, zonesCfg ->
+                activePdfSession = null
+                val defaultText = if (zonesCfg.activeZoneCount >= 2) multiRes.merged.text else multiRes.main.text.ifBlank { multiRes.merged.text }
+                val defaultMd = if (zonesCfg.activeZoneCount >= 2) multiRes.merged.markdown else multiRes.main.markdown.ifBlank { multiRes.merged.markdown }
+                val hasTable = zonesCfg.main != null && multiRes.main.markdown.lineSequence().any { isGfmTableSeparator(it) }
+                ocrSession = OcrSheetSession(
+                    sessionId = System.currentTimeMillis(),
+                    payloads = emptyList(),
+                    initialFormat = if (hasTable) "markdown" else "text",
+                    initialTextResult = defaultText,
+                    initialMarkdownResult = defaultMd,
+                    multiZones = multiRes,
+                    zonesConfig = zonesCfg,
+                )
+            },
         )
     }
-}
-
-private fun parseAllEmbeds(content: JsonObject, markdown: String): List<TextEmbedItem> {
-    val result = LinkedHashMap<String, TextEmbedItem>()
-    val arr = content["embeds"] as? JsonArray
-    if (arr != null) {
-        for (el in arr) {
-            val obj = el as? JsonObject ?: continue
-            val id = obj["assetId"]?.jsonPrimitive?.contentOrNull ?: continue
-            val mime = obj["mime"]?.jsonPrimitive?.contentOrNull ?: "image/png"
-            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "image"
-            result[id] = TextEmbedItem(id, mime, name)
-        }
-    }
-    val html = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    for (match in ASSET_URI_REGEX.findAll("$markdown\n$html")) {
-        val id = match.groupValues[1]
-        if (id.isNotBlank() && !result.containsKey(id)) {
-            result[id] = TextEmbedItem(id, "image/png", "image")
-        }
-    }
-    for (match in DATA_ASSET_REGEX.findAll(html)) {
-        val id = match.groupValues[1]
-        if (id.isNotBlank() && !result.containsKey(id)) {
-            result[id] = TextEmbedItem(id, "image/png", "image")
-        }
-    }
-    return result.values.toList()
 }
