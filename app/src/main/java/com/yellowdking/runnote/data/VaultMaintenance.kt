@@ -7,6 +7,11 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -437,4 +442,384 @@ internal fun loadSortedNotesForIndexRebuild(notesDir: File, key: ByteArray): Lis
     }
     loaded.sortByDescending { it.updatedAt }
     return loaded
+}
+
+internal fun parseIsoEpochSeconds(iso: String?): Long? {
+    val raw = iso?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    return runCatching { Instant.parse(raw).epochSecond }
+        .recoverCatching { OffsetDateTime.parse(raw).toInstant().epochSecond }
+        .getOrNull()
+}
+
+private fun formatEpochUtcIso(epochSec: Long): String {
+    return DateTimeFormatter.ISO_INSTANT.withZone(ZoneOffset.UTC).format(Instant.ofEpochSecond(epochSec))
+}
+
+internal fun purgeExpiredTrashEntries(
+    notesDir: File,
+    historyDir: File,
+    index: MutableMap<String, NoteSummary>,
+    lastSnapshotMeta: MutableMap<String, Pair<Long, String>>,
+    key: ByteArray,
+    retentionDays: Int = 30,
+    nowSec: Long = Instant.now().epochSecond,
+): Pair<Int, Boolean> {
+    if (retentionDays <= 0 || nowSec < 1_700_000_000L) return 0 to false
+    val thresholdSec = retentionDays.toLong() * 86_400L
+    val fallbackIso = formatEpochUtcIso(nowSec)
+    var purgedCount = 0
+    var mutatedIndex = false
+
+    for (entry in index.values.filter { it.trashed }.toList()) {
+        val trashedEpoch = parseIsoEpochSeconds(entry.trashedAt)
+        if (trashedEpoch == null) {
+            // Legacy trashed note missing trashedAt: stamp fallback nowIso and start 30-day grace period
+            val noteFile = File(notesDir, "${entry.id}.rn")
+            if (noteFile.isFile) {
+                runCatching {
+                    val note = VaultCrypto.decryptJson<Note>(noteFile.readBytes(), key, VaultCrypto.KIND_NOTE, entry.id)
+                    if (note.trashed && note.trashedAt.isNullOrBlank()) {
+                        val stamped = note.copy(trashedAt = fallbackIso)
+                        VaultCrypto.atomicWriteBytes(
+                            noteFile,
+                            VaultCrypto.encryptJson(stamped, key, VaultCrypto.KIND_NOTE, entry.id),
+                        )
+                    }
+                }
+            }
+            index[entry.id] = entry.copy(trashedAt = fallbackIso)
+            mutatedIndex = true
+            continue
+        }
+
+        val elapsed = nowSec - trashedEpoch
+        if (elapsed <= 0L) continue // Clock rollback protection
+        if (elapsed >= thresholdSec) {
+            File(notesDir, "${entry.id}.rn").delete()
+            File(historyDir, entry.id).deleteRecursively()
+            lastSnapshotMeta.remove(entry.id)
+            index.remove(entry.id)
+            purgedCount++
+            mutatedIndex = true
+        }
+    }
+    return purgedCount to mutatedIndex
+}
+
+internal fun updatePeerLabelInVaultNotes(
+    notesDir: File,
+    index: MutableMap<String, NoteSummary>,
+    key: ByteArray,
+    peerId: String,
+    newLabel: String,
+    newPlatform: String = "",
+): Int {
+    val cleanPeerId = peerId.trim()
+    val cleanLabel = newLabel.trim().take(64)
+    if (cleanPeerId.isEmpty() || cleanLabel.isEmpty()) return 0
+    var updated = 0
+
+    for (nid in index.keys.toList()) {
+        val summary = index[nid] ?: continue
+        val file = File(notesDir, "$nid.rn")
+        if (!file.isFile) continue
+        val note = runCatching {
+            VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, nid)
+        }.getOrNull() ?: continue
+
+        val sm = normalizeSyncMeta(note.syncMeta, note)
+        val matchedKey = sm.peers.keys.firstOrNull { it.equals(cleanPeerId, ignoreCase = true) } ?: continue
+        val prevPeer = sm.peers[matchedKey] ?: continue
+        val effPlat = newPlatform.trim().ifEmpty { prevPeer.platform }
+        if (prevPeer.label == cleanLabel && prevPeer.platform == effPlat) continue
+
+        val updatedPeers = LinkedHashMap(sm.peers)
+        updatedPeers[matchedKey] = prevPeer.copy(label = cleanLabel, platform = effPlat)
+        val prevOcr = summary.ocrText.ifEmpty { sm.ocrText }.take(4000)
+        val updatedNote = note.copy(syncMeta = sm.copy(peers = updatedPeers, ocrText = prevOcr))
+        VaultCrypto.atomicWriteBytes(file, VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, nid))
+        index[nid] = makeNoteSummary(updatedNote, prevOcrText = prevOcr)
+        updated++
+    }
+    return updated
+}
+
+internal fun clearPeerAutoPushInVaultNotes(
+    notesDir: File,
+    index: MutableMap<String, NoteSummary>,
+    key: ByteArray,
+    peerId: String,
+): Int {
+    val cleanPeerId = peerId.trim()
+    if (cleanPeerId.isEmpty()) return 0
+    var updated = 0
+
+    for (nid in index.keys.toList()) {
+        val summary = index[nid] ?: continue
+        val file = File(notesDir, "$nid.rn")
+        if (!file.isFile) continue
+        val note = runCatching {
+            VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, nid)
+        }.getOrNull() ?: continue
+
+        val sm = normalizeSyncMeta(note.syncMeta, note)
+        val matchedKey = sm.peers.keys.firstOrNull { it.equals(cleanPeerId, ignoreCase = true) } ?: continue
+        val prevPeer = sm.peers[matchedKey] ?: continue
+        if (!prevPeer.autoPush) continue
+
+        val updatedPeers = LinkedHashMap(sm.peers)
+        updatedPeers[matchedKey] = prevPeer.copy(autoPush = false)
+        val prevOcr = summary.ocrText.ifEmpty { sm.ocrText }.take(4000)
+        val updatedNote = note.copy(syncMeta = sm.copy(peers = updatedPeers, ocrText = prevOcr))
+        VaultCrypto.atomicWriteBytes(file, VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, nid))
+        index[nid] = makeNoteSummary(updatedNote, prevOcrText = prevOcr)
+        updated++
+    }
+    return updated
+}
+
+internal fun maxPeerSyncEpochInVaultNotes(
+    notesDir: File,
+    index: Map<String, NoteSummary>,
+    key: ByteArray,
+    peerId: String,
+): Long {
+    val cleanPeerId = peerId.trim()
+    if (cleanPeerId.isEmpty()) return 0L
+    var maxEpoch = 0L
+
+    for ((nid, summary) in index) {
+        for (sp in summary.syncedPeers) {
+            if (sp.deviceId.equals(cleanPeerId, ignoreCase = true)) {
+                val ts = parseIsoEpochSeconds(sp.lastSyncedAt) ?: 0L
+                if (ts > maxEpoch) maxEpoch = ts
+            }
+        }
+        if (summary.syncedPeers.none { it.deviceId.equals(cleanPeerId, ignoreCase = true) }) continue
+        val file = File(notesDir, "$nid.rn")
+        if (!file.isFile) continue
+        val note = runCatching {
+            VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, nid)
+        }.getOrNull() ?: continue
+        for ((k, p) in note.syncMeta.peers) {
+            if (k.equals(cleanPeerId, ignoreCase = true)) {
+                val ts = parseIsoEpochSeconds(p.lastSyncedAt) ?: 0L
+                if (ts > maxEpoch) maxEpoch = ts
+            }
+        }
+    }
+    return maxEpoch
+}
+
+internal fun mergeIncomingSyncNoteInternal(
+    notesDir: File,
+    index: MutableMap<String, NoteSummary>,
+    key: ByteArray,
+    incomingNote: Note,
+    senderId: String,
+    senderLabel: String,
+    senderPlatform: String,
+    incomingRev: Int,
+    incomingContentHash: String,
+    incomingBaseHash: String,
+    incomingOcrText: String,
+    incomingOcrAssetIds: List<String>,
+    createNoteInternalFn: (Note, String, Boolean) -> Note,
+    getNoteFn: (String) -> Note,
+    writeHistorySnapshotFn: (Note, String) -> Unit,
+    updateNoteOcrTextFn: (String, String) -> Unit,
+    recordNoteSyncedFn: (String, String, String, String, String, String, Int) -> NoteSummary,
+    persistIndexFn: () -> Unit,
+): IncomingMergeResult {
+    val ntype = if (incomingNote.type in VALID_NOTE_TYPES) incomingNote.type else "text"
+    val normContent = normalizeIncomingTextContent(ntype, incomingNote.content)
+
+    val cleanId = if (incomingNote.id.isNotBlank() && SAFE_ID_REGEX.matches(incomingNote.id)) {
+        incomingNote.id
+    } else {
+        UUID.randomUUID().toString()
+    }
+    val inc = incomingNote.copy(id = cleanId, type = ntype, content = normContent)
+    val incNormHash = computeNoteContentHash(inc)
+    val incHash = incomingContentHash.ifBlank { incNormHash }
+    val incBase = incomingBaseHash.trim()
+    val incRev = incomingRev.coerceAtLeast(inc.syncMeta.rev).coerceAtLeast(1)
+    val incOcrText = incomingOcrText.trim().take(4000)
+    val incOcrAids = (incomingOcrAssetIds + inc.syncMeta.ocrAssetIds)
+        .map { it.trim().lowercase() }
+        .filter { ASSET_ID_REGEX.matches(it) }
+        .distinct()
+    val peerKey = senderId.trim().ifEmpty { "peer:${senderLabel.ifBlank { "unknown" }}" }
+    val noteFile = File(notesDir, "$cleanId.rn")
+
+    if (!noteFile.isFile) {
+        val created = createNoteInternalFn(inc, incOcrText, false)
+        val savedHash = computeNoteContentHash(created)
+        val peerRec = SyncPeerInfo(
+            label = senderLabel.ifBlank { "已配对设备" },
+            platform = senderPlatform,
+            lastSyncedRev = incRev,
+            lastSyncedHash = savedHash,
+            peerLastHash = incHash,
+            lastSyncedAt = utcNowIso(),
+            autoPush = false,
+        )
+        val finalNote = created.copy(
+            syncMeta = SyncMeta(
+                rev = incRev,
+                contentHash = savedHash,
+                baseHash = savedHash,
+                lastModifiedBy = peerKey,
+                ocrAssetIds = incOcrAids,
+                peers = mapOf(peerKey to peerRec),
+                ocrText = incOcrText,
+            )
+        )
+        VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(finalNote, key, VaultCrypto.KIND_NOTE, cleanId))
+        val summary = makeNoteSummary(finalNote, prevOcrText = incOcrText)
+        index[cleanId] = summary
+        persistIndexFn()
+        return IncomingMergeResult(action = "created", note = finalNote, summary = summary)
+    }
+
+    val localNote = getNoteFn(cleanId)
+    val localSync = normalizeSyncMeta(localNote.syncMeta, localNote)
+    val localHash = computeNoteContentHash(localNote)
+    val prevPeer = localSync.peers[peerKey]
+    val lastSyncedHash = prevPeer?.lastSyncedHash?.ifBlank { null } ?: localSync.baseHash
+    val peerLastHash = prevPeer?.peerLastHash.orEmpty()
+
+    if (
+        incHash == localHash ||
+        incNormHash == localHash ||
+        (peerLastHash.isNotEmpty() && incHash == peerLastHash && localHash == lastSyncedHash)
+    ) {
+        val mergedAids = (localSync.ocrAssetIds + incOcrAids).distinct()
+        val updated = localNote.copy(syncMeta = localSync.copy(ocrAssetIds = mergedAids))
+        VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(updated, key, VaultCrypto.KIND_NOTE, cleanId))
+        if (incOcrText.isNotEmpty()) updateNoteOcrTextFn(cleanId, incOcrText)
+        val summary = recordNoteSyncedFn(
+            cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev),
+        )
+        return IncomingMergeResult(action = "unchanged", note = getNoteFn(cleanId), summary = summary)
+    }
+
+    val localCleanSinceSync = lastSyncedHash.isNotEmpty() && localHash == lastSyncedHash
+    val knownCleanBases = setOf(localHash, lastSyncedHash, peerLastHash).filter { it.isNotEmpty() }.toSet()
+    val incomingExtendsLocal = incBase.isNotEmpty() &&
+        (incBase == localHash || (localCleanSinceSync && incBase in knownCleanBases))
+    val isFastForward = incomingExtendsLocal || localCleanSinceSync || (incBase.isEmpty() && lastSyncedHash.isEmpty())
+
+    if (isFastForward) {
+        writeHistorySnapshotFn(localNote, "同步前")
+        val mergedNoteBase = localNote.copy(
+            title = inc.title.trim().ifEmpty { localNote.title },
+            tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            content = inc.content,
+            updatedAt = inc.updatedAt.ifBlank { utcNowIso() },
+        )
+        val savedHash = computeNoteContentHash(mergedNoteBase)
+        val mergedRev = maxOf(localSync.rev, incRev)
+        val prevOcr = (index[cleanId]?.ocrText ?: localSync.ocrText).take(4000)
+        val mergedOcr = incOcrText.ifEmpty { prevOcr }
+        val mergedNote = mergedNoteBase.copy(
+            syncMeta = localSync.copy(
+                rev = mergedRev,
+                contentHash = savedHash,
+                baseHash = savedHash,
+                lastModifiedBy = peerKey,
+                ocrAssetIds = (localSync.ocrAssetIds + incOcrAids).distinct(),
+                ocrText = mergedOcr,
+            )
+        )
+        VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(mergedNote, key, VaultCrypto.KIND_NOTE, cleanId))
+        index[cleanId] = makeNoteSummary(mergedNote, prevOcrText = mergedOcr)
+        persistIndexFn()
+        val summary = recordNoteSyncedFn(
+            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, mergedRev,
+        )
+        return IncomingMergeResult(action = "updated", note = getNoteFn(cleanId), summary = summary)
+    }
+
+    writeHistorySnapshotFn(localNote, "冲突前")
+    val incomingWinsMain = inc.updatedAt >= localNote.updatedAt
+    val existingOcr = (index[cleanId]?.ocrText ?: localSync.ocrText).take(4000)
+
+    if (incomingWinsMain) {
+        val copyNote = createNoteInternalFn(
+            Note(
+                id = UUID.randomUUID().toString(),
+                type = localNote.type,
+                title = "${localNote.title}（冲突副本）",
+                notebookId = localNote.notebookId,
+                tags = localNote.tags,
+                pinned = false,
+                sortOrder = localNote.sortOrder + 1.0,
+                content = localNote.content,
+                conflictOf = cleanId,
+            ),
+            existingOcr,
+            true,
+        )
+        val conflictSummary = index.getValue(copyNote.id)
+
+        val mainBase = localNote.copy(
+            title = inc.title.trim().ifEmpty { localNote.title },
+            tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            content = inc.content,
+            updatedAt = inc.updatedAt.ifBlank { utcNowIso() },
+        )
+        val savedHash = computeNoteContentHash(mainBase)
+        val nextRev = maxOf(localSync.rev, incRev) + 1
+        val mergedMainOcr = incOcrText.ifEmpty { existingOcr }
+        val mainNote = mainBase.copy(
+            syncMeta = localSync.copy(
+                rev = nextRev,
+                contentHash = savedHash,
+                baseHash = savedHash,
+                lastModifiedBy = peerKey,
+                ocrAssetIds = (localSync.ocrAssetIds + incOcrAids).distinct(),
+                ocrText = mergedMainOcr,
+            )
+        )
+        VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(mainNote, key, VaultCrypto.KIND_NOTE, cleanId))
+        index[cleanId] = makeNoteSummary(mainNote, prevOcrText = mergedMainOcr)
+        persistIndexFn()
+        val mainSummary = recordNoteSyncedFn(
+            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, nextRev,
+        )
+        return IncomingMergeResult(
+            action = "conflict",
+            note = getNoteFn(cleanId),
+            summary = mainSummary,
+            conflictCopy = conflictSummary,
+        )
+    }
+
+    val copyNote = createNoteInternalFn(
+        Note(
+            id = UUID.randomUUID().toString(),
+            type = inc.type,
+            title = "${inc.title.trim().ifEmpty { localNote.title }}（冲突副本）",
+            notebookId = localNote.notebookId,
+            tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            pinned = false,
+            sortOrder = localNote.sortOrder + 1.0,
+            content = inc.content,
+            conflictOf = cleanId,
+        ),
+        incOcrText,
+        true,
+    )
+    val conflictSummary = index.getValue(copyNote.id)
+    val mainSummary = recordNoteSyncedFn(
+        cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, incRev,
+    )
+    return IncomingMergeResult(
+        action = "conflict",
+        note = getNoteFn(cleanId),
+        summary = mainSummary,
+        conflictCopy = conflictSummary,
+    )
 }
