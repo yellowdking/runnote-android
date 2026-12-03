@@ -226,6 +226,7 @@ private fun RunNoteApp(
     var inboxCount by remember { mutableIntStateOf(0) }
     var showShareSheet by remember { mutableStateOf(false) }
     var shareTargetNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var lastMaintenanceElapsedMs by remember { mutableStateOf(0L) }
 
     fun showError(msg: String) {
         scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -450,6 +451,8 @@ private fun RunNoteApp(
             clearSessionUiState()
             runCatching { syncEngine.lock() }
         } else {
+            lastMaintenanceElapsedMs = SystemClock.elapsedRealtime()
+            withContext(Dispatchers.IO) { runCatching { syncEngine.pruneInactiveDevices() } }
             refreshData()
             refreshInboxBadge()
         }
@@ -469,13 +472,37 @@ private fun RunNoteApp(
         trashedOnly,
     ) {
         if (vaultStatus.unlocked) {
+            if (trashedOnly) {
+                withContext(Dispatchers.IO) { runCatching { vault.purgeExpiredTrash(30) } }
+            }
             refreshData()
         }
     }
 
-    // Quietly refresh inbox badge upon returning to foreground
+    // Quietly refresh inbox badge & run 6h throttled maintenance upon returning to foreground
     LaunchedEffect(vaultStatus.unlocked, foregroundTrigger) {
         if (vaultStatus.unlocked && foregroundTrigger > 0) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (nowElapsed - lastMaintenanceElapsedMs >= 6L * 3_600_000L) {
+                lastMaintenanceElapsedMs = nowElapsed
+                val purgedTrash = withContext(Dispatchers.IO) {
+                    runCatching { syncEngine.pruneInactiveDevices() }
+                    runCatching { vault.purgeExpiredTrash(30) }.getOrDefault(0)
+                }
+                if (purgedTrash > 0) {
+                    val cur = route
+                    if (cur is AppRoute.Editor) {
+                        val stillExists = withContext(Dispatchers.IO) {
+                            runCatching { vault.getNote(cur.note.id) }.isSuccess
+                        }
+                        if (!stillExists) {
+                            latestEditedNotes.remove(cur.note.id)
+                            route = AppRoute.List
+                        }
+                    }
+                    refreshData()
+                }
+            }
             refreshInboxBadge()
         }
     }
@@ -733,6 +760,7 @@ private fun RunNoteApp(
                         }
                     },
                     onDeleteNote = { summary, permanent ->
+                        autoPushJobs.remove(summary.id)?.cancel()
                         scope.launch {
                             val res = withContext(Dispatchers.IO) {
                                 runCatching { vault.deleteNote(summary.id, permanent) }
@@ -876,6 +904,7 @@ private fun RunNoteApp(
                             latestEditedNotes[restored.id] = restored
                             editorMountToken++
                             route = AppRoute.Editor(restored)
+                            scheduleAutoPushIfNeeded(makeNoteSummary(restored))
                             scope.launch { refreshData() }
                         },
                         onRestoreFromTrash = onRestoreActiveFromTrash,
@@ -1015,6 +1044,23 @@ private fun RunNoteApp(
             ShareSyncSheet(
                 syncEngine = syncEngine,
                 noteToShare = shareTargetNote,
+                initialInboxCount = inboxCount,
+                onOpenReceivedNote = { noteId ->
+                    showShareSheet = false
+                    scope.launch {
+                        saveCoordinator.awaitIdle()
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { vault.getNote(noteId) }
+                        }
+                        res.onSuccess { full ->
+                            latestEditedNotes[full.id] = full
+                            editorMountToken++
+                            route = AppRoute.Editor(full)
+                        }
+                        refreshData()
+                        refreshInboxBadge()
+                    }
+                },
                 onNotesChanged = {
                     scope.launch {
                         saveCoordinator.awaitIdle()
