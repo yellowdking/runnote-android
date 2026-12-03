@@ -727,10 +727,18 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                 } catch (_: Exception) {
                     null
                 }
-                val wireCode = obj?.get("error")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val errEl = obj?.get("error")
+                val errObj = errEl as? JsonObject
+                val wireCode = (errEl as? JsonPrimitive)?.contentOrNull
+                    ?: (errObj?.get("code") as? JsonPrimitive)?.contentOrNull
+                    .orEmpty()
                 if (wireCode.isNotEmpty()) {
-                    val msg = obj?.get("message")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val retryable = obj?.get("retryable")?.jsonPrimitive?.booleanOrNull ?: false
+                    val msg = (obj?.get("message") as? JsonPrimitive)?.contentOrNull
+                        ?: (errObj?.get("message") as? JsonPrimitive)?.contentOrNull
+                        .orEmpty()
+                    val retryable = (obj?.get("retryable") as? JsonPrimitive)?.booleanOrNull
+                        ?: (errObj?.get("retryable") as? JsonPrimitive)?.booleanOrNull
+                        ?: false
                     val details = LinkedHashMap<String, JsonElement>()
                     for ((k, v) in obj.orEmpty()) {
                         if (k == "error" || k == "message" || k == "retryable") continue
