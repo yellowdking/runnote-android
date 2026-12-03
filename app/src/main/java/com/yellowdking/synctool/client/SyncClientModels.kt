@@ -174,6 +174,7 @@ data class PairOptions(
     val ttlSec: Int = 300,
     val onOfferReady: (suspend (OfferReadyInfo) -> Unit)? = null,
     val onSASInput: (suspend () -> String)? = null,
+    val onSASRetry: ((attemptsRemaining: Int) -> Unit)? = null,
     val onSASDisplay: ((sas: String) -> Unit)? = null,
     /**
      * Mandatory on Responder when mode == 2 (commit_sas_x25519).
@@ -198,6 +199,7 @@ data class ReceiveOptions(
      * Fails closed (`closeRoom(..., "verify_failed")` + `ERR_SAS_MISMATCH`) if null or returns false.
      */
     val onSASConfirm: (suspend (sas: String) -> Boolean)? = null,
+    val onManifestReady: ((Manifest) -> Unit)? = null,
     val onProgress: ((TransferEvent) -> Unit)? = null,
     val appId: String? = null,
     val autoAck: Boolean = true,
