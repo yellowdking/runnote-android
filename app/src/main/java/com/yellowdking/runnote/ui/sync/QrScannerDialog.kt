@@ -1,9 +1,15 @@
 package com.yellowdking.runnote.ui.sync
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -57,7 +63,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.yellowdking.runnote.sync.RelayConfig
 import androidx.compose.ui.window.Dialog
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -89,10 +98,26 @@ fun QrScannerDialog(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permanentlyDenied by remember { mutableStateOf(false) }
     val delivered = remember { AtomicBoolean(false) }
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var scanError by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val grantedNow = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                hasPermission = grantedNow
+                if (grantedNow) {
+                    permanentlyDenied = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
@@ -115,6 +140,13 @@ fun QrScannerDialog(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasPermission = granted
+        if (!granted) {
+            val activity = context.findActivity()
+            permanentlyDenied = activity != null &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
+        } else {
+            permanentlyDenied = false
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -143,10 +175,13 @@ fun QrScannerDialog(
 
                 if (hasPermission) {
                     val executor = remember { Executors.newSingleThreadExecutor() }
+                    val disposed = remember { AtomicBoolean(false) }
                     DisposableEffect(Unit) {
                         onDispose {
-                            cameraProviderRef?.unbindAll()
-                            executor.shutdown()
+                            disposed.set(true)
+                            runCatching { cameraProviderRef?.unbindAll() }
+                            cameraProviderRef = null
+                            executor.shutdownNow()
                         }
                     }
 
@@ -163,7 +198,10 @@ fun QrScannerDialog(
                                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                                 cameraProviderFuture.addListener(
                                     {
-                                        val cameraProvider = cameraProviderFuture.get()
+                                        if (disposed.get()) return@addListener
+                                        val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull()
+                                            ?: return@addListener
+                                        if (disposed.get()) return@addListener
                                         cameraProviderRef = cameraProvider
                                         val preview = Preview.Builder().build().also {
                                             it.surfaceProvider = previewView.surfaceProvider
@@ -174,21 +212,29 @@ fun QrScannerDialog(
                                             .build()
                                             .also { imageAnalysis ->
                                                 imageAnalysis.setAnalyzer(executor) { imageProxy ->
+                                                    if (disposed.get()) {
+                                                        imageProxy.close()
+                                                        return@setAnalyzer
+                                                    }
                                                     val decoded = decodeQrFromProxy(imageProxy, reader)
                                                     imageProxy.close()
-                                                    if (decoded != null && delivered.compareAndSet(false, true)) {
-                                                        previewView.post { onScanned(decoded) }
+                                                    if (!disposed.get() && decoded != null && delivered.compareAndSet(false, true)) {
+                                                        previewView.post {
+                                                            if (!disposed.get()) onScanned(decoded)
+                                                        }
                                                     }
                                                 }
                                             }
                                         runCatching {
                                             cameraProvider.unbindAll()
-                                            cameraProvider.bindToLifecycle(
-                                                lifecycleOwner,
-                                                CameraSelector.DEFAULT_BACK_CAMERA,
-                                                preview,
-                                                analysis,
-                                            )
+                                            if (!disposed.get()) {
+                                                cameraProvider.bindToLifecycle(
+                                                    lifecycleOwner,
+                                                    CameraSelector.DEFAULT_BACK_CAMERA,
+                                                    preview,
+                                                    analysis,
+                                                )
+                                            }
                                         }
                                     },
                                     ContextCompat.getMainExecutor(ctx),
@@ -199,19 +245,31 @@ fun QrScannerDialog(
                     }
                 } else {
                     Text(
-                        text = "需要相机权限以扫描二维码",
+                        text = if (permanentlyDenied) "相机权限已拒绝，请在系统设置中开启" else "需要相机权限以扫描二维码",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textSecondary,
                     )
                     Button(
-                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                        onClick = {
+                            if (permanentlyDenied) {
+                                runCatching {
+                                    val intent = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null),
+                                    )
+                                    context.startActivity(intent)
+                                }
+                            } else {
+                                permissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accent,
                             contentColor = colors.onAccent,
                         ),
                     ) {
-                        Text("授予权限")
+                        Text(if (permanentlyDenied) "打开系统设置" else "授予权限")
                     }
                 }
 
@@ -342,22 +400,26 @@ private fun rotateYPlane(data: ByteArray, w: Int, h: Int, degrees: Int): Triple<
     }
 }
 
-private fun decodeQrFromGalleryUri(context: android.content.Context, uri: android.net.Uri): String? {
+private fun decodeQrFromGalleryUri(context: Context, uri: Uri): String? {
     return try {
-        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
         var inSample = 1
         val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
         while (maxDim / inSample > 1600) {
             inSample *= 2
         }
-        val bmp = BitmapFactory.decodeByteArray(
-            raw,
-            0,
-            raw.size,
-            BitmapFactory.Options().apply { inSampleSize = inSample },
-        ) ?: return null
+        val bmp = context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(
+                it,
+                null,
+                BitmapFactory.Options().apply { inSampleSize = inSample },
+            )
+        } ?: return null
         val w = bmp.width
         val h = bmp.height
         val pixels = IntArray(w * h)
@@ -373,6 +435,12 @@ private fun decodeQrFromGalleryUri(context: android.content.Context, uri: androi
     } catch (_: Throwable) {
         null
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 @Composable
@@ -487,7 +555,7 @@ fun RelayDeployGuideCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "自建中转部署命令（Docker，放行 TCP 54843）",
+                    text = "自建中继",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary,
                     modifier = Modifier.weight(1f),
