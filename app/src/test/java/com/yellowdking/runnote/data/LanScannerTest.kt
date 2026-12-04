@@ -119,7 +119,7 @@ class LanScannerTest {
 
     @Test
     fun probeDevicesDetectsOpenPortLatencyAndInvalidOffline() = runTest {
-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { srv ->
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { srv ->
             val single = LanScanner.probeSingleIp("127.0.0.1", boundNetwork = null, ports = listOf(srv.localPort))
             assertTrue(single.online)
             assertEquals(listOf(srv.localPort), single.openPorts)
