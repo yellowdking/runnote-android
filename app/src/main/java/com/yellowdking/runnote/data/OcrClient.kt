@@ -1,10 +1,16 @@
 package com.yellowdking.runnote.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -212,6 +218,7 @@ object OcrClient {
         sessionCache.clear()
         clockOffsetsSec.clear()
         capabilitiesCache.clear()
+        handshakeMutexes.clear()
         monoTimeSecProvider = { System.nanoTime() / 1_000_000_000.0 }
         wallTimeSecProvider = { System.currentTimeMillis() / 1_000.0 }
     }
@@ -406,19 +413,50 @@ object OcrClient {
         }
     }
 
+    private const val MIN_VALID_SERVER_TIME_SEC: Double = 1_577_836_800.0 // 2020-01-01T00:00:00Z
+    private const val MAX_VALID_SERVER_TIME_SEC: Double = 4_102_444_800.0 // 2100-01-01T00:00:00Z
+    private const val MAX_CLOCK_OFFSET_ABS_SEC: Double = 86_400.0
+
+    private fun isPlausibleServerTime(ts: Double?): Boolean =
+        ts != null && ts.isFinite() && ts in MIN_VALID_SERVER_TIME_SEC..MAX_VALID_SERVER_TIME_SEC
+
     private fun extractServerTimeSec(bodyBytes: ByteArray, resp: okhttp3.Response): Double? {
         if (bodyBytes.isNotEmpty()) {
             val fromBody = runCatching {
                 val obj = RunNoteJson.parseToJsonElement(bodyBytes.toString(Charsets.UTF_8)) as? JsonObject
                 (obj?.get("server_time") as? JsonPrimitive)?.doubleOrNull
             }.getOrNull()
-            if (fromBody != null && fromBody.isFinite() && fromBody > 0.0) {
+            if (isPlausibleServerTime(fromBody)) {
                 return fromBody
             }
         }
         val fromHdr = resp.header("X-OCR-Server-Time")?.trim()?.toDoubleOrNull()
-        return fromHdr?.takeIf { it.isFinite() && it > 0.0 }
+        return fromHdr?.takeIf(::isPlausibleServerTime)
     }
+
+    private suspend fun okhttp3.Call.executeCancellable(): okhttp3.Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { cancel() }
+            }
+            enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) {
+                    if (cont.isCancelled) return
+                    cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    if (!cont.isActive) {
+                        runCatching { response.close() }
+                        return
+                    }
+                    cont.resume(response)
+                    if (cont.isCancelled) {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
 
     private fun readUpToCap(resp: okhttp3.Response, capBytes: Int): ByteArray {
         val body = resp.body ?: return ByteArray(0)
@@ -464,7 +502,7 @@ object OcrClient {
         return readStreamWithLimit(body.byteStream(), maxBytes, body.contentLength())
     }
 
-    private fun performHandshake(
+    private suspend fun performHandshake(
         client: OkHttpClient,
         baseUrl: String,
         clockOffsetOverride: Double? = null,
@@ -483,7 +521,7 @@ object OcrClient {
             .header("X-OCR-Proof", proof)
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        client.newCall(req).executeCancellable().use { resp ->
             if (resp.code in 300..399) {
                 throw HttpStatusException(resp.code)
             }
@@ -618,7 +656,7 @@ object OcrClient {
 
             var retryAuthNow = false
             var retryWaitMs: Long? = null
-            val result = safeClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val result = safeClient.newCall(reqBuilder.build()).executeCancellable().use { resp ->
                 if (resp.code in 300..399) {
                     throw HttpStatusException(resp.code)
                 }
@@ -729,12 +767,14 @@ object OcrClient {
             if (e.code == 404) {
                 try {
                     val req = Request.Builder().url("${ep.baseUrl}/health").get().header("User-Agent", USER_AGENT).build()
-                    noRedirectClient(httpClient).newCall(req).execute().use { resp ->
+                    noRedirectClient(httpClient).newCall(req).executeCancellable().use { resp ->
                         if (resp.isSuccessful) {
                             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
                             return@withContext OcrPingResult(ok = true, latencyMs = ms, statusText = "已连通 ${ms}ms")
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Exception) {
                 }
             }
@@ -783,6 +823,8 @@ object OcrClient {
             val ttl = if (caps.isNotEmpty()) CAPABILITIES_TTL_MS else EMPTY_CAPABILITIES_TTL_MS
             capabilitiesCache[ep.baseUrl] = CachedCapabilities(caps = caps, expiresAtMs = nowMs + ttl)
             caps
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             emptySet()
         }
@@ -861,6 +903,7 @@ object OcrClient {
 
         try {
             for (batch in batches) {
+                currentCoroutineContext().ensureActive()
                 if (isCancelled?.invoke() == true) {
                     return@withContext MultiZoneRecognizeResult(ok = false, error = "已取消", code = "CANCELLED")
                 }
@@ -961,6 +1004,7 @@ object OcrClient {
             onProgress?.invoke(0, selectedPages.size)
             try {
                 for ((idx, pageNum) in selectedPages.withIndex()) {
+                    currentCoroutineContext().ensureActive()
                     if (isCancelled?.invoke() == true) {
                         return@withContext MultiZoneRecognizeResult(ok = false, error = "已取消", code = "CANCELLED")
                     }
@@ -1008,6 +1052,7 @@ object OcrClient {
         val pieces = ArrayList<PageZonePiece>(selectedPages.size)
         onProgress?.invoke(0, selectedPages.size)
         for ((idx, pageNum) in selectedPages.withIndex()) {
+            currentCoroutineContext().ensureActive()
             if (isCancelled?.invoke() == true) {
                 return@withContext MultiZoneRecognizeResult(ok = false, error = "已取消", code = "CANCELLED")
             }
