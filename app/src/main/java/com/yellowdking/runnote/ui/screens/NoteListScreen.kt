@@ -79,7 +79,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -125,8 +127,8 @@ fun NoteListScreen(
     onSelectSortOrder: (String) -> Unit = {},
     onToggleFavoriteOnly: () -> Unit,
     onToggleTrashedOnly: () -> Unit,
-    onAddNotebook: (name: String, color: String) -> Unit = { _, _ -> },
-    onRenameNotebook: (id: String, name: String, color: String) -> Unit = { _, _, _ -> },
+    onAddNotebook: suspend (name: String, color: String) -> Boolean = { _, _ -> true },
+    onRenameNotebook: suspend (id: String, name: String, color: String) -> Boolean = { _, _, _ -> true },
     onDeleteNotebook: (id: String) -> Unit = {},
     onMoveNoteOrder: (noteId: String, direction: Int) -> Unit = { _, _ -> },
     onOpenNote: (NoteSummary) -> Unit,
@@ -173,7 +175,7 @@ fun NoteListScreen(
                 },
                 actions = {
                     Box {
-                        IconButton(onClick = { showSortMenu = true }) {
+                        IconButton(onClick = { showSortMenu = true }, enabled = !openingNote) {
                             Icon(
                                 imageVector = Icons.Rounded.SwapVert,
                                 contentDescription = "排序",
@@ -216,7 +218,7 @@ fun NoteListScreen(
                         }
                     }
 
-                    IconButton(onClick = onOpenSync) {
+                    IconButton(onClick = onOpenSync, enabled = !openingNote) {
                         Box {
                             Icon(
                                 imageVector = Icons.Rounded.Sync,
@@ -242,7 +244,7 @@ fun NoteListScreen(
                             }
                         }
                     }
-                    IconButton(onClick = onOpenSettings) {
+                    IconButton(onClick = onOpenSettings, enabled = !openingNote) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
                             contentDescription = "设置",
@@ -255,7 +257,7 @@ fun NoteListScreen(
         floatingActionButton = {
             if (!trashedOnly) {
                 FloatingActionButton(
-                    onClick = { showCreateSheet = true },
+                    onClick = { if (!openingNote) showCreateSheet = true },
                     containerColor = colors.accent,
                     contentColor = colors.onAccent,
                     shape = RoundedCornerShape(RunNoteRadii.card),
@@ -778,16 +780,18 @@ fun NoteListScreen(
 @Composable
 private fun NotebookManageSheet(
     notebooks: List<Notebook>,
-    onAddNotebook: (String, String) -> Unit,
-    onRenameNotebook: (String, String, String) -> Unit,
+    onAddNotebook: suspend (String, String) -> Boolean,
+    onRenameNotebook: suspend (String, String, String) -> Boolean,
     onDeleteNotebook: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
     var newName by remember { mutableStateOf("") }
     var newColor by remember { mutableStateOf(MorandiPalette[1].hex(colors.isDark)) }
     var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
     var pendingDelete by remember { mutableStateOf<Notebook?>(null) }
+    var busy by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -877,12 +881,18 @@ private fun NotebookManageSheet(
             Button(
                 onClick = {
                     val clean = newName.trim()
-                    if (clean.isNotEmpty()) {
-                        onAddNotebook(clean, newColor)
-                        newName = ""
+                    if (clean.isNotEmpty() && !busy) {
+                        scope.launch {
+                            busy = true
+                            val ok = onAddNotebook(clean, newColor)
+                            busy = false
+                            if (ok) {
+                                newName = ""
+                            }
+                        }
                     }
                 },
-                enabled = newName.isNotBlank(),
+                enabled = !busy && newName.isNotBlank(),
                 shape = RoundedCornerShape(RunNoteRadii.pill),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accent,
@@ -920,13 +930,19 @@ private fun NotebookManageSheet(
             },
             confirmButton = {
                 TextButton(
-                    enabled = editName.isNotBlank(),
+                    enabled = !busy && editName.isNotBlank(),
                     onClick = {
                         val clean = editName.trim()
-                        if (clean.isNotEmpty()) {
-                            onRenameNotebook(target.id, clean, editColor)
+                        if (clean.isNotEmpty() && !busy) {
+                            scope.launch {
+                                busy = true
+                                val ok = onRenameNotebook(target.id, clean, editColor)
+                                busy = false
+                                if (ok) {
+                                    editingNotebook = null
+                                }
+                            }
                         }
-                        editingNotebook = null
                     },
                 ) {
                     Text("保存", color = colors.accent)
