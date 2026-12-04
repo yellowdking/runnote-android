@@ -1400,3 +1400,115 @@ fun buildSeedNotes(): List<Note> {
         ),
     )
 }
+
+private val INLINE_ASSET_MD_BLOCK_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
+
+sealed interface NoteBodyBlock {
+    data class Text(val text: String) : NoteBodyBlock
+    data class Image(val assetId: String, val alt: String = "图片") : NoteBodyBlock
+}
+
+/**
+ * Splits note Markdown into alternating [NoteBodyBlock.Text] and [NoteBodyBlock.Image] blocks
+ * so editors render inline visual image cards with zero raw `![图片](asset://...)` syntax exposed,
+ * while guaranteeing a [NoteBodyBlock.Text] slot before, between, and after every image.
+ */
+fun parseNoteBodyBlocks(
+    markdown: String,
+    knownAssetIds: List<String> = emptyList(),
+): List<NoteBodyBlock> {
+    val norm = markdown.replace("\r\n", "\n").replace('\r', '\n')
+    val matches = INLINE_ASSET_MD_BLOCK_REGEX.findAll(norm).toList()
+    val referencedIds = HashSet<String>(matches.size)
+    val out = ArrayList<NoteBodyBlock>(matches.size * 2 + 3)
+
+    if (matches.isEmpty()) {
+        val extras = knownAssetIds
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (extras.isEmpty()) {
+            out.add(NoteBodyBlock.Text(norm))
+            return out
+        }
+        val cleanLead = if (norm.endsWith("\n")) norm.dropLast(1) else norm
+        out.add(NoteBodyBlock.Text(cleanLead))
+        for (aid in extras) {
+            out.add(NoteBodyBlock.Image(assetId = aid, alt = "图片"))
+            out.add(NoteBodyBlock.Text(""))
+        }
+        return out
+    }
+
+    var cursor = 0
+    for ((idx, m) in matches.withIndex()) {
+        var rawSlice = norm.substring(cursor, m.range.first)
+        if (idx > 0 && rawSlice.startsWith("\n")) {
+            rawSlice = rawSlice.substring(1)
+        }
+        if (rawSlice.endsWith("\n")) {
+            rawSlice = rawSlice.dropLast(1)
+        }
+        out.add(NoteBodyBlock.Text(rawSlice))
+
+        val alt = m.groupValues[1].ifBlank { "图片" }
+        val aid = m.groupValues[2].trim().lowercase()
+        referencedIds.add(aid)
+        out.add(NoteBodyBlock.Image(assetId = aid, alt = alt))
+        cursor = m.range.last + 1
+    }
+
+    var tail = norm.substring(cursor)
+    if (tail.startsWith("\n")) {
+        tail = tail.substring(1)
+    }
+    out.add(NoteBodyBlock.Text(tail))
+
+    for (rawKnown in knownAssetIds) {
+        val aid = rawKnown.trim().lowercase()
+        if (aid.isNotEmpty() && referencedIds.add(aid)) {
+            out.add(NoteBodyBlock.Image(assetId = aid, alt = "图片"))
+            out.add(NoteBodyBlock.Text(""))
+        }
+    }
+    return out
+}
+
+fun serializeNoteBodyBlocks(blocks: List<NoteBodyBlock>): String {
+    if (blocks.isEmpty()) return ""
+    val hasImage = blocks.any { it is NoteBodyBlock.Image }
+    if (!hasImage) {
+        return blocks.filterIsInstance<NoteBodyBlock.Text>().joinToString("\n") { it.text }
+    }
+    val parts = ArrayList<String>(blocks.size)
+    for (b in blocks) {
+        when (b) {
+            is NoteBodyBlock.Text -> {
+                if (b.text.isNotEmpty()) {
+                    parts.add(b.text)
+                }
+            }
+            is NoteBodyBlock.Image -> {
+                val cleanAid = b.assetId.trim().lowercase()
+                if (cleanAid.isNotEmpty()) {
+                    val alt = b.alt.ifBlank { "图片" }
+                    parts.add("![$alt](asset://$cleanAid)")
+                }
+            }
+        }
+    }
+    return parts.joinToString("\n")
+}
+
+fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
+    var total = 0
+    for (b in blocks) {
+        if (b is NoteBodyBlock.Text) {
+            for (ch in b.text) {
+                if (!ch.isWhitespace()) total++
+            }
+        }
+    }
+    return total
+}
+
