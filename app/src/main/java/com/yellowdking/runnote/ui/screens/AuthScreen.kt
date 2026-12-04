@@ -72,12 +72,13 @@ fun AuthScreen(
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
+    var dismissedExternalError by remember(errorMessage) { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
 
     val isCorrupt = status.corrupt
     val isFirstSetup = !status.exists && !isCorrupt
     val canUnlockWithPassword = !isFirstSetup && (!isCorrupt || status.authMode == "password")
-    val displayError = localError ?: errorMessage
+    val displayError = localError ?: errorMessage?.takeUnless { dismissedExternalError }
 
     val restoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -91,6 +92,7 @@ fun AuthScreen(
     fun submit() {
         if (busy || !isFirstSetup && !canUnlockWithPassword) return
         localError = null
+        dismissedExternalError = false
         if (isFirstSetup) {
             if (password.length < 4) {
                 localError = "密码至少 4 位"
@@ -188,6 +190,7 @@ fun AuthScreen(
                         onValueChange = {
                             password = it
                             localError = null
+                            dismissedExternalError = true
                         },
                         enabled = !busy,
                         placeholder = {
@@ -225,6 +228,7 @@ fun AuthScreen(
                             onValueChange = {
                                 confirmPassword = it
                                 localError = null
+                                dismissedExternalError = true
                             },
                             enabled = !busy,
                             placeholder = {
