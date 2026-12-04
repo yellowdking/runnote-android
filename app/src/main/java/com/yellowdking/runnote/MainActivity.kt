@@ -4,6 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -19,10 +22,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,9 +40,11 @@ import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.SearchResult
 import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.data.exportNoteAsMarkdown
 import com.yellowdking.runnote.data.makeNoteSummary
 import com.yellowdking.runnote.data.markdownToHtml
+import com.yellowdking.runnote.data.purgeTemporaryExportCache
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.editors.EditorChromeHost
 import com.yellowdking.runnote.ui.editors.MindMapViewer
@@ -108,16 +115,25 @@ class MainActivity : ComponentActivity() {
     private var backgroundAtElapsedMs: Long = 0L
     private var idleLockPending by mutableStateOf(false)
     private var vaultLockedByIdle by mutableStateOf(false)
+    private var isPrivacyShieldVisible by mutableStateOf(false)
     private var lockTrigger by mutableIntStateOf(0)
     private var foregroundTrigger by mutableIntStateOf(0)
+    private var lastUserInteractionElapsedMs by mutableLongStateOf(0L)
+    @Volatile private var isPasswordModeActive: Boolean = false
+    @Volatile private var isPasswordUnlocked: Boolean = false
+    @Volatile private var idleLockMinutes: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
         vault = VaultManager(File(filesDir, "RunNoteConfig"))
         val tempDir = File(cacheDir, "synctool_tmp").apply { mkdirs() }
         syncEngine = SyncEngine(vault, tempDir)
+        saveCoordinator.scope.launch(Dispatchers.IO) {
+            runCatching { purgeTemporaryExportCache(cacheDir, 15 * 60_000L) }
+        }
 
         setContent {
             RunNoteApp(
@@ -126,6 +142,18 @@ class MainActivity : ComponentActivity() {
                 saveCoordinator = saveCoordinator,
                 idleLockPending = idleLockPending,
                 vaultLockedByIdle = vaultLockedByIdle,
+                isPrivacyShieldVisible = isPrivacyShieldVisible,
+                lastUserInteractionElapsedMs = lastUserInteractionElapsedMs,
+                onUpdateSecurityState = { passwordMode, unlocked, idleMin, shareSheetOpen ->
+                    isPasswordModeActive = passwordMode
+                    isPasswordUnlocked = passwordMode && unlocked
+                    idleLockMinutes = idleMin
+                    if (passwordMode || shareSheetOpen || isPrivacyShieldVisible) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                },
                 onConsumeIdleLock = { vaultLockedByIdle = false },
                 lockTrigger = lockTrigger,
                 foregroundTrigger = foregroundTrigger,
@@ -133,43 +161,62 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+        lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onStop() {
         super.onStop()
         backgroundAtElapsedMs = SystemClock.elapsedRealtime()
+        if (isPasswordUnlocked) {
+            isPrivacyShieldVisible = true
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     override fun onStart() {
         super.onStart()
+        lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
         if (idleLockPending) return
         val bg = backgroundAtElapsedMs
         backgroundAtElapsedMs = 0L
-        if (bg > 0L && ::vault.isInitialized) {
-            val status = runCatching { vault.status() }.getOrNull() ?: return
-            if (status.unlocked && status.authMode == "password") {
-                val idleMin = runCatching { vault.getConfig().idleLockMin }.getOrDefault(0)
-                if (idleMin > 0 && SystemClock.elapsedRealtime() - bg >= idleMin * 60_000L) {
-                    idleLockPending = true
-                    saveCoordinator.scope.launch(Dispatchers.Main) {
-                        try {
-                            saveCoordinator.awaitIdle()
-                            saveCoordinator.mutex.withLock {
-                                withContext(Dispatchers.IO) {
-                                    runCatching { syncEngine.lock() }
-                                    runCatching { vault.lock() }
-                                }
-                            }
-                        } finally {
-                            vaultLockedByIdle = true
-                            lockTrigger++
-                            idleLockPending = false
+        if (!::vault.isInitialized) {
+            isPrivacyShieldVisible = false
+            return
+        }
+        val curUnlocked = vault.isUnlocked
+        if (bg > 0L && curUnlocked && isPasswordUnlocked && idleLockMinutes > 0 &&
+            SystemClock.elapsedRealtime() - bg >= idleLockMinutes * 60_000L
+        ) {
+            idleLockPending = true
+            isPrivacyShieldVisible = false
+            saveCoordinator.scope.launch(Dispatchers.Main) {
+                try {
+                    saveCoordinator.awaitIdle()
+                    saveCoordinator.mutex.withLock {
+                        withContext(Dispatchers.IO) {
+                            runCatching { syncEngine.lock() }
+                            runCatching { vault.lock() }
+                            runCatching { purgeTemporaryExportCache(cacheDir, 0L) }
                         }
                     }
-                    return
+                } finally {
+                    vaultLockedByIdle = true
+                    lockTrigger++
+                    idleLockPending = false
                 }
             }
-            if (status.unlocked) {
-                foregroundTrigger++
-            }
+            return
+        }
+        isPrivacyShieldVisible = false
+        if (bg > 0L && curUnlocked) {
+            foregroundTrigger++
         }
     }
 
@@ -192,6 +239,9 @@ private fun RunNoteApp(
     saveCoordinator: SaveCoordinator,
     idleLockPending: Boolean,
     vaultLockedByIdle: Boolean,
+    isPrivacyShieldVisible: Boolean,
+    lastUserInteractionElapsedMs: Long,
+    onUpdateSecurityState: (passwordMode: Boolean, unlocked: Boolean, idleMin: Int, shareSheetOpen: Boolean) -> Unit,
     onConsumeIdleLock: () -> Unit,
     lockTrigger: Int,
     foregroundTrigger: Int,
@@ -202,12 +252,14 @@ private fun RunNoteApp(
     val latestEditedNotes = remember { mutableStateMapOf<String, Note>() }
     val autoPushJobs = remember { HashMap<String, Job>() }
 
-    var vaultStatus by remember { mutableStateOf(vault.status()) }
+    var vaultStatus by remember { mutableStateOf(VaultStatus()) }
     var initializing by remember { mutableStateOf(true) }
     var config by remember { mutableStateOf(AppConfig()) }
     var authError by remember { mutableStateOf<String?>(null) }
     var authBusy by remember { mutableStateOf(false) }
 
+    var savedRouteKind by rememberSaveable { mutableStateOf("list") }
+    var savedNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var route by remember { mutableStateOf<AppRoute>(AppRoute.List) }
     var editorMountToken by remember { mutableIntStateOf(0) }
     var openingNote by remember { mutableStateOf(false) }
@@ -215,18 +267,49 @@ private fun RunNoteApp(
     var notes by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var searchResults by remember { mutableStateOf<List<SearchResult>?>(null) }
 
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedType by remember { mutableStateOf<String?>(null) }
-    var selectedNotebookId by remember { mutableStateOf<String?>(null) }
-    var selectedTag by remember { mutableStateOf<String?>(null) }
-    var sortOrder by remember { mutableStateOf("default") }
-    var favoriteOnly by remember { mutableStateOf(false) }
-    var trashedOnly by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedType by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedNotebookId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTag by rememberSaveable { mutableStateOf<String?>(null) }
+    var sortOrder by rememberSaveable { mutableStateOf("default") }
+    var favoriteOnly by rememberSaveable { mutableStateOf(false) }
+    var trashedOnly by rememberSaveable { mutableStateOf(false) }
 
     var inboxCount by remember { mutableIntStateOf(0) }
-    var showShareSheet by remember { mutableStateOf(false) }
+    var showShareSheet by rememberSaveable { mutableStateOf(false) }
+    var shareTargetNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var shareTargetNote by remember { mutableStateOf<NoteSummary?>(null) }
     var lastMaintenanceElapsedMs by remember { mutableStateOf(0L) }
+
+    fun navigateTo(next: AppRoute) {
+        route = next
+        when (next) {
+            is AppRoute.List -> {
+                savedRouteKind = "list"
+                savedNoteId = null
+            }
+            is AppRoute.Editor -> {
+                savedRouteKind = "editor"
+                savedNoteId = next.note.id
+            }
+            is AppRoute.Settings -> {
+                savedRouteKind = "settings"
+                savedNoteId = null
+            }
+        }
+    }
+
+    fun openShareSheetFor(target: NoteSummary?) {
+        shareTargetNote = target
+        shareTargetNoteId = target?.id
+        showShareSheet = true
+    }
+
+    fun closeShareSheet() {
+        showShareSheet = false
+        shareTargetNote = null
+        shareTargetNoteId = null
+    }
 
     fun showError(msg: String) {
         scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -240,8 +323,7 @@ private fun RunNoteApp(
     fun clearSessionUiState() {
         cancelAllAutoPush()
         editorMountToken++
-        showShareSheet = false
-        shareTargetNote = null
+        closeShareSheet()
         latestEditedNotes.clear()
         openingNote = false
         notes = emptyList()
@@ -254,7 +336,7 @@ private fun RunNoteApp(
         sortOrder = "default"
         favoriteOnly = false
         trashedOnly = false
-        route = AppRoute.List
+        navigateTo(AppRoute.List)
     }
 
     suspend fun refreshData() {
@@ -414,8 +496,9 @@ private fun RunNoteApp(
             authError = null
             cancelAllAutoPush()
             saveCoordinator.awaitIdle()
-            runCatching { syncEngine.lock() }
             val res = withContext(Dispatchers.IO) {
+                runCatching { syncEngine.lock() }
+                runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
                 runCatching {
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         vault.restoreBackup(input)
@@ -429,9 +512,54 @@ private fun RunNoteApp(
                 if (!restored.needsUnlock) {
                     refreshData()
                     refreshInboxBadge()
+                    showError("已恢复备份")
                 }
             }.onFailure { err ->
-                authError = err.message ?: "恢复失败"
+                val msg = err.message ?: "恢复失败"
+                if (vaultStatus.unlocked) {
+                    showError(msg)
+                } else {
+                    authError = msg
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(vaultStatus.exists, vaultStatus.authMode, vaultStatus.unlocked, config.idleLockMin, showShareSheet) {
+        onUpdateSecurityState(
+            vaultStatus.exists && vaultStatus.authMode == "password",
+            vaultStatus.unlocked,
+            config.idleLockMin,
+            showShareSheet,
+        )
+    }
+
+    LaunchedEffect(idleLockPending) {
+        if (idleLockPending) {
+            cancelAllAutoPush()
+        }
+    }
+
+    LaunchedEffect(vaultStatus.unlocked, vaultStatus.authMode, config.idleLockMin, lastUserInteractionElapsedMs) {
+        if (vaultStatus.unlocked && vaultStatus.authMode == "password" && config.idleLockMin > 0) {
+            val idleMs = config.idleLockMin * 60_000L
+            val elapsed = SystemClock.elapsedRealtime() - lastUserInteractionElapsedMs
+            if (elapsed < idleMs) {
+                delay(idleMs - elapsed)
+            }
+            if (SystemClock.elapsedRealtime() - lastUserInteractionElapsedMs >= idleMs && vaultStatus.unlocked) {
+                cancelAllAutoPush()
+                saveCoordinator.awaitIdle()
+                val nextStatus = saveCoordinator.mutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        runCatching { syncEngine.lock() }
+                        runCatching { vault.lock() }
+                        runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
+                        runCatching { vault.status() }.getOrDefault(vaultStatus.copy(unlocked = false))
+                    }
+                }
+                vaultStatus = nextStatus
+                clearSessionUiState()
             }
         }
     }
@@ -449,12 +577,43 @@ private fun RunNoteApp(
         vaultStatus = st
         if (!st.unlocked) {
             clearSessionUiState()
-            runCatching { syncEngine.lock() }
+            withContext(Dispatchers.IO) {
+                runCatching { syncEngine.lock() }
+                runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
+            }
         } else {
             lastMaintenanceElapsedMs = SystemClock.elapsedRealtime()
             withContext(Dispatchers.IO) { runCatching { syncEngine.pruneInactiveDevices() } }
             refreshData()
             refreshInboxBadge()
+            if (route is AppRoute.List) {
+                when {
+                    savedRouteKind == "settings" -> navigateTo(AppRoute.Settings)
+                    savedRouteKind == "editor" && !savedNoteId.isNullOrBlank() -> {
+                        val restoredNote = withContext(Dispatchers.IO) {
+                            runCatching { vault.getNote(savedNoteId!!) }.getOrNull()
+                        }
+                        if (restoredNote != null) {
+                            latestEditedNotes[restoredNote.id] = restoredNote
+                            editorMountToken++
+                            navigateTo(AppRoute.Editor(restoredNote))
+                        } else {
+                            navigateTo(AppRoute.List)
+                        }
+                    }
+                }
+            }
+            if (showShareSheet && shareTargetNote == null && !shareTargetNoteId.isNullOrBlank()) {
+                val restoredShare = notes.firstOrNull { it.id == shareTargetNoteId }
+                    ?: withContext(Dispatchers.IO) {
+                        runCatching { makeNoteSummary(vault.getNote(shareTargetNoteId!!)) }.getOrNull()
+                    }
+                if (restoredShare != null) {
+                    shareTargetNote = restoredShare
+                } else {
+                    closeShareSheet()
+                }
+            }
         }
         onConsumeIdleLock()
         initializing = false
@@ -497,7 +656,7 @@ private fun RunNoteApp(
                         }
                         if (!stillExists) {
                             latestEditedNotes.remove(cur.note.id)
-                            route = AppRoute.List
+                            navigateTo(AppRoute.List)
                         }
                     }
                     refreshData()
@@ -518,23 +677,21 @@ private fun RunNoteApp(
     }
 
     RunNoteTheme(themeMode = config.theme) {
-        if ((initializing && !vaultStatus.unlocked) || idleLockPending || vaultLockedByIdle) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(RunNoteTheme.colors.bgApp),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator(
-                    color = RunNoteTheme.colors.accent,
-                    strokeWidth = 2.5.dp,
-                    modifier = Modifier.size(28.dp),
-                )
-            }
-            return@RunNoteTheme
-        }
-
-        if (!vaultStatus.unlocked) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if ((initializing && !vaultStatus.unlocked) || idleLockPending || vaultLockedByIdle) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(RunNoteTheme.colors.bgApp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        color = RunNoteTheme.colors.accent,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
+            } else if (!vaultStatus.unlocked) {
             AuthScreen(
                 status = vaultStatus,
                 errorMessage = authError,
@@ -592,17 +749,18 @@ private fun RunNoteApp(
                 },
                 onRestoreBackup = { uri -> restoreFromBackupUri(uri) },
             )
-            return@RunNoteTheme
-        }
+            } else {
 
         BackHandler(enabled = route !is AppRoute.List) {
             val prevRoute = route
-            route = AppRoute.List
+            navigateTo(AppRoute.List)
             if (prevRoute is AppRoute.Editor) {
                 val closingId = prevRoute.note.id
                 scope.launch {
                     saveCoordinator.awaitIdle()
-                    latestEditedNotes.remove(closingId)
+                    if ((route as? AppRoute.Editor)?.note?.id != closingId) {
+                        latestEditedNotes.remove(closingId)
+                    }
                     refreshData()
                 }
             }
@@ -646,27 +804,45 @@ private fun RunNoteApp(
                         }
                     },
                     onAddNotebook = { name, color ->
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
+                        val res = saveCoordinator.mutex.withLock {
+                            withContext(Dispatchers.IO) {
                                 runCatching { vault.addNotebook(name, color) }
                             }
-                            res.onSuccess { refreshData() }
-                                .onFailure { showError(it.message ?: "创建笔记本失败") }
                         }
+                        res.fold(
+                            onSuccess = {
+                                refreshData()
+                                true
+                            },
+                            onFailure = {
+                                showError(it.message ?: "创建笔记本失败")
+                                false
+                            },
+                        )
                     },
                     onRenameNotebook = { id, name, color ->
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
+                        val res = saveCoordinator.mutex.withLock {
+                            withContext(Dispatchers.IO) {
                                 runCatching { vault.renameNotebook(id, name, color) }
                             }
-                            res.onSuccess { refreshData() }
-                                .onFailure { showError(it.message ?: "重命名失败") }
                         }
+                        res.fold(
+                            onSuccess = {
+                                refreshData()
+                                true
+                            },
+                            onFailure = {
+                                showError(it.message ?: "重命名失败")
+                                false
+                            },
+                        )
                     },
                     onDeleteNotebook = { id ->
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.deleteNotebook(id) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.deleteNotebook(id) }
+                                }
                             }
                             res.onSuccess {
                                 if (selectedNotebookId == id) selectedNotebookId = null
@@ -678,8 +854,10 @@ private fun RunNoteApp(
                     },
                     onMoveNoteOrder = { noteId, direction ->
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.moveNoteOrder(noteId, direction) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.moveNoteOrder(noteId, direction) }
+                                }
                             }
                             res.onSuccess { refreshData() }
                                 .onFailure { showError(it.message ?: "调整顺序失败") }
@@ -697,7 +875,7 @@ private fun RunNoteApp(
                             res.onSuccess { full ->
                                 latestEditedNotes[full.id] = full
                                 editorMountToken++
-                                route = AppRoute.Editor(full)
+                                navigateTo(AppRoute.Editor(full))
                             }.onFailure { err ->
                                 showError(err.message ?: "打开笔记失败")
                             }
@@ -708,30 +886,33 @@ private fun RunNoteApp(
                         scope.launch {
                             openingNote = true
                             val targetNb = if (selectedNotebookId == UNASSIGNED_NOTEBOOK_ID) null else selectedNotebookId
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.createNote(type = type, notebookId = targetNb) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.createNote(type = type, notebookId = targetNb) }
+                                }
                             }
                             openingNote = false
                             res.onSuccess { created ->
                                 latestEditedNotes[created.id] = created
                                 editorMountToken++
                                 refreshData()
-                                route = AppRoute.Editor(created)
+                                navigateTo(AppRoute.Editor(created))
                             }.onFailure { err ->
                                 showError(err.message ?: "新建笔记失败")
                             }
                         }
                     },
                     onShareNote = { summary ->
-                        shareTargetNote = summary
-                        showShareSheet = true
+                        openShareSheetFor(summary)
                     },
                     onTogglePin = { summary ->
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val note = vault.getNote(summary.id)
-                                    vault.saveNote(note.copy(pinned = !note.pinned), skipAutoHistory = true)
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val note = vault.getNote(summary.id)
+                                        vault.saveNote(note.copy(pinned = !note.pinned), skipAutoHistory = true)
+                                    }
                                 }
                             }
                             res.onSuccess { refreshData() }
@@ -740,10 +921,12 @@ private fun RunNoteApp(
                     },
                     onToggleFavorite = { summary ->
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val note = vault.getNote(summary.id)
-                                    vault.saveNote(note.copy(favorite = !note.favorite), skipAutoHistory = true)
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val note = vault.getNote(summary.id)
+                                        vault.saveNote(note.copy(favorite = !note.favorite), skipAutoHistory = true)
+                                    }
                                 }
                             }
                             res.onSuccess { refreshData() }
@@ -752,8 +935,10 @@ private fun RunNoteApp(
                     },
                     onDuplicateNote = { summary ->
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.duplicateNote(summary.id) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.duplicateNote(summary.id) }
+                                }
                             }
                             res.onSuccess { refreshData() }
                                 .onFailure { showError(it.message ?: "创建副本失败") }
@@ -762,8 +947,10 @@ private fun RunNoteApp(
                     onDeleteNote = { summary, permanent ->
                         autoPushJobs.remove(summary.id)?.cancel()
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.deleteNote(summary.id, permanent) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.deleteNote(summary.id, permanent) }
+                                }
                             }
                             res.onSuccess { refreshData() }
                                 .onFailure { showError(it.message ?: "删除失败") }
@@ -771,8 +958,10 @@ private fun RunNoteApp(
                     },
                     onRestoreNote = { summary ->
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.restoreNote(summary.id) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.restoreNote(summary.id) }
+                                }
                             }
                             res.onSuccess { refreshData() }
                                 .onFailure { showError(it.message ?: "恢复失败") }
@@ -780,8 +969,10 @@ private fun RunNoteApp(
                     },
                     onEmptyTrash = {
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.emptyTrash() }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.emptyTrash() }
+                                }
                             }
                             res.onSuccess { count ->
                                 refreshData()
@@ -792,11 +983,10 @@ private fun RunNoteApp(
                         }
                     },
                     onOpenSync = {
-                        shareTargetNote = null
-                        showShareSheet = true
+                        openShareSheetFor(null)
                     },
                     onOpenSettings = {
-                        route = AppRoute.Settings
+                        navigateTo(AppRoute.Settings)
                     },
                 )
             }
@@ -820,14 +1010,17 @@ private fun RunNoteApp(
                     val onDeleteActive: () -> Unit = {
                         val nid = activeNote.id
                         autoPushJobs.remove(nid)?.cancel()
+                        editorMountToken++
                         scope.launch {
                             saveCoordinator.awaitIdle()
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.deleteNote(nid, permanent = false) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.deleteNote(nid, permanent = false) }
+                                }
                             }
                             latestEditedNotes.remove(nid)
                             res.onSuccess {
-                                route = AppRoute.List
+                                navigateTo(AppRoute.List)
                                 refreshData()
                             }.onFailure {
                                 showError(it.message ?: "移入废纸篓失败")
@@ -839,16 +1032,18 @@ private fun RunNoteApp(
                         val nid = activeNote.id
                         scope.launch {
                             saveCoordinator.awaitIdle()
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    vault.restoreNote(nid)
-                                    vault.getNote(nid)
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.restoreNote(nid)
+                                        vault.getNote(nid)
+                                    }
                                 }
                             }
                             res.onSuccess { restored ->
                                 latestEditedNotes[nid] = restored
                                 editorMountToken++
-                                route = AppRoute.Editor(restored)
+                                navigateTo(AppRoute.Editor(restored))
                                 refreshData()
                             }.onFailure {
                                 showError(it.message ?: "恢复失败")
@@ -859,14 +1054,17 @@ private fun RunNoteApp(
                     val onPermanentDeleteActive: () -> Unit = {
                         val nid = activeNote.id
                         autoPushJobs.remove(nid)?.cancel()
+                        editorMountToken++
                         scope.launch {
                             saveCoordinator.awaitIdle()
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.deleteNote(nid, permanent = true) }
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.deleteNote(nid, permanent = true) }
+                                }
                             }
                             latestEditedNotes.remove(nid)
                             res.onSuccess {
-                                route = AppRoute.List
+                                navigateTo(AppRoute.List)
                                 refreshData()
                             }.onFailure {
                                 showError(it.message ?: "删除失败")
@@ -881,17 +1079,18 @@ private fun RunNoteApp(
                             val latest = latestEditedNotes[nid]
                                 ?: withContext(Dispatchers.IO) { runCatching { vault.getNote(nid) }.getOrNull() }
                                 ?: activeNote
-                            shareTargetNote = makeNoteSummary(latest)
-                            showShareSheet = true
+                            openShareSheetFor(makeNoteSummary(latest))
                         }
                     }
 
                     val onBackToList: () -> Unit = {
                         val nid = activeNote.id
-                        route = AppRoute.List
+                        navigateTo(AppRoute.List)
                         scope.launch {
                             saveCoordinator.awaitIdle()
-                            latestEditedNotes.remove(nid)
+                            if ((route as? AppRoute.Editor)?.note?.id != nid) {
+                                latestEditedNotes.remove(nid)
+                            }
                             refreshData()
                         }
                     }
@@ -903,7 +1102,7 @@ private fun RunNoteApp(
                         onNoteRestored = { restored ->
                             latestEditedNotes[restored.id] = restored
                             editorMountToken++
-                            route = AppRoute.Editor(restored)
+                            navigateTo(AppRoute.Editor(restored))
                             scheduleAutoPushIfNeeded(makeNoteSummary(restored))
                             scope.launch { refreshData() }
                         },
@@ -971,20 +1170,23 @@ private fun RunNoteApp(
                                 notebooks = config.notebooks,
                                 ocrConfig = config.ocr,
                                 vault = vault,
+                                backgroundScope = scope,
                                 onBack = onBackToList,
                                 onShare = onShareActive,
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
                                 onReplaceNoteAsset = { oldAssetId, newBytes, mime ->
                                     saveCoordinator.awaitIdle()
-                                    val replaced = withContext(Dispatchers.IO) {
-                                        vault.replaceNoteAsset(
-                                            noteId = activeNote.id,
-                                            oldAssetId = oldAssetId,
-                                            newBytes = newBytes,
-                                            mime = mime,
-                                            markOcrIndexed = true,
-                                        )
+                                    val replaced = saveCoordinator.mutex.withLock {
+                                        withContext(Dispatchers.IO) {
+                                            vault.replaceNoteAsset(
+                                                noteId = activeNote.id,
+                                                oldAssetId = oldAssetId,
+                                                newBytes = newBytes,
+                                                mime = mime,
+                                                markOcrIndexed = true,
+                                            )
+                                        }
                                     }
                                     latestEditedNotes[replaced.note.id] = replaced.note
                                     scheduleAutoPushIfNeeded(replaced.summary)
@@ -1003,20 +1205,22 @@ private fun RunNoteApp(
                     vaultStatus = vaultStatus,
                     vault = vault,
                     syncEngine = syncEngine,
-                    onBack = { route = AppRoute.List },
+                    onBack = { navigateTo(AppRoute.List) },
                     onConfigUpdated = { config = it },
                     onVaultStatusUpdated = { vaultStatus = it },
                     onVaultLocked = {
                         scope.launch {
                             cancelAllAutoPush()
                             saveCoordinator.awaitIdle()
-                            saveCoordinator.mutex.withLock {
+                            val nextStatus = saveCoordinator.mutex.withLock {
                                 withContext(Dispatchers.IO) {
                                     runCatching { syncEngine.lock() }
                                     runCatching { vault.lock() }
+                                    runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
+                                    runCatching { vault.status() }.getOrNull()
                                 }
                             }
-                            vaultStatus = vault.status()
+                            if (nextStatus != null) vaultStatus = nextStatus
                             clearSessionUiState()
                         }
                     },
@@ -1024,7 +1228,10 @@ private fun RunNoteApp(
                         scope.launch {
                             cancelAllAutoPush()
                             saveCoordinator.awaitIdle()
-                            runCatching { syncEngine.lock() }
+                            withContext(Dispatchers.IO) {
+                                runCatching { syncEngine.lock() }
+                                runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
+                            }
                             clearSessionUiState()
                             authError = null
                             vaultStatus = restored.status
@@ -1035,6 +1242,9 @@ private fun RunNoteApp(
                             }
                         }
                     },
+                    onRestoreBackupUri = { uri -> restoreFromBackupUri(uri) },
+                    restoreBusy = authBusy,
+                    snackbarHostState = snackbarHostState,
                     taskScope = scope,
                 )
             }
@@ -1046,7 +1256,7 @@ private fun RunNoteApp(
                 noteToShare = shareTargetNote,
                 initialInboxCount = inboxCount,
                 onOpenReceivedNote = { noteId ->
-                    showShareSheet = false
+                    closeShareSheet()
                     scope.launch {
                         saveCoordinator.awaitIdle()
                         val res = withContext(Dispatchers.IO) {
@@ -1055,7 +1265,7 @@ private fun RunNoteApp(
                         res.onSuccess { full ->
                             latestEditedNotes[full.id] = full
                             editorMountToken++
-                            route = AppRoute.Editor(full)
+                            navigateTo(AppRoute.Editor(full))
                         }
                         refreshData()
                         refreshInboxBadge()
@@ -1075,11 +1285,11 @@ private fun RunNoteApp(
                             }
                             if (diskNote == null) {
                                 latestEditedNotes.remove(nid)
-                                route = AppRoute.List
+                                navigateTo(AppRoute.List)
                             } else if (diskNote.syncMeta.contentHash != curHash) {
                                 latestEditedNotes[nid] = diskNote
                                 editorMountToken++
-                                route = AppRoute.Editor(diskNote)
+                                navigateTo(AppRoute.Editor(diskNote))
                             } else {
                                 latestEditedNotes[nid] = diskNote
                             }
@@ -1087,10 +1297,19 @@ private fun RunNoteApp(
                     }
                 },
                 onDismiss = {
-                    showShareSheet = false
+                    closeShareSheet()
                     scope.launch { refreshInboxBadge() }
                 },
             )
+        }
+            }
+            if (isPrivacyShieldVisible) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(RunNoteTheme.colors.bgApp),
+                )
+            }
         }
     }
 }
