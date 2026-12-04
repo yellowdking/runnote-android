@@ -42,13 +42,29 @@ internal data class AssetHeaderMeta(
  * Thread-safe encrypted vault storage manager for RunNote Android.
  * Mirrors Windows RunNote's `RunNoteConfig/` encrypted directory layout & 3-way sync merge rules.
  */
-class VaultManager(
+class VaultManager internal constructor(
     val dataDir: File,
-    private val kdfIterations: Int = VaultCrypto.DEFAULT_PBKDF2_ITERATIONS,
-    private val historyMinIntervalMs: Long = 120_000L,
-    private val historyMaxPerNote: Int = 30,
-    private val appVersion: String = "1.0.0",
+    private val kdfIterations: Int,
+    private val historyMinIntervalMs: Long,
+    private val historyMaxPerNote: Int,
+    private val appVersion: String,
+    private val migrationSealer: MigrationKeySealer,
 ) {
+    constructor(
+        dataDir: File,
+        kdfIterations: Int = VaultCrypto.DEFAULT_PBKDF2_ITERATIONS,
+        historyMinIntervalMs: Long = 120_000L,
+        historyMaxPerNote: Int = 30,
+        appVersion: String = "3.0.0",
+    ) : this(
+        dataDir = dataDir,
+        kdfIterations = kdfIterations,
+        historyMinIntervalMs = historyMinIntervalMs,
+        historyMaxPerNote = historyMaxPerNote,
+        appVersion = appVersion,
+        migrationSealer = AndroidKeyStoreMigrationSealer,
+    )
+
     private val lock = ReentrantLock()
     private val rng = SecureRandom()
 
@@ -60,6 +76,11 @@ class VaultManager(
     val configFile: File = File(dataDir, "config.enc")
     val indexFile: File = File(dataDir, "index.enc")
     val syncStateFile: File = File(dataDir, "sync_state.enc")
+    internal val syncMigrationFile: File = File(dataDir, "sync_state.migration.enc")
+
+    @Volatile
+    var stateEpoch: Long = 0L
+        private set
 
     private var dek: ByteArray? = null
     private var pendingSyncStateMigration: ByteArray? = null
@@ -70,6 +91,7 @@ class VaultManager(
 
     init {
         dataDir.mkdirs()
+        sweepStaleVaultTempFiles(dataDir)
     }
 
     val isUnlocked: Boolean
@@ -215,8 +237,11 @@ class VaultManager(
             manifestFile,
             RunNoteJson.encodeToString(newManifest).toByteArray(Charsets.UTF_8),
         )
+        runCatching { syncMigrationFile.delete() }
+        migrationSealer.clearKey()
         manifest = newManifest
         dek = freshDek
+        stateEpoch++
         config = AppConfig()
         index.clear()
         lastSnapshotMeta.clear()
@@ -256,18 +281,29 @@ class VaultManager(
         manifest = mf
         VaultCrypto.zeroBytes(dek)
         dek = unwrapped
-        pendingSyncStateMigration?.let { migrated ->
+        stateEpoch++
+        val migratedPlain: ByteArray? = pendingSyncStateMigration ?: run {
+            if (syncMigrationFile.isFile) {
+                runCatching { migrationSealer.unseal(syncMigrationFile.readBytes()) }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (migratedPlain != null) {
             try {
                 val reEncrypted = VaultCrypto.encryptEnvelope(
-                    migrated,
+                    migratedPlain,
                     unwrapped,
                     VaultCrypto.KIND_SYNC_STATE,
                     "sync_state",
                     compress = true,
                 )
                 VaultCrypto.atomicWriteBytes(syncStateFile, reEncrypted)
+                runCatching { syncMigrationFile.delete() }
+                migrationSealer.clearKey()
             } finally {
-                VaultCrypto.zeroBytes(migrated)
+                VaultCrypto.zeroBytes(migratedPlain)
+                pendingSyncStateMigration?.let { if (it !== migratedPlain) VaultCrypto.zeroBytes(it) }
                 pendingSyncStateMigration = null
             }
         }
@@ -325,6 +361,9 @@ class VaultManager(
         }
         VaultCrypto.zeroBytes(dek)
         dek = null
+        VaultCrypto.zeroBytes(pendingSyncStateMigration)
+        pendingSyncStateMigration = null
+        stateEpoch++
         index.clear()
         config = AppConfig()
         lastSnapshotMeta.clear()
@@ -336,6 +375,7 @@ class VaultManager(
         dek = null
         VaultCrypto.zeroBytes(pendingSyncStateMigration)
         pendingSyncStateMigration = null
+        stateEpoch++
         index.clear()
         config = AppConfig()
         manifest = null
@@ -1216,6 +1256,26 @@ class VaultManager(
         withDek { key -> decodeEncryptedAssetFile(assetsDir, assetId, key) }
     }
 
+    fun resolveExistingAssetMime(assetId: String, note: Note? = null): String? = lock.withLock {
+        requireUnlocked()
+        val aid = assetId.trim().lowercase()
+        if (!ASSET_ID_REGEX.matches(aid)) return@withLock null
+        val assetFile = File(assetsDir, "$aid.rna")
+        if (!assetFile.isFile) return@withLock null
+        val embeds = note?.content?.get("embeds") as? JsonArray
+        if (embeds != null) {
+            for (el in embeds) {
+                val obj = el as? JsonObject ?: continue
+                val eid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                if (eid == aid) {
+                    val emime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!emime.isNullOrEmpty()) return@withLock emime
+                }
+            }
+        }
+        withDek { key -> runCatching { decodeEncryptedAssetFile(assetsDir, aid, key).second }.getOrNull() }
+    }
+
     /**
      * Saves rectified/updated image bytes under a new SHA-256 [newAssetId] (preserving old .rna for history),
      * atomically updates markdown + html + embeds, snapshots history, and optionally marks [newAssetId]
@@ -1279,51 +1339,77 @@ class VaultManager(
     }
 
     fun restoreBackup(inputStream: InputStream): RestoreResult = lock.withLock {
-        val staged = stageAndValidateBackupZip(dataDir, inputStream)
-
-        ensureDirs()
-        if (exists) {
-            val ts = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").withZone(ZoneOffset.UTC).format(Instant.now())
-            exportBackup(File(backupsDir, "pre_restore_$ts.rnbak"))
-        }
-
-        // Preserve local device sync identity across vault backup restores
-        val preservedSyncPlain: ByteArray? = dek?.let { curKey ->
-            if (syncStateFile.isFile) {
-                runCatching {
-                    VaultCrypto.decryptEnvelope(
-                        syncStateFile.readBytes(),
-                        curKey,
-                        VaultCrypto.KIND_SYNC_STATE,
-                        "sync_state",
-                    )
-                }.getOrNull()
-            } else {
-                null
+        val staged = stageAndValidateBackupZipToDisk(dataDir, inputStream)
+        try {
+            ensureDirs()
+            if (exists) {
+                val ts = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").withZone(ZoneOffset.UTC).format(Instant.now())
+                exportBackup(File(backupsDir, "pre_restore_$ts.rnbak"))
+                prunePreRestoreBackups(backupsDir, keep = 2)
             }
-        }
 
-        // Replace live data only AFTER full validation succeeded
-        listOf(notesDir, assetsDir, historyDir).forEach { dir ->
-            dir.listFiles()?.forEach { it.deleteRecursively() }
-        }
-        listOf(configFile, indexFile, manifestFile).forEach { it.delete() }
-        if (preservedSyncPlain != null) {
-            syncStateFile.delete()
-        }
+            // Preserve local device sync identity across vault backup restores
+            val preservedSyncPlain: ByteArray? = dek?.let { curKey ->
+                if (syncStateFile.isFile) {
+                    runCatching {
+                        VaultCrypto.decryptEnvelope(
+                            syncStateFile.readBytes(),
+                            curKey,
+                            VaultCrypto.KIND_SYNC_STATE,
+                            "sync_state",
+                        )
+                    }.getOrNull()
+                } else {
+                    if (syncMigrationFile.isFile) {
+                        runCatching { migrationSealer.unseal(syncMigrationFile.readBytes()) }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
+            } ?: run {
+                if (syncMigrationFile.isFile) {
+                    runCatching { migrationSealer.unseal(syncMigrationFile.readBytes()) }.getOrNull()
+                } else {
+                    null
+                }
+            }
 
-        for ((rel, bytes) in staged) {
-            VaultCrypto.atomicWriteBytes(File(dataDir, rel), bytes)
-        }
+            if (preservedSyncPlain != null) {
+                val sealedMigration = migrationSealer.seal(preservedSyncPlain)
+                if (sealedMigration != null) {
+                    VaultCrypto.atomicWriteBytes(syncMigrationFile, sealedMigration)
+                }
+            }
 
-        forceClearMemory()
-        pendingSyncStateMigration = preservedSyncPlain
-        val st = status()
-        if (st.authMode == "local") {
-            unlock("")
-            RestoreResult(status = status(), needsUnlock = false)
-        } else {
-            RestoreResult(status = st, needsUnlock = true)
+            // Replace live data only AFTER full validation succeeded (vault.json moved last)
+            listOf(notesDir, assetsDir, historyDir).forEach { dir ->
+                dir.listFiles()?.forEach { it.deleteRecursively() }
+            }
+            listOf(configFile, indexFile, manifestFile).forEach { it.delete() }
+            if (preservedSyncPlain != null) {
+                syncStateFile.delete()
+            }
+
+            val orderedRels = staged.relativePaths.filter { it != "vault.json" } + "vault.json"
+            for (rel in orderedRels) {
+                val src = File(staged.stageDir, rel)
+                if (!src.isFile) continue
+                val dst = File(dataDir, rel)
+                dst.parentFile?.mkdirs()
+                VaultCrypto.atomicMove(src, dst)
+            }
+
+            forceClearMemory()
+            pendingSyncStateMigration = preservedSyncPlain
+            val st = status()
+            return if (st.authMode == "local") {
+                unlock("")
+                RestoreResult(status = status(), needsUnlock = false)
+            } else {
+                RestoreResult(status = st, needsUnlock = true)
+            }
+        } finally {
+            staged.cleanup()
         }
     }
 }
