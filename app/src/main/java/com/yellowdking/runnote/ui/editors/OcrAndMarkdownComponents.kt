@@ -81,6 +81,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -1246,8 +1247,9 @@ internal fun FullscreenImagePreviewDialog(
     var bitmap by remember(item.assetId) { mutableStateOf<ImageBitmap?>(null) }
     var rawBytes by remember(item.assetId) { mutableStateOf<ByteArray?>(null) }
     var rawMime by remember(item.assetId) { mutableStateOf(item.mime) }
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    var scale by remember(item.assetId) { mutableFloatStateOf(1f) }
+    var offset by remember(item.assetId) { mutableStateOf(Offset.Zero) }
+    var stageSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
 
     LaunchedEffect(item.assetId) {
         withContext(Dispatchers.IO) {
@@ -1268,10 +1270,21 @@ internal fun FullscreenImagePreviewDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.92f))
-                .pointerInput(Unit) {
+                .onSizeChanged { stageSize = it }
+                .pointerInput(item.assetId) {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        scale = (scale * zoom).coerceIn(1f, 4f)
-                        offset = if (scale > 1f) offset + pan else Offset.Zero
+                        val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                        scale = nextScale
+                        if (nextScale > 1f && stageSize.width > 0 && stageSize.height > 0) {
+                            val maxX = stageSize.width * (nextScale - 1f) * 0.5f
+                            val maxY = stageSize.height * (nextScale - 1f) * 0.5f
+                            offset = Offset(
+                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (offset.y + pan.y).coerceIn(-maxY, maxY),
+                            )
+                        } else {
+                            offset = Offset.Zero
+                        }
                     }
                 },
         ) {
@@ -1328,7 +1341,12 @@ internal fun FullscreenImagePreviewDialog(
                     }
                     IconButton(onClick = {
                         val bytes = rawBytes ?: return@IconButton
-                        shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.png")
+                        val ext = when {
+                            rawMime.contains("jpeg", ignoreCase = true) || rawMime.contains("jpg", ignoreCase = true) -> "jpg"
+                            rawMime.contains("webp", ignoreCase = true) -> "webp"
+                            else -> "png"
+                        }
+                        shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.$ext")
                     }) {
                         Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
                     }
