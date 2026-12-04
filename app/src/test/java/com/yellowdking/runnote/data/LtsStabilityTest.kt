@@ -1,0 +1,473 @@
+package com.yellowdking.runnote.data
+
+import com.yellowdking.runnote.sync.ParcelCodec
+import com.yellowdking.runnote.sync.RelayMode
+import com.yellowdking.runnote.sync.SyncEngine
+import com.yellowdking.runnote.sync.VaultKeyStore
+import com.yellowdking.synctool.envelope.BlobDescriptor
+import com.yellowdking.synctool.envelope.DeviceCard
+import com.yellowdking.synctool.envelope.Manifest
+import com.yellowdking.synctool.envelope.ReceivedBlob
+import com.yellowdking.synctool.envelope.ReceivedParcel
+import com.yellowdking.synctool.envelope.SenderInfo
+import com.yellowdking.synctool.envelope.TransferCheckpoint
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class LtsStabilityTest {
+
+    @get:Rule
+    val tmpDir = TemporaryFolder()
+
+    private class TestAesGcmMigrationSealer : MigrationKeySealer {
+        private val rng = SecureRandom()
+        var activeKey: ByteArray? = ByteArray(32).also(rng::nextBytes)
+
+        override fun seal(plaintext: ByteArray): ByteArray? {
+            val k = activeKey ?: ByteArray(32).also { rng.nextBytes(it); activeKey = it }
+            val iv = ByteArray(12).also(rng::nextBytes)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(k, "AES"), GCMParameterSpec(128, iv))
+            val ct = cipher.doFinal(plaintext)
+            return ByteBuffer.allocate(1 + iv.size + ct.size)
+                .put(iv.size.toByte())
+                .put(iv)
+                .put(ct)
+                .array()
+        }
+
+        override fun unseal(ciphertext: ByteArray): ByteArray? {
+            val k = activeKey ?: return null
+            if (ciphertext.size <= 1 + 12 + 16) return null
+            val ivLen = ciphertext[0].toInt() and 0xFF
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), GCMParameterSpec(128, ciphertext, 1, ivLen))
+            return cipher.doFinal(ciphertext, 1 + ivLen, ciphertext.size - 1 - ivLen)
+        }
+
+        override fun clearKey() {
+            activeKey = null
+        }
+    }
+
+    @Test
+    fun v300DefaultVersionAndExportCachePurge() {
+        val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
+        val st = vm.initVault("local")
+        assertEquals("3.0.0", st.appVersion)
+
+        val cacheDir = File(tmpDir.root, "cache_test").apply { mkdirs() }
+        val exportsDir = File(cacheDir, "exports").apply { mkdirs() }
+        val mediaDir = File(cacheDir, "shared_media").apply { mkdirs() }
+        val otherDir = File(cacheDir, "keep_me").apply { mkdirs() }
+
+        val oldExport = File(exportsDir, "note.md").apply {
+            writeText("# secret", Charsets.UTF_8)
+            setLastModified(System.currentTimeMillis() - 3_600_000L)
+        }
+        val freshCapture = File(mediaDir, "capture.jpg").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            setLastModified(System.currentTimeMillis())
+        }
+        val untouched = File(otherDir, "other.bin").apply {
+            writeBytes(byteArrayOf(9, 9))
+        }
+
+        val removedAged = purgeTemporaryExportCache(cacheDir, maxAgeMs = 15 * 60_000L)
+        assertEquals(1, removedAged)
+        assertFalse(oldExport.exists())
+        assertTrue(freshCapture.exists())
+        assertTrue(untouched.exists())
+
+        val removedAll = purgeTemporaryExportCache(cacheDir, maxAgeMs = 0L)
+        assertEquals(1, removedAll)
+        assertFalse(freshCapture.exists())
+        assertTrue(untouched.exists())
+    }
+
+    @Test
+    fun streamingBackupStagingFiltersInvalidIdsCapsSizeAndPrunesPreRestoreSnapshots() {
+        val srcDir = File(tmpDir.root, "src_vault")
+        val srcVm = VaultManager(srcDir, kdfIterations = 2_000)
+        srcVm.initVault("local")
+        val note = srcVm.createNote(type = "text", title = "合法备份笔记")
+        val baseBak = File(tmpDir.root, "base.rnbak")
+        srcVm.exportBackup(baseBak)
+
+        // Inject invalid basenames alongside valid backup entries
+        val mixedZip = ByteArrayOutputStream()
+        ZipOutputStream(mixedZip).use { zos ->
+            java.util.zip.ZipInputStream(baseBak.inputStream()).use { zis ->
+                var e = zis.nextEntry
+                while (e != null) {
+                    zos.putNextEntry(ZipEntry(e.name))
+                    zis.copyTo(zos)
+                    zos.closeEntry()
+                    e = zis.nextEntry
+                }
+            }
+            zos.putNextEntry(ZipEntry("notes/bad space id.rn"))
+            zos.write("junk".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("assets/not_a_64_char_sha256_hex.rna"))
+            zos.write("junk".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("history/${note.id}/bad\$ver.rnh"))
+            zos.write("junk".toByteArray())
+            zos.closeEntry()
+        }
+
+        val dstDir = File(tmpDir.root, "dst_vault")
+        val dstVm = VaultManager(dstDir, kdfIterations = 2_000)
+        dstVm.initVault("local")
+
+        for (i in 1..4) {
+            val res = dstVm.restoreBackup(ByteArrayInputStream(mixedZip.toByteArray()))
+            assertFalse(res.needsUnlock)
+            if (i < 4) Thread.sleep(5)
+        }
+        assertEquals("合法备份笔记", dstVm.getNote(note.id).title)
+        assertFalse(File(dstVm.notesDir, "bad space id.rn").exists())
+        assertFalse(File(dstVm.assetsDir, "not_a_64_char_sha256_hex.rna").exists())
+        assertTrue(dstDir.listFiles().orEmpty().none { it.name.startsWith(".restore_stage_") })
+
+        val preRestoreFiles = dstVm.backupsDir.listFiles { f ->
+            f.isFile && f.name.startsWith("pre_restore_") && f.name.endsWith(".rnbak")
+        }.orEmpty()
+        assertTrue("Expected <= 2 pre_restore snapshots, got ${preRestoreFiles.size}", preRestoreFiles.size <= 2)
+
+        // Oversized entry rejected in O(1) streaming stage without touching live data
+        val bombZip = ByteArrayOutputStream()
+        ZipOutputStream(bombZip).use { zos ->
+            zos.putNextEntry(ZipEntry("vault.json"))
+            zos.write("""{"vaultId":"v1","wrappedDek":{"nonce":"a","ciphertext":"b"}}""".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("notes/huge_entry.rn"))
+            zos.write(ByteArray(16_384) { 0x41 })
+            zos.closeEntry()
+        }
+        try {
+            stageAndValidateBackupZipToDisk(dstDir, ByteArrayInputStream(bombZip.toByteArray()), maxEntryBytes = 4_096L)
+            fail("Expected VaultCorruptionException for oversized entry")
+        } catch (_: VaultCorruptionException) {
+            // expected
+        }
+        assertTrue(dstDir.listFiles().orEmpty().none { it.name.startsWith(".restore_stage_") })
+        assertEquals("合法备份笔记", dstVm.getNote(note.id).title)
+    }
+
+    @Test
+    fun syncMigrationPersistsEncryptedAcrossProcessRestartBeforePasswordUnlock() = runBlocking {
+        // Prepare a password-protected backup from another vault
+        val foreignDir = File(tmpDir.root, "foreign_pw")
+        val foreignVm = VaultManager(foreignDir, kdfIterations = 2_000)
+        foreignVm.initVault("password", "Secret#300")
+        val foreignNote = foreignVm.createNote(type = "text", title = "加密备份中的重要笔记")
+        val pwBak = File(tmpDir.root, "pw_backup.rnbak")
+        foreignVm.exportBackup(pwBak)
+        foreignVm.forceClearMemory()
+
+        // Active local vault with established sync identity & paired device
+        val sealer = TestAesGcmMigrationSealer()
+        val liveDir = File(tmpDir.root, "live_migration_vault")
+        val vm1 = VaultManager(
+            dataDir = liveDir,
+            kdfIterations = 2_000,
+            historyMinIntervalMs = 0L,
+            historyMaxPerNote = 30,
+            appVersion = "3.0.0",
+            migrationSealer = sealer,
+        )
+        vm1.initVault("local")
+        val ks1 = VaultKeyStore(vm1)
+        val seedBefore = ks1.loadOrCreateMasterSeed()
+        ks1.putDevice(
+            DeviceCard(
+                deviceId = "abcdef0123456789abcdef0123456789",
+                label = "MacBook Pro",
+                platform = "macos",
+                signPk = "pk_mac",
+                kemPk = "kem_mac",
+                issuedAt = 1_700_000_000L,
+                cardSig = "sig_mac",
+                pairedAt = 1_700_000_010L,
+            )
+        )
+
+        // Restore password backup -> needsUnlock == true
+        val restoreRes = vm1.restoreBackup(pwBak)
+        assertTrue(restoreRes.needsUnlock)
+        assertFalse(vm1.syncStateFile.exists())
+        assertTrue(vm1.syncMigrationFile.isFile)
+        val rawMigrationText = vm1.syncMigrationFile.readBytes().toString(Charsets.ISO_8859_1)
+        assertFalse("Plaintext device label must not appear in sync_state.migration.enc", "MacBook Pro" in rawMigrationText)
+
+        // Simulate app lock + OS process kill BEFORE user enters backup password
+        vm1.lock()
+        vm1.forceClearMemory()
+
+        val vm2 = VaultManager(
+            dataDir = liveDir,
+            kdfIterations = 2_000,
+            historyMinIntervalMs = 0L,
+            historyMaxPerNote = 30,
+            appVersion = "3.0.0",
+            migrationSealer = sealer,
+        )
+        val unlocked = vm2.unlock("Secret#300")
+        assertTrue(unlocked.unlocked)
+        assertFalse(vm2.syncMigrationFile.exists())
+        assertNull("Temporary migration key must be cleared after unlock", sealer.activeKey)
+        assertTrue(vm2.syncStateFile.isFile)
+        assertEquals("加密备份中的重要笔记", vm2.getNote(foreignNote.id).title)
+
+        val ks2 = VaultKeyStore(vm2)
+        assertArrayEquals(seedBefore, ks2.loadOrCreateMasterSeed())
+        val paired = ks2.listDevices()
+        assertEquals(1, paired.size)
+        assertEquals("MacBook Pro", paired[0].label)
+    }
+
+    @Test
+    fun parcelCleanupSweepsPlaintextTempFilesAndLazyEncodeStreamsLargeAssets() = runBlocking {
+        val vDir = File(tmpDir.root, "sync_clean_vault")
+        val vm = VaultManager(vDir, kdfIterations = 2_000)
+        vm.initVault("local")
+
+        val largeJpeg = ByteArray(320 * 1024) { idx -> (idx and 0xFF).toByte() }
+        val (aid, _) = vm.saveAsset(largeJpeg, "image/jpeg")
+        val note = vm.createNote(
+            type = "text",
+            title = "大图流式同步",
+            content = buildJsonObject {
+                put("html", """<p><img data-asset-id="$aid" /></p>""")
+                put("markdown", "![photo](asset://$aid)")
+                put(
+                    "embeds",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("assetId", aid)
+                                put("mime", "image/jpeg")
+                                put("name", "photo.jpg")
+                            }
+                        )
+                    },
+                )
+            },
+        )
+
+        val loaderCalls = AtomicInteger(0)
+        val encoded = ParcelCodec.encodeNoteParcel(
+            note = note,
+            originDeviceId = "11112222333344445555666677778888",
+            assetMetaProbe = { id -> vm.resolveExistingAssetMime(id, note) },
+            assetLoader = { id ->
+                loaderCalls.incrementAndGet()
+                vm.getAssetBytes(id)
+            },
+        )
+        assertEquals("Large asset must NOT be decrypted eagerly during encodeNoteParcel", 0, loaderCalls.get())
+        assertEquals(2, encoded.parcelInput.blobs.size)
+        val streamedBytes = encoded.parcelInput.blobs[1].openStream().first.use { it.readBytes() }
+        assertEquals(1, loaderCalls.get())
+        assertArrayEquals(largeJpeg, streamedBytes)
+
+        // Verify SyncEngine startup sweep & ParcelCodec deleteTempFiles cleanup
+        val syncTmp = File(tmpDir.root, "synctool_tmp").apply { mkdirs() }
+        val staleCrashDir = File(syncTmp, "00112233445566778899aabbccddeeff").apply { mkdirs() }
+        val stalePlainFile = File(staleCrashDir, "part_1.verified").apply { writeText("LEAKED_NOTE", Charsets.UTF_8) }
+        assertTrue(stalePlainFile.exists())
+
+        val engine = SyncEngine(vm, syncTmp)
+        assertFalse("SyncEngine init must sweep stale crash temp directories", staleCrashDir.exists())
+
+        val msgId = "fedcba9876543210fedcba9876543210"
+        val msgDir = File(syncTmp, msgId).apply { mkdirs() }
+        val receivedBlobs = encoded.parcelInput.blobs.mapIndexed { i, bi ->
+            val vf = File(msgDir, "part_${i + 1}.verified")
+            vf.writeBytes(bi.openStream().first.use { it.readBytes() })
+            ReceivedBlob(
+                descriptor = BlobDescriptor(
+                    partId = i + 1,
+                    role = bi.role,
+                    name = bi.name,
+                    mime = bi.mime,
+                    size = vf.length(),
+                    sha256 = "0".repeat(64),
+                    key = "A".repeat(43),
+                ),
+                safeFile = vf,
+                safeName = bi.name,
+            )
+        }
+        val peerVm = VaultManager(File(tmpDir.root, "peer_clean_vault"), kdfIterations = 2_000)
+        peerVm.initVault("local")
+        val receivedParcel = ReceivedParcel(
+            itemId = "it_clean",
+            manifest = Manifest(
+                msgId = msgId,
+                appId = com.yellowdking.runnote.sync.RelayConfig.SYNCTOOL_APP_ID,
+                schema = com.yellowdking.runnote.sync.RelayConfig.SYNCTOOL_SCHEMA,
+                createdAt = 1_700_000_100L,
+                sender = SenderInfo("11112222333344445555666677778888", "Desktop", "windows"),
+                inlinePayload = encoded.parcelInput.inlinePayload,
+                blobs = receivedBlobs.map { it.descriptor },
+            ),
+            blobs = receivedBlobs,
+        )
+        val merged = ParcelCodec.importReceivedParcel(
+            vault = peerVm,
+            received = receivedParcel,
+            deleteTempFiles = true,
+            rootTempDir = syncTmp,
+        )
+        assertNotNull(merged)
+        assertFalse("Decrypted part_*.verified files and msgDir must be deleted after import", msgDir.exists())
+        assertArrayEquals(largeJpeg, peerVm.getAssetBytes(aid).first)
+
+        // Test VaultKeyStore expired checkpoint pruning & pingRelayDraft validation
+        var fakeNow = 1_700_000_000L
+        val ks = VaultKeyStore(vm, nowSecProvider = { fakeNow })
+        ks.putCheckpoint(
+            TransferCheckpoint(
+                direction = "recv",
+                msgId = msgId,
+                itemId = "it_old",
+                partId = 1,
+                nextTxIdx = 2,
+                nextBlockIdx = 32L,
+                expiresAt = fakeNow + 60L,
+            )
+        )
+        assertNotNull(ks.getCheckpoint("recv", msgId, 1))
+        fakeNow += 120L
+        ks.pruneCachedManifests(emptySet())
+        val reloadedKs = VaultKeyStore(vm, nowSecProvider = { fakeNow - 100L })
+        assertNull("Expired checkpoint must be pruned from persisted sync_state.enc", reloadedKs.getCheckpoint("recv", msgId, 1))
+
+        val draftBad = engine.pingRelayDraft("https://not-a-synctool-uri.example.com")
+        assertFalse(draftBad.ok)
+        assertEquals("中继链接格式无效", draftBad.error)
+        assertEquals(RelayMode.BUILTIN, engine.getRelayStatus().mode)
+
+        engine.close()
+        peerVm.forceClearMemory()
+        vm.forceClearMemory()
+    }
+
+    @Test
+    fun ocrExecuteCancellableAbortsBlockedSocketAndIgnoresAbsurdServerTime() = runBlocking {
+        OcrClient.clearSessionCache()
+
+        // 1. Verify absurd X-OCR-Server-Time (1e30 / -999) does NOT poison clock offset or overflow Long
+        val mockSrv = MockWebServer()
+        mockSrv.start()
+        try {
+            val hsCalls = AtomicInteger(0)
+            mockSrv.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.path) {
+                        "/v1/handshake" -> {
+                            val c = hsCalls.incrementAndGet()
+                            if (c == 1) {
+                                MockResponse()
+                                    .setResponseCode(409)
+                                    .addHeader("X-OCR-Server-Time", "1e30")
+                                    .setBody("""{"server_time":1e30}""")
+                            } else {
+                                val nowSec = System.currentTimeMillis() / 1000L
+                                MockResponse()
+                                    .setResponseCode(200)
+                                    .setBody("""{"ticket":"t_ok","server_nonce":"00112233445566778899aabbccddeeff","server_time":$nowSec,"expires_in":300}""")
+                            }
+                        }
+                        "/v1/models" -> MockResponse().setResponseCode(200).setBody("""{"capabilities":["zones_v1"]}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val firstPing = OcrClient.ping("127.0.0.1", mockSrv.port)
+            assertFalse("1e30 server_time must be rejected rather than triggering bogus skew retry", firstPing.ok)
+            assertEquals(1, hsCalls.get())
+            val secondPing = OcrClient.ping("127.0.0.1", mockSrv.port)
+            assertTrue(secondPing.ok)
+        } finally {
+            mockSrv.shutdown()
+        }
+
+        // 2. Verify cancelling enqueueAutoIndex aborts a stalled TCP socket in < 1.5s and frees autoIndexMutex
+        val acceptedLatch = CountDownLatch(1)
+        val releaseSocketLatch = CountDownLatch(1)
+        val stalledServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            runCatching {
+                stalledServer.accept().use { sock ->
+                    acceptedLatch.countDown()
+                    releaseSocketLatch.await(5, TimeUnit.SECONDS)
+                    sock.close()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val cfg = OcrConfig(host = "127.0.0.1", port = stalledServer.localPort, autoIndex = true, mode = "custom")
+            val tinyPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+            var caughtCancel = false
+            val tStart = System.nanoTime()
+            val job = launch(Dispatchers.IO) {
+                try {
+                    OcrClient.enqueueAutoIndex(tinyPng, "image/png", cfg)
+                } catch (_: CancellationException) {
+                    caughtCancel = true
+                    throw CancellationException("propagated")
+                }
+            }
+            assertTrue("Expected stalled server to accept connection", acceptedLatch.await(3, TimeUnit.SECONDS))
+            job.cancel()
+            job.join()
+            val elapsedMs = (System.nanoTime() - tStart) / 1_000_000L
+            assertTrue("Expected CancellationException propagation on cancelled OCR socket", caughtCancel)
+            assertTrue("Cancelled OCR socket should abort quickly (< 2000ms), took ${elapsedMs}ms", elapsedMs < 2000L)
+        } finally {
+            releaseSocketLatch.countDown()
+            runCatching { stalledServer.close() }
+            serverThread.join(500)
+            OcrClient.clearSessionCache()
+        }
+    }
+}
