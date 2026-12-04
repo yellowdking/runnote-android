@@ -112,13 +112,24 @@ internal object OcrImagePreprocess {
 
             val orientedLong = max(orientedW, orientedH)
             val targetLong = max(1, (orientedLong * targetScale).toInt())
+            val sampleLimit = max(targetLong, (targetLong * 1.25).toInt())
             var inSample = 1
-            while (orientedLong / (inSample * 2) >= targetLong) {
+            while (orientedLong / inSample > sampleLimit) {
                 inSample *= 2
             }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = inSample }
-            var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-                ?: return rawBytes to mime
+            var decoded: Bitmap? = null
+            var curSample = inSample
+            while (decoded == null) {
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = curSample }
+                try {
+                    decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                        ?: return rawBytes to mime
+                } catch (oom: OutOfMemoryError) {
+                    if (orientedLong / curSample <= 512) throw oom
+                    curSample *= 2
+                }
+            }
+            var bmp = decoded!!
 
             val matrix = Matrix()
             when (orientation) {
