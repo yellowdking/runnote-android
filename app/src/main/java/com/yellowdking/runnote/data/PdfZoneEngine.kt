@@ -7,6 +7,8 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -403,6 +405,7 @@ class PdfPreviewSession private constructor(
                     FileOutputStream(tmpFile).use { outs ->
                         val buf = ByteArray(32_768)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = ins.read(buf)
                             if (n <= 0) break
                             totalBytes += n
