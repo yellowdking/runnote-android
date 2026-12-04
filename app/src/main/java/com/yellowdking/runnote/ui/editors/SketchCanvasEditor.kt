@@ -172,6 +172,8 @@ fun SketchCanvasEditor(
     var currentMetaNote by remember(note.id) { mutableStateOf(note) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasDirtyChanges by remember(note.id) { mutableStateOf(false) }
+    var hasViewportChanges by remember(note.id) { mutableStateOf(false) }
+    var viewportTick by remember(note.id) { mutableIntStateOf(0) }
 
     var backgroundMode by remember(note.id) {
         val bg = note.content["background"]?.jsonPrimitive?.contentOrNull
@@ -209,7 +211,8 @@ fun SketchCanvasEditor(
     val undoStack = remember(note.id) { mutableStateListOf<SketchSnapshot>() }
     val redoStack = remember(note.id) { mutableStateListOf<SketchSnapshot>() }
 
-    var activeWorldPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    val activeWorldPoints = remember { ArrayList<Offset>(128) }
+    var activePointTick by remember { mutableIntStateOf(0) }
     var activeShapeStart by remember { mutableStateOf<Offset?>(null) }
     var activeShapeEnd by remember { mutableStateOf<Offset?>(null) }
 
@@ -279,57 +282,95 @@ fun SketchCanvasEditor(
         redoStack.clear()
     }
 
-    fun buildUpdatedNote(base: Note = currentMetaNote): Note {
+    fun buildUpdatedNoteFromSnapshot(
+        titleSnap: String,
+        strokesSnap: List<SketchStroke>,
+        shapesSnap: List<SketchShapeItem>,
+        bgSnap: String,
+        panSnap: Offset,
+        zoomSnap: Float,
+        base: Note,
+    ): Note {
         val viewportJson = buildJsonObject {
-            put("x", (panOffset.x / density).roundToInt())
-            put("y", (panOffset.y / density).roundToInt())
-            put("zoom", ((zoom * 100f).roundToInt() / 100.0))
+            put("x", (panSnap.x / density).roundToInt())
+            put("y", (panSnap.y / density).roundToInt())
+            put("zoom", ((zoomSnap * 100f).roundToInt() / 100.0))
         }
         val strokesJson = buildJsonArray {
-            strokes.forEach { stroke ->
+            strokesSnap.forEach { stroke ->
                 add(RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(stroke)))
             }
         }
         val shapesJson = buildJsonArray {
-            shapes.forEach { shape ->
+            shapesSnap.forEach { shape ->
                 val norm = shape.normalizedForSave()
                 add(RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(norm)))
             }
         }
         val newContent = buildJsonObject {
-            put("background", backgroundMode)
+            put("background", bgSnap)
             put("viewport", viewportJson)
             put("strokes", strokesJson)
             put("shapes", shapesJson)
         }
-        return base.copy(title = title, content = newContent)
+        return base.copy(title = titleSnap, content = newContent)
     }
+
+    fun buildUpdatedNote(base: Note = currentMetaNote): Note = buildUpdatedNoteFromSnapshot(
+        titleSnap = title,
+        strokesSnap = strokes.toList(),
+        shapesSnap = shapes.toList(),
+        bgSnap = backgroundMode,
+        panSnap = panOffset,
+        zoomSnap = zoom,
+        base = base,
+    )
 
     fun commitSave(base: Note = currentMetaNote) {
         val updated = buildUpdatedNote(base)
         currentMetaNote = updated
         hasDirtyChanges = false
+        hasViewportChanges = false
         onSaveNote(updated)
         saveStatus = "已保存"
     }
 
-    // 600ms debounced auto-save
-    LaunchedEffect(title, strokes.size, shapes.size, backgroundMode, hasDirtyChanges) {
-        if (hasDirtyChanges) {
-            saveStatus = "未保存"
-            delay(600)
-            commitSave()
+    // 600ms debounced auto-save (offloaded to Default dispatcher to avoid main-thread JSON serialization jank)
+    LaunchedEffect(title, strokes.size, shapes.size, backgroundMode, hasDirtyChanges, hasViewportChanges, viewportTick) {
+        if (hasDirtyChanges || hasViewportChanges) {
+            if (hasDirtyChanges) {
+                saveStatus = "未保存"
+            }
+            delay(if (hasDirtyChanges) 600L else 900L)
+            val titleSnap = title
+            val strokesSnap = strokes.toList()
+            val shapesSnap = shapes.toList()
+            val bgSnap = backgroundMode
+            val panSnap = panOffset
+            val zoomSnap = zoom
+            val baseSnap = currentMetaNote
+            val updated = withContext(Dispatchers.Default) {
+                buildUpdatedNoteFromSnapshot(titleSnap, strokesSnap, shapesSnap, bgSnap, panSnap, zoomSnap, baseSnap)
+            }
+            currentMetaNote = updated
+            hasDirtyChanges = false
+            hasViewportChanges = false
+            onSaveNote(updated)
+            saveStatus = "已保存"
         }
     }
 
     val latestDirty by rememberUpdatedState(hasDirtyChanges)
+    val latestViewportDirty by rememberUpdatedState(hasViewportChanges)
+    val latestTitle by rememberUpdatedState(title)
     val latestMeta by rememberUpdatedState(currentMetaNote)
 
     fun flushIfDirty() {
-        if (latestDirty) {
+        if (latestDirty || latestViewportDirty || latestTitle != latestMeta.title) {
             val updated = buildUpdatedNote(latestMeta)
             currentMetaNote = updated
             hasDirtyChanges = false
+            hasViewportChanges = false
             onSaveNote(updated)
             saveStatus = "已保存"
         }
@@ -531,7 +572,8 @@ fun SketchCanvasEditor(
                             IconButton(
                                 onClick = {
                                     fitToCanvas()
-                                    hasDirtyChanges = true
+                                    hasViewportChanges = true
+                                    viewportTick++
                                 },
                                 modifier = Modifier.size(34.dp),
                             ) {
@@ -676,7 +718,8 @@ fun SketchCanvasEditor(
                         .clip(RoundedCornerShape(RunNoteRadii.pill))
                         .clickable {
                             fitToCanvas()
-                            hasDirtyChanges = true
+                            hasViewportChanges = true
+                            viewportTick++
                         }
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
@@ -716,7 +759,9 @@ fun SketchCanvasEditor(
 
                                 val startWorldPos = toWorld(startScreenPos)
                                 if (tool == "pen" || tool == "highlighter") {
-                                    activeWorldPoints = listOf(startWorldPos)
+                                    activeWorldPoints.clear()
+                                    activeWorldPoints.add(startWorldPos)
+                                    activePointTick++
                                 } else if (tool == "rect" || tool == "circle" || tool == "line" || tool == "arrow") {
                                     activeShapeStart = startWorldPos
                                     activeShapeEnd = startWorldPos
@@ -730,7 +775,8 @@ fun SketchCanvasEditor(
                                     if (pressed.size >= 2) {
                                         if (!isMultiTouch) {
                                             isMultiTouch = true
-                                            activeWorldPoints = emptyList()
+                                            activeWorldPoints.clear()
+                                            activePointTick++
                                             activeShapeStart = null
                                             activeShapeEnd = null
                                         }
@@ -750,7 +796,8 @@ fun SketchCanvasEditor(
                                             panOffset += panChange
                                         }
                                         zoom = nextZoom
-                                        hasDirtyChanges = true
+                                        hasViewportChanges = true
+                                        viewportTick++
                                         event.changes.forEach { it.consume() }
                                     } else {
                                         val ch = pressed.first()
@@ -762,7 +809,8 @@ fun SketchCanvasEditor(
                                         val worldPt = toWorld(ch.position)
                                         when (tool) {
                                             "pen", "highlighter" -> {
-                                                activeWorldPoints = activeWorldPoints + worldPt
+                                                activeWorldPoints.add(worldPt)
+                                                activePointTick++
                                             }
                                             "rect", "circle", "line", "arrow" -> {
                                                 activeShapeEnd = worldPt
@@ -858,7 +906,8 @@ fun SketchCanvasEditor(
                                         }
                                     }
                                 }
-                                activeWorldPoints = emptyList()
+                                activeWorldPoints.clear()
+                                activePointTick++
                                 activeShapeStart = null
                                 activeShapeEnd = null
                             }
@@ -917,7 +966,9 @@ fun SketchCanvasEditor(
                         }
                     }
 
-                    // Active preview stroke
+                    // Active preview stroke (read activePointTick to invalidate on O(1) mutable buffer append)
+                    @Suppress("UNUSED_VARIABLE")
+                    val pointTick = activePointTick
                     if (activeWorldPoints.isNotEmpty()) {
                         val drawColor = parseHexColor(activeColorHex, colors.accent)
                             .copy(alpha = if (activeTool == "highlighter") 0.35f else 1f)
