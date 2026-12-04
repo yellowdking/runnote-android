@@ -1,5 +1,7 @@
 package com.yellowdking.runnote.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -73,6 +75,7 @@ import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
+import com.yellowdking.runnote.sync.RelayPingResult
 import com.yellowdking.runnote.sync.RelayStatus
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.PillToggleGroup
@@ -99,17 +102,19 @@ fun SettingsScreen(
     onVaultStatusUpdated: (VaultStatus) -> Unit,
     onVaultLocked: () -> Unit,
     onBackupRestored: (RestoreResult) -> Unit,
+    onRestoreBackupUri: ((Uri) -> Unit)? = null,
+    restoreBusy: Boolean = false,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     taskScope: CoroutineScope? = null,
 ) {
     val colors = RunNoteTheme.colors
     val context = LocalContext.current
     val uiScope = rememberCoroutineScope()
     val opScope = taskScope ?: uiScope
-    val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
 
     fun showToast(msg: String) {
-        uiScope.launch { snackbarHostState.showSnackbar(msg) }
+        opScope.launch { snackbarHostState.showSnackbar(msg) }
     }
 
     var currentPassword by remember { mutableStateOf("") }
@@ -139,6 +144,9 @@ fun SettingsScreen(
     var relayBusy by remember { mutableStateOf(false) }
 
     var backupBusy by remember { mutableStateOf(false) }
+    val isAnyBackupOrPasswordBusy = backupBusy || restoreBusy || passwordBusy
+
+    BackHandler(enabled = isAnyBackupOrPasswordBusy) {}
 
     fun validateOcrInputs(): Result<ParsedOcrEndpoint> {
         val rawHost = ocrHost.trim()
@@ -202,7 +210,11 @@ fun SettingsScreen(
     val restoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri == null || backupBusy) return@rememberLauncherForActivityResult
+        if (uri == null || backupBusy || restoreBusy) return@rememberLauncherForActivityResult
+        if (onRestoreBackupUri != null) {
+            onRestoreBackupUri(uri)
+            return@rememberLauncherForActivityResult
+        }
         opScope.launch {
             backupBusy = true
             val res = withContext(Dispatchers.IO) {
@@ -231,7 +243,10 @@ fun SettingsScreen(
                     titleContentColor = colors.textPrimary,
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        enabled = !isAnyBackupOrPasswordBusy,
+                        onClick = onBack,
+                    ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                     }
                 },
@@ -248,7 +263,7 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (backupBusy) {
+            if (backupBusy || restoreBusy) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth(),
                     color = colors.accent,
@@ -750,7 +765,15 @@ fun SettingsScreen(
                                 relayBusy = true
                                 relayPingOk = null
                                 relayStatusText = "测试中..."
-                                val res = syncEngine.ping()
+                                val res = when {
+                                    relayMode == RelayMode.CUSTOM && customRelayUri.isNotBlank() -> {
+                                        syncEngine.pingRelayDraft(customRelayUri)
+                                    }
+                                    relayMode == RelayMode.CUSTOM && (relayStatus.mode != RelayMode.CUSTOM || !relayStatus.customUriSet) -> {
+                                        RelayPingResult(ok = false, error = "请先保存自定义中继")
+                                    }
+                                    else -> syncEngine.ping()
+                                }
                                 relayBusy = false
                                 relayPingOk = res.ok
                                 relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
@@ -798,7 +821,7 @@ fun SettingsScreen(
                         placeholder = {
                             Text(
                                 if (relayStatus.customUriSet) "已保存自定义中继，粘贴新链接可替换"
-                                else "粘贴 synctool://relay?... 中继链接"
+                                else "粘贴中继链接"
                             )
                         },
                         singleLine = true,
@@ -846,7 +869,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        enabled = !backupBusy,
+                        enabled = !isAnyBackupOrPasswordBusy,
                         onClick = {
                             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                             exportLauncher.launch("RunNote_Backup_$ts.rnbak")
@@ -857,7 +880,7 @@ fun SettingsScreen(
                         Text("导出备份", color = colors.textPrimary)
                     }
                     OutlinedButton(
-                        enabled = !backupBusy,
+                        enabled = !isAnyBackupOrPasswordBusy,
                         onClick = { restoreLauncher.launch(arrayOf("*/*")) },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         modifier = Modifier.weight(1f),
@@ -866,7 +889,7 @@ fun SettingsScreen(
                     }
                 }
                 OutlinedButton(
-                    enabled = !backupBusy,
+                    enabled = !isAnyBackupOrPasswordBusy,
                     onClick = {
                         opScope.launch {
                             backupBusy = true
@@ -976,7 +999,7 @@ private fun OcrDeployGuideCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "自建识别服务部署命令（Docker，放行 TCP 18620）",
+                    text = "自建识别服务",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary,
                     modifier = Modifier.weight(1f),
