@@ -2,6 +2,4 @@
 <paths>
     <cache-path name="exports" path="exports/" />
     <cache-path name="shared_media" path="shared_media/" />
-    <cache-path name="cache" path="." />
-    <files-path name="files" path="." />
 </paths>
