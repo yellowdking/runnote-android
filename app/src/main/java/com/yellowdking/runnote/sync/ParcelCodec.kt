@@ -8,9 +8,14 @@ import com.yellowdking.runnote.data.computeNoteContentHash
 import com.yellowdking.runnote.data.htmlToMarkdown
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.synctool.envelope.BlobInput
+import com.yellowdking.synctool.envelope.ErrorCode
 import com.yellowdking.synctool.envelope.Manifest
 import com.yellowdking.synctool.envelope.ParcelInput
+import com.yellowdking.synctool.envelope.ReceivedBlob
 import com.yellowdking.synctool.envelope.ReceivedParcel
+import com.yellowdking.synctool.envelope.SyncError
+import java.io.ByteArrayInputStream
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import kotlinx.serialization.Serializable
@@ -203,10 +208,13 @@ object ParcelCodec {
         return note.copy(schemaVersion = 2, content = normContent)
     }
 
+    private const val EAGER_INLINE_BLOB_CAP_BYTES = 256 * 1024
+
     fun encodeNoteParcel(
         note: Note,
         ocrText: String = "",
         originDeviceId: String = "",
+        assetMetaProbe: ((String) -> String?)? = null,
         assetLoader: (String) -> Pair<ByteArray, String>? = { null },
     ): EncodedNoteParcel {
         val exportNote = normalizeNoteForExport(note)
@@ -214,34 +222,50 @@ object ParcelCodec {
 
         val blobs = ArrayList<BlobInput>()
         blobs.add(
-            BlobInput.fromBytes(
-                bytes = noteJsonBytes,
-                name = "note.json",
+            BlobInput(
                 role = "note",
+                name = "note.json",
                 mime = "application/json",
+                opener = { ByteArrayInputStream(noteJsonBytes) to noteJsonBytes.size.toLong() },
             )
         )
 
         val assetMetas = ArrayList<ParcelAssetMeta>()
         val assetIds = collectNoteAssetIds(exportNote)
         for ((idx, aid) in assetIds.withIndex()) {
-            val loaded = runCatching { assetLoader(aid) }.getOrNull() ?: continue
-            val (rawBytes, mime) = loaded
-            val ext = mimeToExt(mime)
+            val probedMime = assetMetaProbe?.let { probe -> runCatching { probe(aid) }.getOrNull() }
+            val resolvedMime: String
+            var smallInlineBytes: ByteArray? = null
+            if (probedMime != null) {
+                resolvedMime = probedMime.ifBlank { "application/octet-stream" }
+            } else {
+                val loaded = runCatching { assetLoader(aid) }.getOrNull() ?: continue
+                resolvedMime = loaded.second.ifBlank { "application/octet-stream" }
+                if (loaded.first.size <= EAGER_INLINE_BLOB_CAP_BYTES) {
+                    smallInlineBytes = loaded.first
+                }
+            }
+            val ext = mimeToExt(resolvedMime)
             val fname = "asset_${idx}_${aid.take(12)}$ext"
+            val capturedBytes = smallInlineBytes
             blobs.add(
-                BlobInput.fromBytes(
-                    bytes = rawBytes,
-                    name = fname,
+                BlobInput(
                     role = "asset",
-                    mime = mime.ifBlank { "application/octet-stream" },
+                    name = fname,
+                    mime = resolvedMime,
+                    opener = {
+                        val bytes = capturedBytes
+                            ?: runCatching { assetLoader(aid) }.getOrNull()?.first
+                            ?: throw SyncError(ErrorCode.ERR_STORAGE_IO, rawMessage = "missing vault asset $aid")
+                        ByteArrayInputStream(bytes) to bytes.size.toLong()
+                    },
                 )
             )
             assetMetas.add(
                 ParcelAssetMeta(
                     assetId = aid,
                     sha256 = aid,
-                    mime = mime.ifBlank { "application/octet-stream" },
+                    mime = resolvedMime,
                     fileName = fname,
                 )
             )
@@ -286,8 +310,7 @@ object ParcelCodec {
         )
     }
 
-    fun decodeReceivedParcel(received: ReceivedParcel): DecodedNoteParcel? {
-        if (isProfileControlSchema(received.manifest.schema)) return null
+    private fun parseInlineMetaAndMimes(received: ReceivedParcel): Pair<NoteParcelInlineMeta, Map<String, String>> {
         val inlineObj = received.manifest.inlinePayload
         val inlineMeta = if (inlineObj != null) {
             runCatching {
@@ -311,6 +334,72 @@ object ParcelCodec {
                 mimeByName.putIfAbsent(bm.name, bm.mime)
             }
         }
+        return inlineMeta to mimeByName
+    }
+
+    private fun fallbackNoteFromInline(inlineObj: JsonObject?, inlineMeta: NoteParcelInlineMeta): Note? {
+        if (inlineObj == null) return null
+        val inlineNoteEl = inlineObj["note"]
+        if (inlineNoteEl is JsonObject) {
+            return runCatching {
+                RunNoteJson.decodeFromString(
+                    Note.serializer(),
+                    RunNoteJson.encodeToString(JsonObject.serializer(), inlineNoteEl),
+                )
+            }.getOrNull()
+        }
+        val textBody = inlineObj["text"]?.jsonPrimitive?.contentOrNull ?: return null
+        val firstLine = textBody.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+        val title = inlineMeta.title.takeIf { it.isNotBlank() && it != "未命名笔记" }
+            ?: firstLine.take(36).ifBlank { "同步笔记" }
+        return Note(
+            id = inlineMeta.noteId.ifBlank { UUID.randomUUID().toString() },
+            type = "text",
+            title = title,
+            content = buildJsonObject {
+                put("html", markdownToHtml(textBody))
+                put("markdown", textBody)
+                put("embeds", buildJsonArray {})
+            },
+        )
+    }
+
+    private fun isCandidateNoteJsonBlob(fname: String): Boolean =
+        fname == "note.json" || (fname.startsWith("note_") && fname.endsWith(".json"))
+
+    fun cleanupReceivedParcel(received: ReceivedParcel, rootTempDir: File? = null) {
+        val parentDirs = LinkedHashSet<File>()
+        val normRoot = runCatching { rootTempDir?.canonicalFile }.getOrNull()
+        for (blob in received.blobs) {
+            val f = blob.safeFile
+            f.parentFile?.let { parentDirs.add(it) }
+            runCatching { if (f.exists()) f.delete() }
+        }
+        for (dir in parentDirs) {
+            runCatching {
+                val canDir = dir.canonicalFile
+                val safeUnderRoot = normRoot == null ||
+                    (canDir != normRoot && canDir.path.startsWith(normRoot.path + File.separator))
+                if (safeUnderRoot && dir.isDirectory && (dir.list()?.isEmpty() == true)) {
+                    dir.delete()
+                }
+            }
+        }
+        val msgId = received.manifest.msgId
+        if (normRoot != null && msgId.length == 32 && msgId.all { it in '0'..'9' || it in 'a'..'f' }) {
+            val msgDir = File(normRoot, msgId)
+            runCatching {
+                val canMsg = msgDir.canonicalFile
+                if (canMsg != normRoot && canMsg.path.startsWith(normRoot.path + File.separator) && msgDir.exists()) {
+                    msgDir.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    fun decodeReceivedParcel(received: ReceivedParcel): DecodedNoteParcel? {
+        if (isProfileControlSchema(received.manifest.schema)) return null
+        val (inlineMeta, mimeByName) = parseInlineMetaAndMimes(received)
 
         var decodedNote: Note? = null
         val assets = ArrayList<DecodedParcelAsset>()
@@ -318,7 +407,7 @@ object ParcelCodec {
         for (blob in received.blobs) {
             val fname = blob.safeName
             val raw = blob.readBytesVerified()
-            if (decodedNote == null && (fname == "note.json" || (fname.startsWith("note_") && fname.endsWith(".json")))) {
+            if (decodedNote == null && isCandidateNoteJsonBlob(fname)) {
                 val parsed = runCatching {
                     RunNoteJson.decodeFromString(Note.serializer(), String(raw, StandardCharsets.UTF_8))
                 }.getOrNull()
@@ -331,33 +420,8 @@ object ParcelCodec {
             assets.add(DecodedParcelAsset(rawBytes = raw, mime = mime, fileName = fname))
         }
 
-        if (decodedNote == null && inlineObj != null) {
-            val inlineNoteEl = inlineObj["note"]
-            if (inlineNoteEl is JsonObject) {
-                decodedNote = runCatching {
-                    RunNoteJson.decodeFromString(
-                        Note.serializer(),
-                        RunNoteJson.encodeToString(JsonObject.serializer(), inlineNoteEl),
-                    )
-                }.getOrNull()
-            } else {
-                val textBody = inlineObj["text"]?.jsonPrimitive?.contentOrNull
-                if (textBody != null) {
-                    val firstLine = textBody.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-                    val title = inlineMeta.title.takeIf { it.isNotBlank() && it != "未命名笔记" }
-                        ?: firstLine.take(36).ifBlank { "同步笔记" }
-                    decodedNote = Note(
-                        id = inlineMeta.noteId.ifBlank { UUID.randomUUID().toString() },
-                        type = "text",
-                        title = title,
-                        content = buildJsonObject {
-                            put("html", markdownToHtml(textBody))
-                            put("markdown", textBody)
-                            put("embeds", buildJsonArray {})
-                        },
-                    )
-                }
-            }
+        if (decodedNote == null) {
+            decodedNote = fallbackNoteFromInline(received.manifest.inlinePayload, inlineMeta)
         }
 
         val finalNote = decodedNote ?: return null
@@ -368,36 +432,81 @@ object ParcelCodec {
         )
     }
 
-    fun importReceivedParcel(vault: VaultManager, received: ReceivedParcel): IncomingMergeResult? {
-        val decoded = decodeReceivedParcel(received) ?: return null
-        val savedAssets = LinkedHashMap<String, Pair<String, String>>()
-        for (asset in decoded.assets) {
-            val (aid, resolvedMime) = vault.saveAsset(asset.rawBytes, asset.mime)
-            savedAssets[aid] = resolvedMime to asset.fileName
+    fun importReceivedParcel(
+        vault: VaultManager,
+        received: ReceivedParcel,
+        deleteTempFiles: Boolean = false,
+        rootTempDir: File? = null,
+    ): IncomingMergeResult? {
+        try {
+            if (isProfileControlSchema(received.manifest.schema)) return null
+            val (inlineMeta, mimeByName) = parseInlineMetaAndMimes(received)
+
+            var decodedNote: Note? = null
+            var consumedNoteBlob: ReceivedBlob? = null
+            for (blob in received.blobs) {
+                val fname = blob.safeName
+                if (isCandidateNoteJsonBlob(fname)) {
+                    val raw = blob.readBytesVerified(maxBytes = 16 * 1024 * 1024)
+                    val parsed = runCatching {
+                        RunNoteJson.decodeFromString(Note.serializer(), String(raw, StandardCharsets.UTF_8))
+                    }.getOrNull()
+                    if (parsed != null) {
+                        decodedNote = parsed
+                        consumedNoteBlob = blob
+                        if (deleteTempFiles) {
+                            runCatching { blob.safeFile.delete() }
+                        }
+                        break
+                    }
+                }
+            }
+
+            if (decodedNote == null) {
+                decodedNote = fallbackNoteFromInline(received.manifest.inlinePayload, inlineMeta)
+            }
+            val baseNote = decodedNote ?: return null
+
+            val savedAssets = LinkedHashMap<String, Pair<String, String>>()
+            for (blob in received.blobs) {
+                if (blob === consumedNoteBlob) continue
+                val fname = blob.safeName
+                val mime = mimeByName[fname] ?: blob.descriptor.mime.ifBlank { extToMime(fname) }
+                val raw = blob.readBytesVerified()
+                val (aid, resolvedMime) = vault.saveAsset(raw, mime)
+                savedAssets[aid] = resolvedMime to fname
+                if (deleteTempFiles) {
+                    runCatching { blob.safeFile.delete() }
+                }
+            }
+
+            val normalizedNote = if (baseNote.type == "text") {
+                backfillTextEmbeds(baseNote, savedAssets, inlineMeta.assets)
+            } else {
+                baseNote
+            }
+
+            val sender = received.manifest.sender
+            val senderId = sender.deviceId.ifBlank { inlineMeta.originDeviceId }.trim()
+            val senderLabel = sender.label.ifBlank { "已配对设备" }.trim()
+            val senderPlatform = sender.platform.orEmpty().ifBlank { inlineMeta.originPlatform }.trim()
+
+            return vault.applyIncomingSyncNote(
+                incomingNote = normalizedNote,
+                senderId = senderId,
+                senderLabel = senderLabel,
+                senderPlatform = senderPlatform,
+                incomingRev = inlineMeta.rev,
+                incomingContentHash = inlineMeta.contentHash,
+                incomingBaseHash = inlineMeta.baseHash,
+                incomingOcrText = inlineMeta.ocrText,
+                incomingOcrAssetIds = inlineMeta.ocrAssetIds,
+            )
+        } finally {
+            if (deleteTempFiles) {
+                cleanupReceivedParcel(received, rootTempDir)
+            }
         }
-
-        val normalizedNote = if (decoded.note.type == "text") {
-            backfillTextEmbeds(decoded.note, savedAssets, decoded.inlineMeta.assets)
-        } else {
-            decoded.note
-        }
-
-        val sender = received.manifest.sender
-        val senderId = sender.deviceId.ifBlank { decoded.inlineMeta.originDeviceId }.trim()
-        val senderLabel = sender.label.ifBlank { "已配对设备" }.trim()
-        val senderPlatform = sender.platform.orEmpty().ifBlank { decoded.inlineMeta.originPlatform }.trim()
-
-        return vault.applyIncomingSyncNote(
-            incomingNote = normalizedNote,
-            senderId = senderId,
-            senderLabel = senderLabel,
-            senderPlatform = senderPlatform,
-            incomingRev = decoded.inlineMeta.rev,
-            incomingContentHash = decoded.inlineMeta.contentHash,
-            incomingBaseHash = decoded.inlineMeta.baseHash,
-            incomingOcrText = decoded.inlineMeta.ocrText,
-            incomingOcrAssetIds = decoded.inlineMeta.ocrAssetIds,
-        )
     }
 
     private fun backfillTextEmbeds(
