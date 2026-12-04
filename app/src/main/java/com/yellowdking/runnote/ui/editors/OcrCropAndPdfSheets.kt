@@ -89,8 +89,10 @@ import com.yellowdking.runnote.data.PdfZonesConfig
 import com.yellowdking.runnote.data.Point2D
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -119,6 +121,8 @@ internal fun PerspectiveCropDialog(
     var basePixels by remember(request.requestId) { mutableStateOf<IntArray?>(null) }
     var baseW by remember(request.requestId) { mutableIntStateOf(0) }
     var baseH by remember(request.requestId) { mutableIntStateOf(0) }
+    var decodeFailed by remember(request.requestId) { mutableStateOf(false) }
+    var cropError by remember(request.requestId) { mutableStateOf("") }
 
     var quarterTurns by remember(request.requestId) { mutableIntStateOf(0) }
     var enhance by remember(request.requestId) { mutableStateOf(false) }
@@ -132,6 +136,7 @@ internal fun PerspectiveCropDialog(
     var actionChecked by remember(request.requestId) { mutableStateOf(request.isCameraCapture) }
     var warpingBusy by remember(request.requestId) { mutableStateOf(false) }
 
+    var rotatedData by remember(request.requestId) { mutableStateOf<Triple<IntArray, Int, Int>?>(null) }
     var displayBitmap by remember(request.requestId) { mutableStateOf<ImageBitmap?>(null) }
     var rotW by remember(request.requestId) { mutableIntStateOf(0) }
     var rotH by remember(request.requestId) { mutableIntStateOf(0) }
@@ -142,42 +147,49 @@ internal fun PerspectiveCropDialog(
     var focusNormPt by remember { mutableStateOf(Point2D(0.5, 0.5)) }
 
     LaunchedEffect(request.requestId) {
-        withContext(Dispatchers.IO) {
-            val bmp = DocumentCropEngine.decodeOrientedSoftwareBitmap(request.rawBytes, maxDim = 1600)
-            if (bmp != null) {
+        decodeFailed = false
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val bmp = DocumentCropEngine.decodeOrientedSoftwareBitmap(request.rawBytes, maxDim = 1600)
+                    ?: return@runCatching null
                 val w = bmp.width
                 val h = bmp.height
                 val px = IntArray(w * h)
                 bmp.getPixels(px, 0, w, 0, 0, w, h)
                 bmp.recycle()
-                basePixels = px
-                baseW = w
-                baseH = h
-            }
+                Triple(px, w, h)
+            }.getOrNull()
+        }
+        if (decoded != null) {
+            basePixels = decoded.first
+            baseW = decoded.second
+            baseH = decoded.third
+        } else {
+            decodeFailed = true
         }
     }
 
     LaunchedEffect(basePixels, quarterTurns) {
         val px = basePixels ?: return@LaunchedEffect
         if (baseW <= 0 || baseH <= 0) return@LaunchedEffect
-        val detected = withContext(Dispatchers.Default) {
-            val (rPx, rw, rh) = DocumentCropEngine.rotatePixelsQuarterTurns(px, baseW, baseH, quarterTurns)
-            val q = DocumentCropEngine.detectAutoQuadFromPixels(rPx, rw, rh)
-            Triple(rw, rh, q)
+        val (rotatedTriple, q) = withContext(Dispatchers.Default) {
+            val rotated = DocumentCropEngine.rotatePixelsQuarterTurns(px, baseW, baseH, quarterTurns)
+            val detectedQuad = DocumentCropEngine.detectAutoQuadFromPixels(rotated.first, rotated.second, rotated.third)
+            rotated to detectedQuad
         }
-        rotW = detected.first
-        rotH = detected.second
-        autoDetectedQuad = detected.third
+        rotatedData = rotatedTriple
+        rotW = rotatedTriple.second
+        rotH = rotatedTriple.third
+        autoDetectedQuad = q
         if (!hasManualQuadEdit) {
-            quad = detected.third
+            quad = q
         }
     }
 
-    LaunchedEffect(basePixels, quarterTurns, enhance) {
-        val px = basePixels ?: return@LaunchedEffect
-        if (baseW <= 0 || baseH <= 0) return@LaunchedEffect
+    LaunchedEffect(rotatedData, enhance) {
+        val (rPx, rw, rh) = rotatedData ?: return@LaunchedEffect
+        if (rw <= 0 || rh <= 0) return@LaunchedEffect
         val imgBmp = withContext(Dispatchers.Default) {
-            val (rPx, rw, rh) = DocumentCropEngine.rotatePixelsQuarterTurns(px, baseW, baseH, quarterTurns)
             val visPx = if (enhance) DocumentCropEngine.applyContinuousToneEnhance(rPx, rw, rh) else rPx
             val b = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
             b.setPixels(visPx, 0, rw, 0, 0, rw, rh)
@@ -275,7 +287,25 @@ internal fun PerspectiveCropDialog(
                 val stageH = constraints.maxHeight.toFloat()
                 val bmp = displayBitmap
 
-                if (bmp == null || rotW <= 0 || rotH <= 0) {
+                if (decodeFailed) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = "无法解析图片",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.danger,
+                        )
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            border = BorderStroke(1.dp, STAGE_BORDER),
+                        ) {
+                            Text("关闭", color = Color.White)
+                        }
+                    }
+                } else if (bmp == null || rotW <= 0 || rotH <= 0) {
                     CircularProgressIndicator(color = colors.accent)
                 } else {
                     val imgRect = remember(rotW, rotH, stageW, stageH) {
@@ -520,6 +550,15 @@ internal fun PerspectiveCropDialog(
                 }
             }
 
+            if (cropError.isNotEmpty()) {
+                Text(
+                    text = cropError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.danger,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+
             // Bottom Bar: 重置 | 铺满 | 替换原图 [默认关] | 确认
             Row(
                 modifier = Modifier
@@ -589,6 +628,7 @@ internal fun PerspectiveCropDialog(
                     onClick = {
                         if (warpingBusy) return@Button
                         warpingBusy = true
+                        cropError = ""
                         val qSnap = quad
                         val turnsSnap = quarterTurns
                         val presetSnap = aspectPreset
@@ -609,6 +649,8 @@ internal fun PerspectiveCropDialog(
                             warpingBusy = false
                             res.onSuccess { jpegBytes ->
                                 onConfirm(jpegBytes, checkSnap)
+                            }.onFailure { err ->
+                                cropError = err.message ?: "矫正失败"
                             }
                         }
                     },
@@ -676,7 +718,9 @@ internal fun PdfZoneOcrDialog(
         onDispose {
             cancelFlag?.set(true)
             runningJob?.cancel()
-            scope.launch { pdfSession.close() }
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                pdfSession.close()
+            }
         }
     }
 
