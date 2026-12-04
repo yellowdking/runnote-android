@@ -6,8 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,7 +30,6 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,7 +67,6 @@ import com.yellowdking.runnote.ui.theme.parseHexColor
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MindMapNodeEditDialog(
     target: MindMapNode,
@@ -88,6 +84,7 @@ internal fun MindMapNodeEditDialog(
     var nodeNotes by remember(latestTarget.id) { mutableStateOf(latestTarget.notes) }
     var nodeColor by remember(latestTarget.id) { mutableStateOf(latestTarget.color) }
     var nodeParentId by remember(latestTarget.id) { mutableStateOf(latestTarget.parentId) }
+    var showParentPicker by remember(latestTarget.id) { mutableStateOf(false) }
     val validParents = remember(latestTarget.id, allTreeRows, nodesSnapshot) {
         if (isRoot) {
             emptyList()
@@ -131,22 +128,35 @@ internal fun MindMapNodeEditDialog(
                     swatchSize = 26.dp,
                 )
                 if (!isRoot && validParents.isNotEmpty()) {
+                    val parentLabel = validParents.firstOrNull { it.node.id == nodeParentId }?.node?.text?.ifBlank { "节点" }
+                        ?: "选择父节点"
                     Text("父节点", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                        color = colors.bgInset,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(RunNoteRadii.sm))
+                            .clickable { showParentPicker = true },
                     ) {
-                        for (cand in validParents) {
-                            FilterChip(
-                                selected = nodeParentId == cand.node.id,
-                                onClick = { nodeParentId = cand.node.id },
-                                label = {
-                                    Text(
-                                        text = cand.node.text.ifBlank { "节点" },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = parentLabel,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "更改",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.accent,
                             )
                         }
                     }
@@ -212,6 +222,55 @@ internal fun MindMapNodeEditDialog(
             }
         },
     )
+
+    if (showParentPicker) {
+        AlertDialog(
+            onDismissRequest = { showParentPicker = false },
+            containerColor = colors.bgSurface,
+            shape = RoundedCornerShape(RunNoteRadii.modal),
+            title = { Text("选择父节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium) },
+            text = {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(240.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(validParents, key = { it.node.id }) { cand ->
+                        val isCur = cand.node.id == nodeParentId
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            color = if (isCur) colors.accentSoft else colors.bgInset,
+                            border = BorderStroke(1.dp, if (isCur) colors.accent else colors.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = (cand.depth.coerceAtMost(5) * 12).dp)
+                                .clip(RoundedCornerShape(RunNoteRadii.sm))
+                                .clickable {
+                                    nodeParentId = cand.node.id
+                                    showParentPicker = false
+                                },
+                        ) {
+                            Text(
+                                text = cand.node.text.ifBlank { "节点" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isCur) colors.accent else colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showParentPicker = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -659,6 +718,37 @@ internal fun deleteSubtree(nodeId: String, nodesMap: MutableMap<String, MindMapN
     nodesMap.remove(nodeId)
 }
 
+private fun buildChildrenIndex(nodesMap: Map<String, MindMapNode>): Map<String, List<MindMapNode>> {
+    val buckets = HashMap<String, MutableList<MindMapNode>>()
+    for (n in nodesMap.values) {
+        val pid = n.parentId ?: continue
+        buckets.getOrPut(pid) { ArrayList() }.add(n)
+    }
+    for (list in buckets.values) {
+        list.sortWith(compareBy<MindMapNode> { it.order }.thenBy { it.id })
+    }
+    return buckets
+}
+
+private fun computeSubtreeCounts(
+    rootId: String,
+    childrenByParent: Map<String, List<MindMapNode>>,
+): Map<String, Int> {
+    val counts = HashMap<String, Int>()
+    val visited = HashSet<String>()
+    fun walk(id: String): Int {
+        if (!visited.add(id)) return 0
+        var total = 0
+        for (child in childrenByParent[id].orEmpty()) {
+            total += 1 + walk(child.id)
+        }
+        counts[id] = total
+        return total
+    }
+    walk(rootId)
+    return counts
+}
+
 internal fun buildOutlineRows(
     rootId: String,
     nodesMap: Map<String, MindMapNode>,
@@ -666,12 +756,14 @@ internal fun buildOutlineRows(
 ): List<OutlineRow> {
     val rows = ArrayList<OutlineRow>()
     val visited = HashSet<String>()
+    val childrenByParent = buildChildrenIndex(nodesMap)
+    val subtreeCounts = if (!ignoreCollapsed) computeSubtreeCounts(rootId, childrenByParent) else emptyMap()
 
     fun walk(id: String, depth: Int, siblingIndex: Int, siblingCount: Int) {
         if (!visited.add(id)) return
         val node = nodesMap[id] ?: return
-        val children = sortedChildren(id, nodesMap)
-        val hidden = if (!ignoreCollapsed && node.collapsed) countDescendants(id, nodesMap) else 0
+        val children = childrenByParent[id].orEmpty()
+        val hidden = if (!ignoreCollapsed && node.collapsed) subtreeCounts[id] ?: 0 else 0
         rows.add(
             OutlineRow(
                 node = node,
@@ -712,17 +804,8 @@ internal fun computeMindMapLayout(
     onAccent: Color,
 ): Map<String, MindMapLayoutNode> {
     val rootNode = nodesMap[rootId] ?: return emptyMap()
-    val childrenByParent = HashMap<String, List<MindMapNode>>()
-    for (n in nodesMap.values) {
-        val pid = n.parentId
-        if (pid != null) {
-            val list = (childrenByParent[pid] ?: emptyList()) + n
-            childrenByParent[pid] = list
-        }
-    }
-    for (k in childrenByParent.keys.toList()) {
-        childrenByParent[k] = childrenByParent[k].orEmpty().sortedWith(compareBy<MindMapNode> { it.order }.thenBy { it.id })
-    }
+    val childrenByParent = buildChildrenIndex(nodesMap)
+    val subtreeCounts = computeSubtreeCounts(rootId, childrenByParent)
 
     val measured = HashMap<String, MeasuredNodeBox>()
     val visitedMeasure = HashSet<String>()
@@ -775,7 +858,7 @@ internal fun computeMindMapLayout(
         val boxW = (textWDp + padH * 2f + dotExtra + noteExtra + 2f).coerceIn(minW, maxW)
         val minH = if (isRoot) 44f else 36f
         val boxH = max(minH, textHDp + padV * 2f)
-        val hiddenCount = if (node.collapsed) countDescendants(id, nodesMap) else 0
+        val hiddenCount = if (node.collapsed) subtreeCounts[id] ?: 0 else 0
 
         measured[id] = MeasuredNodeBox(
             node = node,
