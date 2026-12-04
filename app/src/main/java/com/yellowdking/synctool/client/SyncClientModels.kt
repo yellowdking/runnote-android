@@ -23,6 +23,7 @@ data class SyncClientConfig(
     val platform: String = defaultPlatform(),
     val tempDir: File? = null,
     val onCertExpiring: ((RelayCertExpiringEvent) -> Unit)? = null,
+    val httpClient: okhttp3.OkHttpClient? = null,
 ) {
     companion object {
         fun defaultPlatform(): String {
@@ -88,6 +89,7 @@ data class SpoolCaps(
     @SerialName("max_manifest_downloads") val maxManifestDownloads: Int = 0,
     @SerialName("max_downloads_per_chunk") val maxDownloadsPerChunk: Int = 0,
     @SerialName("max_deposit_tokens_per_mailbox") val maxDepositTokensPerMailbox: Int = 0,
+    @SerialName("spool_ephemeral_wrap") val spoolEphemeralWrap: Boolean = false,
 )
 
 @Serializable
@@ -101,7 +103,6 @@ data class RelayCaps(
     @SerialName("server_ts") val serverTs: Long = 0L,
     @SerialName("cert_expires_at") val certExpiresAt: Long = 0L,
     @SerialName("cert_rotate_recommended") val certRotateRecommended: Boolean = false,
-    @SerialName("spool_ephemeral_wrap") val spoolEphemeralWrap: Boolean = false,
     @SerialName("crypto_plaintext_block_bytes") val cryptoPlaintextBlockBytes: Int = 65536,
     @SerialName("crypto_block_bytes") val cryptoBlockBytes: Int = 65552,
     val streaming: StreamingCaps = StreamingCaps(),
@@ -174,7 +175,6 @@ data class PairOptions(
     val ttlSec: Int = 300,
     val onOfferReady: (suspend (OfferReadyInfo) -> Unit)? = null,
     val onSASInput: (suspend () -> String)? = null,
-    val onSASRetry: ((attemptsRemaining: Int) -> Unit)? = null,
     val onSASDisplay: ((sas: String) -> Unit)? = null,
     /**
      * Mandatory on Responder when mode == 2 (commit_sas_x25519).
@@ -199,7 +199,6 @@ data class ReceiveOptions(
      * Fails closed (`closeRoom(..., "verify_failed")` + `ERR_SAS_MISMATCH`) if null or returns false.
      */
     val onSASConfirm: (suspend (sas: String) -> Boolean)? = null,
-    val onManifestReady: ((Manifest) -> Unit)? = null,
     val onProgress: ((TransferEvent) -> Unit)? = null,
     val appId: String? = null,
     val autoAck: Boolean = true,
