@@ -55,7 +55,7 @@ class VaultManager internal constructor(
         kdfIterations: Int = VaultCrypto.DEFAULT_PBKDF2_ITERATIONS,
         historyMinIntervalMs: Long = 120_000L,
         historyMaxPerNote: Int = 30,
-        appVersion: String = "3.0.1",
+        appVersion: String = "3.0.2",
     ) : this(
         dataDir = dataDir,
         kdfIterations = kdfIterations,
