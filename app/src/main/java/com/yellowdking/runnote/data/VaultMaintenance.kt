@@ -3,6 +3,7 @@ package com.yellowdking.runnote.data
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -228,64 +229,240 @@ internal fun writeVaultBackupZip(
     return count
 }
 
-internal fun stageAndValidateBackupZip(
+internal data class StagedBackupDir(
+    val stageDir: File,
+    val relativePaths: List<String>,
+) {
+    fun cleanup() {
+        runCatching { stageDir.deleteRecursively() }
+    }
+}
+
+internal interface MigrationKeySealer {
+    fun seal(plaintext: ByteArray): ByteArray?
+    fun unseal(ciphertext: ByteArray): ByteArray?
+    fun clearKey()
+}
+
+internal object AndroidKeyStoreMigrationSealer : MigrationKeySealer {
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val KEY_ALIAS = "com.yellowdking.runnote.sync_migration.v1"
+    private const val GCM_TAG_BITS = 128
+
+    override fun seal(plaintext: ByteArray): ByteArray? = try {
+        val ks = java.security.KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val secretKey = (ks.getKey(KEY_ALIAS, null) as? javax.crypto.SecretKey) ?: run {
+            val kgen = javax.crypto.KeyGenerator.getInstance(
+                android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+                ANDROID_KEYSTORE,
+            )
+            val spec = android.security.keystore.KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                    android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            kgen.init(spec)
+            kgen.generateKey()
+        }
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey)
+        val iv = cipher.iv
+        if (iv == null || iv.isEmpty() || iv.size > 64) {
+            null
+        } else {
+            val ct = cipher.doFinal(plaintext)
+            ByteBuffer.allocate(1 + iv.size + ct.size)
+                .put(iv.size.toByte())
+                .put(iv)
+                .put(ct)
+                .array()
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    override fun unseal(ciphertext: ByteArray): ByteArray? {
+        return try {
+            if (ciphertext.size < 1 + 12 + 16) return null
+            val ivLen = ciphertext[0].toInt() and 0xFF
+            if (ivLen !in 12..64 || ciphertext.size <= 1 + ivLen + 16) return null
+            val ks = java.security.KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val secretKey = ks.getKey(KEY_ALIAS, null) as? javax.crypto.SecretKey ?: return null
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            val spec = javax.crypto.spec.GCMParameterSpec(GCM_TAG_BITS, ciphertext, 1, ivLen)
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, spec)
+            cipher.doFinal(ciphertext, 1 + ivLen, ciphertext.size - 1 - ivLen)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override fun clearKey() {
+        try {
+            val ks = java.security.KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+fun purgeTemporaryExportCache(cacheDir: File, maxAgeMs: Long = 0L): Int {
+    val normRoot = runCatching { cacheDir.canonicalFile }.getOrNull() ?: return 0
+    val nowMs = System.currentTimeMillis()
+    var deleted = 0
+    for (sub in listOf("exports", "shared_media")) {
+        val dir = File(cacheDir, sub)
+        if (!dir.isDirectory) continue
+        val canDir = runCatching { dir.canonicalFile }.getOrNull() ?: continue
+        if (canDir == normRoot || !canDir.path.startsWith(normRoot.path + File.separator)) continue
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && (maxAgeMs <= 0L || (nowMs - f.lastModified()) >= maxAgeMs)) {
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    deleted++
+                }
+            }
+        }
+    }
+    return deleted
+}
+
+internal fun sweepStaleVaultTempFiles(dataDir: File) {
+    runCatching {
+        dataDir.listFiles()?.forEach { child ->
+            val name = child.name
+            if (name.startsWith(".restore_stage_") && child.isDirectory) {
+                runCatching { child.deleteRecursively() }
+            } else if (name.startsWith(".") && name.endsWith(".tmp") && child.isFile) {
+                runCatching { child.delete() }
+            }
+        }
+        for (sub in listOf("notes", "assets", "history", "backups")) {
+            File(dataDir, sub).listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith(".") && f.name.endsWith(".tmp")) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+    }
+}
+
+internal fun prunePreRestoreBackups(backupsDir: File, keep: Int = 2) {
+    val files = backupsDir.listFiles { f ->
+        f.isFile && f.name.startsWith("pre_restore_") && f.name.endsWith(".rnbak")
+    }?.sortedByDescending { it.name } ?: return
+    files.drop(keep.coerceAtLeast(0)).forEach { runCatching { it.delete() } }
+}
+
+internal fun stageAndValidateBackupZipToDisk(
     dataDir: File,
     inputStream: InputStream,
-): LinkedHashMap<String, ByteArray> {
-    val staged = LinkedHashMap<String, ByteArray>()
-    val rootCanonical = dataDir.canonicalFile.toPath()
+    maxEntryBytes: Long = 128L * 1024L * 1024L,
+    maxTotalBytes: Long = 2L * 1024L * 1024L * 1024L,
+    maxEntryCount: Int = 50_000,
+): StagedBackupDir {
+    dataDir.mkdirs()
+    val token = UUID.randomUUID().toString().replace("-", "").take(12)
+    val stageDir = File(dataDir, ".restore_stage_$token")
+    if (!stageDir.mkdirs() && !stageDir.isDirectory) {
+        throw VaultCorruptionException("无法创建恢复暂存目录")
+    }
+    val stageCanonical = stageDir.canonicalFile.toPath()
+    val stagedRelPaths = LinkedHashSet<String>()
 
     try {
+        var totalBytes = 0L
+        var entryCount = 0
+        val buf = ByteArray(16_384)
         ZipInputStream(inputStream).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 val name = entry.name
                 if (!entry.isDirectory) {
+                    entryCount++
+                    if (entryCount > maxEntryCount) {
+                        throw VaultCorruptionException("备份包条目数量超出安全上限")
+                    }
                     if ("\\" in name || ":" in name || name.startsWith("/") || ".." in name.split("/")) {
                         throw VaultCorruptionException("备份包包含非法路径")
                     }
                     val parts = name.split("/")
-                    val allowed = name in setOf("vault.json", "config.enc", "index.enc") ||
-                        (parts.size == 2 && parts[0] == "notes" && parts[1].endsWith(".rn")) ||
-                        (parts.size == 2 && parts[0] == "assets" && parts[1].endsWith(".rna")) ||
-                        (parts.size == 3 && parts[0] == "history" && SAFE_ID_REGEX.matches(parts[1]) && parts[2].endsWith(".rnh"))
-                    if (allowed) {
-                        val targetPath = File(dataDir, name).canonicalFile.toPath()
-                        if (!targetPath.startsWith(rootCanonical)) {
+                    val normalizedRel: String? = when {
+                        name in setOf("vault.json", "config.enc", "index.enc") -> name
+                        parts.size == 2 && parts[0] == "notes" && parts[1].endsWith(".rn") -> {
+                            val stem = parts[1].removeSuffix(".rn")
+                            if (SAFE_ID_REGEX.matches(stem)) "notes/$stem.rn" else null
+                        }
+                        parts.size == 2 && parts[0] == "assets" && parts[1].endsWith(".rna") -> {
+                            val stem = parts[1].removeSuffix(".rna").lowercase()
+                            if (ASSET_ID_REGEX.matches(stem)) "assets/$stem.rna" else null
+                        }
+                        parts.size == 3 && parts[0] == "history" && SAFE_ID_REGEX.matches(parts[1]) && parts[2].endsWith(".rnh") -> {
+                            val vStem = parts[2].removeSuffix(".rnh")
+                            if (SAFE_ID_REGEX.matches(vStem)) "history/${parts[1]}/$vStem.rnh" else null
+                        }
+                        else -> null
+                    }
+                    if (normalizedRel != null) {
+                        val dstFile = File(stageDir, normalizedRel)
+                        val dstCanonical = dstFile.canonicalFile.toPath()
+                        if (!dstCanonical.startsWith(stageCanonical)) {
                             throw VaultCorruptionException("备份包包含越界路径")
                         }
-                        val baos = ByteArrayOutputStream()
-                        val buf = ByteArray(8192)
-                        var n = zis.read(buf)
-                        while (n >= 0) {
-                            if (n > 0) baos.write(buf, 0, n)
-                            n = zis.read(buf)
+                        dstFile.parentFile?.mkdirs()
+                        var entryBytes = 0L
+                        FileOutputStream(dstFile).use { fos ->
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n < 0) break
+                                if (n > 0) {
+                                    entryBytes += n.toLong()
+                                    totalBytes += n.toLong()
+                                    if (entryBytes > maxEntryBytes || totalBytes > maxTotalBytes) {
+                                        throw VaultCorruptionException("备份包体积超出安全上限")
+                                    }
+                                    fos.write(buf, 0, n)
+                                }
+                            }
+                            fos.fd.sync()
                         }
-                        staged[name] = baos.toByteArray()
+                        stagedRelPaths.add(normalizedRel)
                     }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
-    } catch (e: VaultCorruptionException) {
-        throw e
-    } catch (e: Exception) {
-        throw VaultCorruptionException("备份文件已损坏或格式无效", e)
-    }
 
-    val vaultBytes = staged["vault.json"] ?: throw VaultCorruptionException("无效的备份包（缺少 vault.json）")
-    try {
-        val mf = RunNoteJson.decodeFromString<VaultManifest>(vaultBytes.toString(Charsets.UTF_8))
-        if (mf.vaultId.isBlank() || mf.wrappedDek.ciphertext.isBlank()) {
+        val vaultFile = File(stageDir, "vault.json")
+        if (!vaultFile.isFile || "vault.json" !in stagedRelPaths) {
+            throw VaultCorruptionException("无效的备份包（缺少 vault.json）")
+        }
+        if (vaultFile.length() > 1024L * 1024L) {
             throw VaultCorruptionException("备份包清单结构无效")
         }
-    } catch (e: VaultCorruptionException) {
-        throw e
-    } catch (e: Exception) {
-        throw VaultCorruptionException("备份包清单结构无效", e)
+        try {
+            val mf = RunNoteJson.decodeFromString<VaultManifest>(vaultFile.readText(Charsets.UTF_8))
+            if (mf.vaultId.isBlank() || mf.wrappedDek.ciphertext.isBlank()) {
+                throw VaultCorruptionException("备份包清单结构无效")
+            }
+        } catch (e: VaultCorruptionException) {
+            throw e
+        } catch (e: Exception) {
+            throw VaultCorruptionException("备份包清单结构无效", e)
+        }
+        return StagedBackupDir(stageDir = stageDir, relativePaths = stagedRelPaths.toList())
+    } catch (t: Throwable) {
+        runCatching { stageDir.deleteRecursively() }
+        if (t is VaultCorruptionException) throw t
+        if (t is Exception) throw VaultCorruptionException("备份文件已损坏或格式无效", t)
+        throw t
     }
-    return staged
 }
 
 internal fun listNoteHistorySummaries(noteId: String, historyDirForNote: File, key: ByteArray): List<NoteVersionSummary> {
