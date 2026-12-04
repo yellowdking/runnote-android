@@ -4,6 +4,7 @@ import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.synctool.crypto.KeysAndAuth
 import com.yellowdking.synctool.envelope.CachedManifestEntry
+import com.yellowdking.synctool.envelope.DEFAULT_SEEN_MSG_MAX_ENTRIES
 import com.yellowdking.synctool.envelope.DEFAULT_SEEN_MSG_MIN_ENTRIES
 import com.yellowdking.synctool.envelope.DEFAULT_SEEN_MSG_RETENTION_DAYS
 import com.yellowdking.synctool.envelope.DeviceCard
@@ -43,6 +44,9 @@ data class PersistedSyncState(
  */
 class VaultKeyStore(
     private val vault: VaultManager,
+    internal val minSeenMsgEntries: Int = DEFAULT_SEEN_MSG_MIN_ENTRIES,
+    internal val maxSeenMsgEntries: Int = DEFAULT_SEEN_MSG_MAX_ENTRIES,
+    internal val nowSecProvider: () -> Long = { System.currentTimeMillis() / 1000L },
 ) : KeyStore {
     private val mutex = Mutex()
     private var loaded = false
@@ -57,6 +61,7 @@ class VaultKeyStore(
     private val devices = LinkedHashMap<String, DeviceCard>()
     private val pendingTokenDeletes = LinkedHashSet<String>()
     private val seenMsgs = LinkedHashMap<String, SeenMsgEntry>()
+    internal var minSeenAtCache: Long? = null
     private var replayWatermarkTs: Long = 0L
     private val sealedManifestCache = LinkedHashMap<String, String>()
     private val sealedCheckpoints = LinkedHashMap<String, String>()
@@ -92,6 +97,7 @@ class VaultKeyStore(
                 pendingTokenDeletes.clear()
                 pendingTokenDeletes.addAll(state.pendingTokenDeletes)
                 seenMsgs.clear()
+                minSeenAtCache = null
                 seenMsgs.putAll(state.seenMsgs)
                 replayWatermarkTs = state.replayWatermarkTs
                 sealedManifestCache.clear()
@@ -179,6 +185,7 @@ class VaultKeyStore(
         devices.clear()
         pendingTokenDeletes.clear()
         seenMsgs.clear()
+        minSeenAtCache = null
         replayWatermarkTs = 0L
         sealedManifestCache.clear()
         sealedCheckpoints.clear()
@@ -250,7 +257,7 @@ class VaultKeyStore(
 
     override suspend fun listAllDevices(): List<DeviceCard> = mutex.withLock {
         ensureLoadedLocked()
-        devices.values.sortedBy { it.pairedAt }
+        devices.values.sortedBy { it.deviceId }
     }
 
     override suspend fun getDevice(deviceId: String): DeviceCard? = mutex.withLock {
@@ -362,14 +369,82 @@ class VaultKeyStore(
     override suspend fun markSeenMsgId(msgId: String, createdAt: Long, seenAt: Long) = mutex.withLock {
         ensureLoadedLocked()
         val id = msgId.trim().lowercase()
+        val prev = seenMsgs[id]
         seenMsgs[id] = SeenMsgEntry(msgId = id, createdAt = createdAt, seenAt = seenAt)
-        if (seenMsgs.size > DEFAULT_SEEN_MSG_MIN_ENTRIES) {
-            val nowSec = System.currentTimeMillis() / 1000L
+        val curMin = minSeenAtCache
+        if (prev != null && curMin != null && prev.seenAt == curMin && seenAt > curMin) {
+            minSeenAtCache = null
+        } else if (seenMsgs.size == 1) {
+            minSeenAtCache = seenAt
+        } else if (curMin != null && seenAt < curMin) {
+            minSeenAtCache = seenAt
+        }
+
+        if (seenMsgs.size > minSeenMsgEntries) {
+            val nowSec = nowSecProvider()
             val cutoff = nowSec - DEFAULT_SEEN_MSG_RETENTION_DAYS * 86_400L
-            val sorted = seenMsgs.values.sortedBy { it.seenAt }
-            for (entry in sorted) {
-                if (seenMsgs.size <= DEFAULT_SEEN_MSG_MIN_ENTRIES) break
-                if (entry.seenAt < cutoff) {
+            val overMax = seenMsgs.size - maxSeenMsgEntries
+            var handledFastPath = false
+            if (overMax <= 0) {
+                var m = minSeenAtCache
+                if (m == null) {
+                    for (e in seenMsgs.values) {
+                        if (m == null || e.seenAt < m) m = e.seenAt
+                    }
+                    minSeenAtCache = m
+                }
+                if (m != null && m >= cutoff) {
+                    handledFastPath = true
+                }
+            } else if (overMax == 1) {
+                val m = minSeenAtCache
+                if (m != null && m >= cutoff) {
+                    var victim: SeenMsgEntry? = null
+                    var secondSeenAt: Long? = null
+                    for (e in seenMsgs.values) {
+                        val v = victim
+                        if (v == null) {
+                            victim = e
+                            continue
+                        }
+                        val smaller = when {
+                            e.seenAt != v.seenAt -> e.seenAt < v.seenAt
+                            e.createdAt != v.createdAt -> e.createdAt < v.createdAt
+                            else -> e.msgId < v.msgId
+                        }
+                        if (smaller) {
+                            if (secondSeenAt == null || v.seenAt < secondSeenAt) secondSeenAt = v.seenAt
+                            victim = e
+                        } else if (secondSeenAt == null || e.seenAt < secondSeenAt) {
+                            secondSeenAt = e.seenAt
+                        }
+                    }
+                    if (victim != null) {
+                        seenMsgs.remove(victim.msgId)
+                        if (victim.createdAt > replayWatermarkTs) {
+                            replayWatermarkTs = victim.createdAt
+                        }
+                    }
+                    minSeenAtCache = secondSeenAt
+                    handledFastPath = true
+                }
+            }
+
+            if (!handledFastPath) {
+                val sorted = seenMsgs.values.sortedWith(
+                    compareBy<SeenMsgEntry>({ it.seenAt }, { it.createdAt }, { it.msgId })
+                )
+                minSeenAtCache = null
+                for (entry in sorted) {
+                    val needCapEvict = seenMsgs.size > maxSeenMsgEntries
+                    if (!needCapEvict && seenMsgs.size <= minSeenMsgEntries) {
+                        minSeenAtCache = entry.seenAt
+                        break
+                    }
+                    if (!needCapEvict && entry.seenAt >= cutoff) {
+                        minSeenAtCache = entry.seenAt
+                        break
+                    }
                     seenMsgs.remove(entry.msgId)
                     if (entry.createdAt > replayWatermarkTs) {
                         replayWatermarkTs = entry.createdAt
@@ -378,6 +453,11 @@ class VaultKeyStore(
             }
         }
         persistLocked()
+    }
+
+    internal suspend fun seenMsgCountForTest(): Int = mutex.withLock {
+        ensureLoadedLocked()
+        seenMsgs.size
     }
 
     override suspend fun getReplayWatermark(): Long = mutex.withLock {
