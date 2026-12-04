@@ -364,11 +364,11 @@ class RelayAndParcelTest {
         assertEquals("https://example.com:54843", embedded!!.endpoint)
         assertEquals(keyB64, embedded.accessKey)
 
-        val (parsedRoom, parsedOob) = com.yellowdking.synctool.client.parseRoomInput(oneshotUri)
+        val (parsedRoom, parsedOob) = parseRoomInputCompat(oneshotUri)
         assertEquals("ABCD2345", parsedRoom)
         assertEquals(16, parsedOob.size)
 
-        val (codeRoom, codeOob) = com.yellowdking.synctool.client.parseRoomInput("abcd-2345")
+        val (codeRoom, codeOob) = parseRoomInputCompat("abcd-2345")
         assertEquals("ABCD2345", codeRoom)
         assertEquals(0, codeOob.size)
     }
@@ -376,7 +376,7 @@ class RelayAndParcelTest {
     @Test
     fun synctoolV041ClientHeaderRelayCapsDeployCmdAndErrorMapping() {
         assertEquals(
-            "synctool-kotlin/0.4.2",
+            "synctool-kotlin/1.0",
             com.yellowdking.synctool.client.SyncTransport.CLIENT_AGENT_HEADER,
         )
 
@@ -386,25 +386,28 @@ class RelayAndParcelTest {
         val capsJson = """
             {
               "proto_v": 1,
-              "server_version": "0.4.1",
+              "server_version": "0.5.0",
               "features": ["pipe_v1", "sse_events", "spool_v1", "spool_ephemeral_wrap"],
               "profile": "standard",
-              "spool_ephemeral_wrap": true
+              "spool": {
+                "enabled": true,
+                "spool_ephemeral_wrap": true
+              }
             }
         """.trimIndent()
         val caps = com.yellowdking.synctool.envelope.ManifestCodec.json.decodeFromString(
             com.yellowdking.synctool.client.RelayCaps.serializer(),
             capsJson,
         )
-        assertEquals("0.4.1", caps.serverVersion)
-        assertTrue(caps.spoolEphemeralWrap)
+        assertEquals("0.5.0", caps.serverVersion)
+        assertTrue(caps.spool.spoolEphemeralWrap)
         assertTrue("spool_ephemeral_wrap" in caps.features)
 
         val defaultCaps = com.yellowdking.synctool.envelope.ManifestCodec.json.decodeFromString(
             com.yellowdking.synctool.client.RelayCaps.serializer(),
             """{"proto_v":1}""",
         )
-        assertFalse(defaultCaps.spoolEphemeralWrap)
+        assertFalse(defaultCaps.spool.spoolEphemeralWrap)
 
         val allCodes = listOf(
             com.yellowdking.synctool.envelope.ErrorCode.ERR_BAD_REQUEST,
@@ -725,8 +728,8 @@ class RelayAndParcelTest {
                                     var respJson = "{}"
                                     synchronized(roomMessages) {
                                         when {
-                                            path == "/v1/capabilities" -> {
-                                                respJson = """{"proto_v":1,"server_version":"0.4.2","spool":{"enabled":false},"streaming":{"enabled":true}}"""
+                                            path == "/v1/caps" || path == "/v1/capabilities" -> {
+                                                respJson = """{"proto_v":1,"server_version":"0.5.0","spool":{"enabled":false},"streaming":{"enabled":true}}"""
                                             }
                                             path == "/v1/rooms" && reqMethod == "POST" -> {
                                                 val obj = com.yellowdking.runnote.data.RunNoteJson.parseToJsonElement(reqBody).let { it as kotlinx.serialization.json.JsonObject }
@@ -812,8 +815,8 @@ class RelayAndParcelTest {
             var inputCallCount = 0
 
             val jobA = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                clientA.initiateDeviceBind(
-                    com.yellowdking.synctool.client.PairOptions(
+                clientA.initiateDeviceBindCancelSafe(
+                    options = com.yellowdking.synctool.client.PairOptions(
                         mode = com.yellowdking.synctool.crypto.Handshake.MODE_COMMIT_SAS,
                         onOfferReady = { info -> offerCodeDeferred.complete(info.displayCode) },
                         onSASInput = {
@@ -825,12 +828,12 @@ class RelayAndParcelTest {
                                 realSas
                             }
                         },
-                        onSASRetry = { rem -> retryCounts.add(rem) },
-                    )
+                    ),
+                    onSasRetry = { rem -> retryCounts.add(rem) },
                 )
             }
             val code1 = offerCodeDeferred.await()
-            val pairedOnB = clientB.acceptDeviceBind(
+            val pairedOnB = clientB.acceptDeviceBindCancelSafe(
                 pairInput = code1,
                 options = com.yellowdking.synctool.client.PairOptions(
                     onSASDisplay = { sas -> displayedSasDeferred.complete(sas) },
@@ -849,7 +852,7 @@ class RelayAndParcelTest {
 
             val initJob2 = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 runCatching {
-                    clientA.initiateDeviceBind(
+                    clientA.initiateDeviceBindCancelSafe(
                         com.yellowdking.synctool.client.PairOptions(
                             mode = com.yellowdking.synctool.crypto.Handshake.MODE_COMMIT_SAS,
                             onOfferReady = { info -> offerCode2.complete(info.displayCode) },
@@ -860,7 +863,7 @@ class RelayAndParcelTest {
             }
             val respJob2 = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 runCatching {
-                    clientB.acceptDeviceBind(
+                    clientB.acceptDeviceBindCancelSafe(
                         pairInput = offerCode2.await(),
                         options = com.yellowdking.synctool.client.PairOptions(
                             onSASDisplay = { sas -> sasShownOnB.complete(sas) },
@@ -928,5 +931,82 @@ class RelayAndParcelTest {
             }.forEach { runCatching { it.close() } }
             acceptThread.join(1_000L)
         }
+    }
+
+    @Test
+    fun vaultKeyStoreListAllDevicesAndAmortizedO1SeenMsgEviction() = runBlocking {
+        assertEquals(65_536, com.yellowdking.synctool.envelope.DEFAULT_SEEN_MSG_MAX_ENTRIES)
+        val defaultKs = VaultKeyStore(vault)
+        assertEquals(65_536, defaultKs.maxSeenMsgEntries)
+
+        fun card(id: String, pairedAt: Long, revoked: Boolean) = DeviceCard(
+            deviceId = id,
+            label = "Dev-$id",
+            platform = "windows",
+            signPk = "AAAA",
+            kemPk = "BBBB",
+            issuedAt = pairedAt,
+            cardSig = "CCCC",
+            pairedAt = pairedAt,
+            revoked = revoked,
+        )
+
+        defaultKs.putDevice(card("dev_c", pairedAt = 300L, revoked = false))
+        defaultKs.putDevice(card("dev_a", pairedAt = 100L, revoked = true))
+        defaultKs.putDevice(card("dev_b", pairedAt = 200L, revoked = false))
+
+        // listDevices() filters !revoked sorted by pairedAt; listAllDevices() returns ALL devices sorted by deviceId
+        assertEquals(listOf("dev_b", "dev_c"), defaultKs.listDevices().map { it.deviceId })
+        assertEquals(listOf("dev_a", "dev_b", "dev_c"), defaultKs.listAllDevices().map { it.deviceId })
+        assertTrue(defaultKs.listAllDevices().first().revoked)
+
+        // Reload into a fresh VaultKeyStore instance and verify persistence + minSeenAtCache reset
+        var fakeNow = 10_000L
+        val ks = VaultKeyStore(
+            vault = vault,
+            minSeenMsgEntries = 3,
+            maxSeenMsgEntries = 5,
+            nowSecProvider = { fakeNow },
+        )
+        assertEquals(listOf("dev_a", "dev_b", "dev_c"), ks.listAllDevices().map { it.deviceId })
+        assertEquals(null, ks.minSeenAtCache)
+
+        // Populate 5 fresh seenMsgs -> hits O(1) minSeenAtCache fast path without evicting
+        for (i in 1..5) {
+            ks.markSeenMsgId("msg_$i", createdAt = 200L + i, seenAt = 100L + i)
+        }
+        assertEquals(5, ks.seenMsgCountForTest())
+        assertEquals(101L, ks.minSeenAtCache)
+        assertEquals(0L, ks.getReplayWatermark())
+
+        // 6th entry (overMax == 1) -> O(1) linear victim pass evicts msg_1 (seenAt=101, createdAt=201) & promotes secondSeenAt=102
+        ks.markSeenMsgId("msg_6", createdAt = 206L, seenAt = 106L)
+        assertEquals(5, ks.seenMsgCountForTest())
+        assertFalse(ks.hasSeenMsgId("msg_1"))
+        assertTrue(ks.hasSeenMsgId("msg_6"))
+        assertEquals(102L, ks.minSeenAtCache)
+        assertEquals(201L, ks.getReplayWatermark())
+
+        // Updating current min entry (msg_2) with newer seenAt recomputes minSeenAtCache=103; next insert evicts msg_3 (seenAt=103, createdAt=203)
+        ks.markSeenMsgId("msg_2", createdAt = 202L, seenAt = 999L)
+        assertEquals(103L, ks.minSeenAtCache)
+        ks.markSeenMsgId("msg_7", createdAt = 207L, seenAt = 107L)
+        assertEquals(5, ks.seenMsgCountForTest())
+        assertFalse(ks.hasSeenMsgId("msg_3"))
+        assertEquals(104L, ks.minSeenAtCache)
+        assertEquals(203L, ks.getReplayWatermark())
+
+        // Advance clock past 30-day retention -> expired entries older than cutoff evicted down to minSeenMsgEntries (3)
+        fakeNow += 31L * 86_400L
+        ks.markSeenMsgId("msg_8", createdAt = 500L, seenAt = fakeNow)
+        assertEquals(3, ks.seenMsgCountForTest())
+        assertTrue(ks.getReplayWatermark() >= 205L)
+
+        // clearMemory() resets minSeenAtCache; reloading from encrypted vault restores surviving entries & watermark
+        ks.clearMemory()
+        assertEquals(null, ks.minSeenAtCache)
+        assertEquals(3, ks.seenMsgCountForTest())
+        assertTrue(ks.hasSeenMsgId("msg_8"))
+        assertTrue(ks.getReplayWatermark() >= 205L)
     }
 }
