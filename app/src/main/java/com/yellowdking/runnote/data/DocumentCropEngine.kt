@@ -794,7 +794,36 @@ object DocumentCropEngine {
             }
         }
 
-        // Cue 2: Polarity-split Sobel border line intersection
+        // Cue 2: Center-region-seeded surface mask (captures classroom slides/boards/pages surrounded by clutter)
+        val centerSamples = ArrayList<Int>(256)
+        val cx0 = (lw * 0.28).toInt(); val cx1 = (lw * 0.72).toInt().coerceAtLeast(cx0 + 1)
+        val cy0 = (lh * 0.28).toInt(); val cy1 = (lh * 0.72).toInt().coerceAtLeast(cy0 + 1)
+        var cy = cy0
+        while (cy < cy1) {
+            val row = cy * lw
+            var cx = cx0
+            while (cx < cx1) {
+                centerSamples.add(blurY[row + cx])
+                cx += 2
+            }
+            cy += 2
+        }
+        if (centerSamples.size >= 16) {
+            centerSamples.sort()
+            val p15 = centerSamples[(centerSamples.size * 0.15).toInt()]
+            val p85 = centerSamples[(centerSamples.size * 0.85).toInt()]
+            val tol = ((p85 - p15) * 0.75 + 14.0).roundToInt().coerceIn(16, 48)
+            val centerCand = detectBandQuad(blurY, lw, lh, p15 - tol, p85 + tol)
+            if (centerCand != null) {
+                val sc = scoreQuad(centerCand)
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestQuad = centerCand
+                }
+            }
+        }
+
+        // Cue 3: Polarity-split Sobel border line intersection
         val sobelCand = detectSobelBorderQuad(gxArr, gyArr, magArr, lw, lh)
         if (sobelCand != null) {
             val sc = scoreQuad(sobelCand)
@@ -805,6 +834,74 @@ object DocumentCropEngine {
         }
 
         return bestQuad ?: NormalizedQuad.DEFAULT_INSET
+    }
+
+    private fun detectBandQuad(
+        blurY: IntArray,
+        lw: Int,
+        lh: Int,
+        minLuma: Int,
+        maxLuma: Int,
+    ): NormalizedQuad? {
+        val total = lw * lh
+        val visited = BooleanArray(total)
+        val queue = IntArray(total)
+        var bestComp: IntArray? = null
+        var bestCount = 0
+
+        for (start in 0 until total) {
+            if (visited[start]) continue
+            if (blurY[start] !in minLuma..maxLuma) {
+                visited[start] = true
+                continue
+            }
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            visited[start] = true
+            var borderTouches = 0
+            while (head < tail) {
+                val cur = queue[head++]
+                val cy = cur / lw
+                val cx = cur % lw
+                if (cx == 0 || cx == lw - 1 || cy == 0 || cy == lh - 1) borderTouches++
+                for (d in 0 until 4) {
+                    val nx = cx + (if (d == 0) 1 else if (d == 1) -1 else 0)
+                    val ny = cy + (if (d == 2) 1 else if (d == 3) -1 else 0)
+                    if (nx in 0 until lw && ny in 0 until lh) {
+                        val nIdx = ny * lw + nx
+                        if (!visited[nIdx] && blurY[nIdx] in minLuma..maxLuma) {
+                            visited[nIdx] = true
+                            queue[tail++] = nIdx
+                        }
+                    }
+                }
+            }
+            val frac = tail.toDouble() / total.toDouble()
+            val perim = 2 * (lw + lh)
+            if (frac in 0.10..0.94 && borderTouches < perim * 0.68 && tail > bestCount) {
+                bestCount = tail
+                bestComp = queue.copyOfRange(0, tail)
+            }
+        }
+
+        val comp = bestComp ?: return null
+        val inComp = BooleanArray(total)
+        for (idx in comp) inComp[idx] = true
+        val boundary = ArrayList<Point2D>(min(comp.size, 2048))
+        for (idx in comp) {
+            val cy = idx / lw
+            val cx = idx % lw
+            val isBnd = cx == 0 || cx == lw - 1 || cy == 0 || cy == lh - 1 ||
+                !inComp[idx - 1] || !inComp[idx + 1] || !inComp[idx - lw] || !inComp[idx + lw]
+            if (isBnd) {
+                boundary.add(Point2D(cx.toDouble() / (lw - 1).toDouble(), cy.toDouble() / (lh - 1).toDouble()))
+            }
+        }
+        if (boundary.size < 12) return null
+        val hull = convexHull2D(boundary)
+        if (hull.size < 4) return null
+        return fitMaxAreaQuadOnHull(hull)
     }
 
     private fun computeOtsuThreshold(values: IntArray): Int {
