@@ -7,7 +7,6 @@ import com.yellowdking.synctool.client.DeliveryMode
 import com.yellowdking.synctool.client.InboxWatchEvent
 import com.yellowdking.synctool.client.PairOptions
 import com.yellowdking.synctool.client.ReceiveOptions
-import com.yellowdking.synctool.client.RoomJoinOutcome
 import com.yellowdking.synctool.client.SendOptions
 import com.yellowdking.synctool.client.SendResult
 import com.yellowdking.synctool.client.SyncClient
@@ -251,7 +250,11 @@ class SyncEngine(
         val prev = keyStore.getLocalLabel()?.trim().orEmpty()
         keyStore.setLocalLabel(clean)
         clientMutex.withLock {
-            activeClient?.updateDeviceLabel(clean)
+            if (activeOfferJob?.isActive != true && activeAcceptJob?.isActive != true) {
+                activeClient?.close()
+                activeClient = null
+            }
+            activeRelayUri = ""
         }
         if (clean != prev) {
             bgScope.launch { broadcastDeviceRenameBestEffort(clean) }
@@ -434,8 +437,8 @@ class SyncEngine(
             var cardResult: DeviceCard? = null
             coroutineScope {
                 val job = launch {
-                    cardResult = client.initiateDeviceBind(
-                        PairOptions(
+                    cardResult = client.initiateDeviceBindCancelSafe(
+                        options = PairOptions(
                             mode = mode,
                             label = effLabel,
                             includeRelay = includeRelay,
@@ -459,7 +462,6 @@ class SyncEngine(
                                     deferred.await()
                                 }
                             },
-                            onSASRetry = onSasRetry,
                             onSASConfirm = { sas ->
                                 if (onSasRequired != null) {
                                     onSasRequired(sas)
@@ -467,7 +469,8 @@ class SyncEngine(
                                     true
                                 }
                             },
-                        )
+                        ),
+                        onSasRetry = onSasRetry,
                     )
                 }
                 activeOfferJob = job
@@ -506,7 +509,7 @@ class SyncEngine(
             coroutineScope {
                 val job = launch {
                     cardResult = withClientForPairInput(cleanInput) { client ->
-                        client.acceptDeviceBind(
+                        client.acceptDeviceBindCancelSafe(
                             pairInput = cleanInput,
                             options = PairOptions(
                                 label = effLabel,
@@ -579,12 +582,12 @@ class SyncEngine(
                                 receiveOptions = ReceiveOptions(
                                     onSASDisplay = onSasDisplay,
                                     onSASConfirm = sasCb,
-                                    onManifestReady = { mf ->
-                                        runCatching { onIncomingManifest?.invoke(ParcelCodec.extractIncomingPreview(mf)) }
-                                    },
                                     appId = RelayConfig.SYNCTOOL_APP_ID,
                                     autoAck = true,
                                 ),
+                                onManifestReady = { mf ->
+                                    runCatching { onIncomingManifest?.invoke(ParcelCodec.extractIncomingPreview(mf)) }
+                                },
                             )
                         ) {
                             is RoomJoinOutcome.Received -> {
@@ -733,10 +736,13 @@ class SyncEngine(
             true
         }.getOrDefault(false)
         if (!revokedViaClient) {
-            if (card.inboundTokenId.isNotBlank()) {
+            val hasToken = card.inboundTokenId.isNotBlank()
+            if (hasToken) {
+                keyStore.putDevice(card.copy(revoked = true, pendingTokenDelete = true))
                 keyStore.addPendingTokenDelete(card.inboundTokenId)
+            } else {
+                keyStore.deleteDevice(card.deviceId)
             }
-            keyStore.deleteDevice(card.deviceId)
         }
     }
 
@@ -833,7 +839,7 @@ class SyncEngine(
             var sendResBox: SendResult? = null
             coroutineScope {
                 val job = launch {
-                    sendResBox = client.startOneShotSend(
+                    sendResBox = client.startOneShotSendCancelSafe(
                         parcel = encoded.parcelInput,
                         options = PairOptions(
                             mode = mode,
@@ -859,7 +865,6 @@ class SyncEngine(
                                     deferred.await()
                                 }
                             },
-                            onSASRetry = onSasRetry,
                             onSASConfirm = { sas ->
                                 if (onSasRequired != null) {
                                     onSasRequired(sas)
@@ -868,6 +873,7 @@ class SyncEngine(
                                 }
                             },
                         ),
+                        onSasRetry = onSasRetry,
                     )
                 }
                 activeOfferJob = job
@@ -907,7 +913,7 @@ class SyncEngine(
             coroutineScope {
                 val job = launch {
                     val received = withClientForPairInput(cleanInput) { client ->
-                        client.receiveOneShot(
+                        client.receiveOneShotWithPreview(
                             pairInput = cleanInput,
                             options = ReceiveOptions(
                                 onSASDisplay = onSasDisplay,
@@ -918,12 +924,12 @@ class SyncEngine(
                                         true
                                     }
                                 },
-                                onManifestReady = { mf ->
-                                    runCatching { onIncomingManifest?.invoke(ParcelCodec.extractIncomingPreview(mf)) }
-                                },
                                 appId = RelayConfig.SYNCTOOL_APP_ID,
                                 autoAck = true,
                             ),
+                            onManifestReady = { mf ->
+                                runCatching { onIncomingManifest?.invoke(ParcelCodec.extractIncomingPreview(mf)) }
+                            },
                         )
                     }
                     observeVerifiedSenderManifest(received.manifest)
