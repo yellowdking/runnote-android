@@ -537,4 +537,312 @@ class OcrClientTest {
         assertTrue(res.merged.text.startsWith("> 第一章 系统概览（P1-12）"))
         assertEquals(12 to 12, progressSteps.last())
     }
+
+    @Test
+    fun v070Concurrent401SingleFlightFailedTicketRefresh() = runTest {
+        OcrClient.clearSessionCache()
+        val handshakeCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val n = handshakeCalls.incrementAndGet()
+                        Thread.sleep(35)
+                        val nowSec = System.currentTimeMillis() / 1000L
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"protocol":"OHP-v1","ticket":"v1.gen.$n","server_nonce":"00112233445566778899aabbccddeeff","server_time":$nowSec,"expires_in":600}""")
+                    }
+                    "/v1/models" -> MockResponse().setResponseCode(200).setBody("""{"data":[]}""")
+                    "/v1/ocr?format=text" -> {
+                        val tk = request.getHeader("X-OCR-Ticket")
+                        if (tk == "v1.gen.1") {
+                            // Server restarted -> all concurrent requests carrying stale v1.gen.1 receive 401
+                            MockResponse()
+                                .setResponseCode(401)
+                                .addHeader("X-OCR-Server-Time", "${System.currentTimeMillis() / 1000L}")
+                        } else if (tk == "v1.gen.2") {
+                            MockResponse().setResponseCode(200).setBody("单飞刷新成功")
+                        } else {
+                            MockResponse().setResponseCode(429).setBody("""{"detail":"redundant_handshake"}""")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val port = server.port
+        assertTrue(OcrClient.ping("127.0.0.1", port).ok)
+        assertEquals(1, handshakeCalls.get())
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val batch = coroutineScope {
+            (1..6).map {
+                async(Dispatchers.IO) {
+                    OcrClient.recognizeBytes(img, host = "127.0.0.1", port = port)
+                }
+            }.awaitAll()
+        }
+        assertTrue(batch.all { it.ok && it.text == "单飞刷新成功" })
+        // 1 initial ping handshake + ONLY 1 single-flight refresh across all 6 concurrent 401s!
+        assertEquals(2, handshakeCalls.get())
+    }
+
+    @Test
+    fun v070ServerTimeHeaderFallbackOn409And401() = runTest {
+        OcrClient.clearSessionCache()
+        val handshakeCalls = AtomicInteger(0)
+        val ocrCalls = AtomicInteger(0)
+        val skewedServerSec = System.currentTimeMillis() / 1000L + 900L
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val n = handshakeCalls.incrementAndGet()
+                        assertTrue(!request.getHeader("X-OCR-Proof").isNullOrBlank())
+                        if (n == 1) {
+                            // Return 409 with X-OCR-Server-Time header ONLY (non-JSON body)
+                            MockResponse()
+                                .setResponseCode(409)
+                                .addHeader("X-OCR-Server-Time", skewedServerSec.toString())
+                                .setBody("clock_skew")
+                        } else {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody("""{"protocol":"OHP-v1","ticket":"v1.hdr.$n","server_nonce":"aabbccddeeff00112233445566778899","expires_in":600}""")
+                        }
+                    }
+                    "/v1/models" -> {
+                        val reqTs = request.getHeader("X-OCR-Timestamp")?.toLongOrNull() ?: 0L
+                        assertTrue("Expected calibrated timestamp near $skewedServerSec, got $reqTs", kotlin.math.abs(reqTs - skewedServerSec) <= 30L)
+                        MockResponse().setResponseCode(200).setBody("""{"data":[]}""")
+                    }
+                    "/v1/ocr?format=text" -> MockResponse().setResponseCode(200).setBody("ok")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        // First test: 409 header-only calibration on handshake
+        val pingOk = OcrClient.ping("127.0.0.1", server.port)
+        assertTrue(pingOk.ok)
+        assertEquals(2, handshakeCalls.get())
+
+        // Second test: 401 header-only calibration on /v1/ocr followed by re-handshake accepting shifted clock
+        val shiftedTarget = skewedServerSec + 600L
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val n = handshakeCalls.incrementAndGet()
+                        assertTrue(!request.getHeader("X-OCR-Proof").isNullOrBlank())
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"protocol":"OHP-v1","ticket":"v1.hdr.$n","server_nonce":"aabbccddeeff00112233445566778899","expires_in":600}""")
+                    }
+                    "/v1/ocr?format=text" -> {
+                        val c = ocrCalls.incrementAndGet()
+                        if (c == 1) {
+                            MockResponse()
+                                .setResponseCode(401)
+                                .addHeader("X-OCR-Server-Time", shiftedTarget.toString())
+                        } else {
+                            val reqTs = request.getHeader("X-OCR-Timestamp")?.toLongOrNull() ?: 0L
+                            assertTrue("Expected calibrated 401 retry ts near $shiftedTarget, got $reqTs", kotlin.math.abs(reqTs - shiftedTarget) <= 30L)
+                            MockResponse().setResponseCode(200).setBody("401响应头校时成功")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val recRes = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
+        assertTrue(recRes.ok)
+        assertEquals("401响应头校时成功", recRes.text)
+    }
+
+    @Test
+    fun v070DualClockExpiryAndAdaptiveRefreshMargin() = runTest {
+        OcrClient.clearSessionCache()
+        assertEquals(5.0, OcrClient.computeRefreshMarginSec(15.0), 1e-6)
+        assertEquals(10.0, OcrClient.computeRefreshMarginSec(50.0), 1e-6)
+        assertEquals(60.0, OcrClient.computeRefreshMarginSec(600.0), 1e-6)
+
+        var fakeMono = 1_000.0
+        var fakeWall = 1_700_000_000.0
+        OcrClient.monoTimeSecProvider = { fakeMono }
+        OcrClient.wallTimeSecProvider = { fakeWall }
+
+        val handshakeCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> {
+                        val n = handshakeCalls.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"protocol":"OHP-v1","ticket":"v1.clk.$n","server_nonce":"00112233445566778899aabbccddeeff","server_time":${fakeWall.toLong()},"expires_in":100}""")
+                    }
+                    "/v1/ocr?format=text" -> MockResponse().setResponseCode(200).setBody(request.getHeader("X-OCR-Ticket").orEmpty())
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        // expires_in=100s -> adaptive margin = 20s -> fresh while remaining > 20s
+        val r1 = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
+        assertEquals("v1.clk.1", r1.text)
+        assertEquals(1, handshakeCalls.get())
+
+        // Simulate Android Doze/suspend: monotonic clock barely advanced (+5s), but wall clock advanced +85s (remaining 15s <= 20s margin!)
+        fakeMono += 5.0
+        fakeWall += 85.0
+        val r2 = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
+        assertEquals("v1.clk.2", r2.text)
+        assertEquals(2, handshakeCalls.get())
+
+        // Simulate wall clock frozen/rolled back (+0s) while monotonic clock advanced +85s -> monotonic expiry ALSO triggers refresh!
+        fakeMono += 85.0
+        val r3 = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
+        assertEquals("v1.clk.3", r3.text)
+        assertEquals(3, handshakeCalls.get())
+    }
+
+    @Test
+    fun v070Http3xxRedirectBlockedAndNoHeaderLeak() = runTest {
+        OcrClient.clearSessionCache()
+        assertFalse(OcrClient.defaultHttpClient.followRedirects)
+        assertFalse(OcrClient.defaultHttpClient.followSslRedirects)
+
+        val hitPaths = java.util.Collections.synchronizedList(ArrayList<String>())
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                hitPaths.add(p)
+                return when (p) {
+                    "/v1/handshake" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"protocol":"OHP-v1","ticket":"v1.redir","server_nonce":"00112233445566778899aabbccddeeff","expires_in":600}""")
+                    "/v1/ocr?format=text" -> MockResponse()
+                        .setResponseCode(302)
+                        .addHeader("Location", "http://127.0.0.1:${server.port}/leaked-target")
+                    "/leaked-target" -> MockResponse().setResponseCode(200).setBody("LEAKED")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // Pass a custom OkHttpClient whose followRedirects is true by default -> OcrClient MUST enforce followRedirects(false)!
+        val customRedirectingClient = okhttp3.OkHttpClient.Builder().followRedirects(true).followSslRedirects(true).build()
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val res = OcrClient.recognizeBytes(
+            imageBytes = img,
+            host = "127.0.0.1",
+            port = server.port,
+            httpClient = customRedirectingClient,
+        )
+        assertFalse(res.ok)
+        assertEquals("REDIRECT_BLOCKED", res.code)
+        assertEquals("服务重定向已拦截", res.error)
+        assertFalse("Must never follow 3xx redirect to /leaked-target: $hitPaths", "/leaked-target" in hitPaths)
+    }
+
+    @Test
+    fun v070ResponseSizeCap64MiBAndFastApi422DetailFormatting() = runTest {
+        OcrClient.clearSessionCache()
+        assertEquals(64 * 1024 * 1024, OcrClient.MAX_RESPONSE_BYTES)
+
+        // Direct stream limit check
+        try {
+            OcrClient.readStreamWithLimit(java.io.ByteArrayInputStream(ByteArray(128)), maxBytes = 64)
+            fail("Expected ResponseTooLargeException")
+        } catch (_: OcrClient.ResponseTooLargeException) {
+            // expected
+        }
+
+        // Builtin host redaction check on FastAPI 422 array detail
+        val (builtinHost, _) = OcrClient.unsealBuiltinEndpoint()
+        val raw422 = """{"detail":[{"loc":["query","pages"],"msg":"页码超出范围 ($builtinHost)"},{"loc":["query","z_main"],"msg":"区域无效"}]}"""
+        val parsedDetail = OcrClient.parseErrorDetail(raw422.toByteArray(Charsets.UTF_8))
+        assertEquals("query.pages: 页码超出范围 ([已隐藏]); query.z_main: 区域无效", parsedDetail)
+        assertFalse(parsedDetail.contains(builtinHost))
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/v1/handshake" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"protocol":"OHP-v1","ticket":"v1.cap","server_nonce":"00112233445566778899aabbccddeeff","expires_in":600}""")
+                    "/v1/ocr?format=text" -> MockResponse()
+                        .setResponseCode(422)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody("""{"detail":[{"loc":["query","pages"],"msg":"页码无效"},{"loc":["body"],"msg":"缺少图像内容"}]}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val r422 = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = server.port)
+        assertFalse(r422.ok)
+        assertEquals("BAD_REQUEST", r422.code)
+        assertEquals("query.pages: 页码无效; body: 缺少图像内容", r422.error)
+
+        // Raw HTTP server advertising > 64 MiB Content-Length -> rejected immediately without allocating > 64 MiB
+        val rawSock = java.net.ServerSocket(0, 10, java.net.InetAddress.getByName("127.0.0.1"))
+        val rawThread = Thread(
+            {
+                repeat(2) {
+                    val s = runCatching { rawSock.accept() }.getOrNull() ?: return@Thread
+                    s.use { conn ->
+                        val ins = java.io.BufferedInputStream(conn.getInputStream())
+                        val hdr = java.io.ByteArrayOutputStream()
+                        var st = 0
+                        while (st < 4) {
+                            val b = ins.read()
+                            if (b < 0) break
+                            hdr.write(b)
+                            st = when {
+                                st == 0 && b == '\r'.code -> 1
+                                st == 1 && b == '\n'.code -> 2
+                                st == 1 && b == '\r'.code -> 1
+                                st == 2 && b == '\r'.code -> 3
+                                st == 3 && b == '\n'.code -> 4
+                                st == 3 && b == '\r'.code -> 1
+                                else -> 0
+                            }
+                        }
+                        val reqLine = String(hdr.toByteArray(), Charsets.ISO_8859_1).lineSequence().firstOrNull().orEmpty()
+                        val out = conn.getOutputStream()
+                        if ("/v1/handshake" in reqLine) {
+                            val jb = """{"protocol":"OHP-v1","ticket":"v1.big","server_nonce":"00112233445566778899aabbccddeeff","expires_in":600}""".toByteArray(Charsets.UTF_8)
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${jb.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                            out.write(jb)
+                        } else {
+                            val overCap = OcrClient.MAX_RESPONSE_BYTES.toLong() + 4096L
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: $overCap\r\nConnection: close\r\n\r\noversized".toByteArray(Charsets.ISO_8859_1))
+                        }
+                        out.flush()
+                    }
+                }
+            },
+            "mock-oversized-ocr",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            val rBig = OcrClient.recognizeBytes(img, host = "127.0.0.1", port = rawSock.localPort)
+            assertFalse(rBig.ok)
+            assertEquals("RESPONSE_TOO_LARGE", rBig.code)
+            assertEquals("响应体积超出上限", rBig.error)
+        } finally {
+            runCatching { rawSock.close() }
+            rawThread.join(1_000L)
+        }
+    }
 }
