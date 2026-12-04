@@ -231,7 +231,7 @@ class RelayAndParcelTest {
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 7, 8, 9)
         val (assetId, _) = vault.saveAsset(pngBytes, "image/png")
 
-        // Simulate Windows sending HTML/Markdown referencing assetId without content["embeds"]
+        // Simulate Windows sending HTML/Markdown referencing inline assetId + 1 real linked diagram embed
         val winNote = com.yellowdking.runnote.data.Note(
             id = "win-text-embeds-test",
             type = "text",
@@ -239,6 +239,15 @@ class RelayAndParcelTest {
             content = buildJsonObject {
                 put("html", "<p>正文</p><figure data-asset-id=\"$assetId\"><img data-asset-id=\"$assetId\" /></figure>")
                 put("markdown", "正文\n![image](asset://$assetId)")
+                put("embeds", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", "emb-diag-1")
+                        put("sourceNoteId", "topo-src-01")
+                        put("type", "topology")
+                        put("title", "核心网络")
+                        put("assetId", assetId)
+                    })
+                })
             },
         )
         val encoded = ParcelCodec.encodeNoteParcel(
@@ -282,6 +291,10 @@ class RelayAndParcelTest {
             val embeds = res!!.note.content["embeds"] as? kotlinx.serialization.json.JsonArray
             assertNotNull(embeds)
             assertEquals(1, embeds!!.size)
+            val diag = com.yellowdking.runnote.data.parseLinkedDiagramEmbeds(res.note.content)
+            assertEquals(1, diag.size)
+            assertEquals("topo-src-01", diag[0].sourceNoteId)
+            assertEquals("核心网络", diag[0].title)
         } finally {
             peerVault.forceClearMemory()
         }

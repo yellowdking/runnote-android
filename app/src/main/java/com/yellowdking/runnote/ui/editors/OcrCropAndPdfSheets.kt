@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.ui.editors
 
 import android.graphics.Bitmap
+import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,12 +74,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import com.yellowdking.runnote.data.AspectPreset
 import com.yellowdking.runnote.data.DocumentCropEngine
 import com.yellowdking.runnote.data.MultiZoneRecognizeResult
@@ -107,6 +113,19 @@ private val STAGE_BORDER = Color(0xFF2C3432)
 private val ZONE_MAIN_COLOR = Color(0xFF4B8B78)
 private val ZONE_HEADER_COLOR = Color(0xFF4E7FA8)
 private val ZONE_FOOTER_COLOR = Color(0xFFC88A52)
+
+@Composable
+internal fun ConfigureEdgeToEdgeDialogWindow() {
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+    }
+}
 
 @Composable
 internal fun PerspectiveCropDialog(
@@ -202,29 +221,38 @@ internal fun PerspectiveCropDialog(
 
     Dialog(
         onDismissRequest = { if (!warpingBusy) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        ConfigureEdgeToEdgeDialogWindow()
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(STAGE_BG)
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                .systemBarsPadding(),
         ) {
             // Top Bar: 取消 | 区域矫正 | 旋转 | 增强
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(STAGE_SURFACE)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 TextButton(
                     onClick = onDismiss,
                     enabled = !warpingBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
-                    Text("取消", color = Color.White.copy(alpha = 0.85f))
+                    Text(
+                        text = "取消",
+                        color = Color.White.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
 
                 Text(
@@ -232,6 +260,8 @@ internal fun PerspectiveCropDialog(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
+                    maxLines = 1,
+                    softWrap = false,
                 )
 
                 Row(
@@ -255,7 +285,13 @@ internal fun PerspectiveCropDialog(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(3.dp))
-                        Text("旋转", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                        Text(
+                            text = "旋转",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
 
                     Surface(
@@ -269,7 +305,9 @@ internal fun PerspectiveCropDialog(
                             text = "增强",
                             style = MaterialTheme.typography.labelLarge,
                             color = if (enhance) colors.onAccent else Color.White,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                         )
                     }
                 }
@@ -564,33 +602,53 @@ internal fun PerspectiveCropDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(STAGE_SURFACE)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    TextButton(
-                        onClick = {
-                            quad = autoDetectedQuad
-                            hasManualQuadEdit = false
-                        },
-                        enabled = !warpingBusy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = Color.White.copy(alpha = 0.08f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(RunNoteRadii.pill))
+                            .clickable(enabled = !warpingBusy) {
+                                quad = autoDetectedQuad
+                                hasManualQuadEdit = false
+                            },
                     ) {
-                        Text("重置", color = Color.White.copy(alpha = 0.9f))
+                        Text(
+                            text = "重置",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White.copy(alpha = 0.92f),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        )
                     }
-                    TextButton(
-                        onClick = {
-                            quad = NormalizedQuad.FULL
-                            hasManualQuadEdit = true
-                        },
-                        enabled = !warpingBusy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = Color.White.copy(alpha = 0.08f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(RunNoteRadii.pill))
+                            .clickable(enabled = !warpingBusy) {
+                                quad = NormalizedQuad.FULL
+                                hasManualQuadEdit = true
+                            },
                     ) {
-                        Text("铺满", color = Color.White.copy(alpha = 0.9f))
+                        Text(
+                            text = "铺满",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White.copy(alpha = 0.92f),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        )
                     }
                     if (showToggle) {
                         Surface(
@@ -618,11 +676,15 @@ internal fun PerspectiveCropDialog(
                                     text = toggleLabel,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (actionChecked) colors.accent else Color.White.copy(alpha = 0.78f),
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
                     }
                 }
+
+                Spacer(Modifier.width(8.dp))
 
                 Button(
                     onClick = {
@@ -656,6 +718,7 @@ internal fun PerspectiveCropDialog(
                     },
                     enabled = !warpingBusy && displayBitmap != null,
                     shape = RoundedCornerShape(RunNoteRadii.pill),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = colors.onAccent,
@@ -669,7 +732,7 @@ internal fun PerspectiveCropDialog(
                         )
                         Spacer(Modifier.width(6.dp))
                     }
-                    Text("确认")
+                    Text("确认", maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -754,14 +817,17 @@ internal fun PdfZoneOcrDialog(
         onDismissRequest = {
             if (!isRunning) onDismiss()
         },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        ConfigureEdgeToEdgeDialogWindow()
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(STAGE_BG)
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                .systemBarsPadding(),
         ) {
             // Top Bar: 取消 | PDF 识图 | ‹ 第 X/N 页 ›
             Row(

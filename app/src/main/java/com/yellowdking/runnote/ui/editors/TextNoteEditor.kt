@@ -89,6 +89,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
@@ -100,6 +101,8 @@ import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.htmlToMarkdown
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.markdownToHtml
+import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
+import com.yellowdking.runnote.data.stripLegacyDiagramFooterMarkdown
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -126,6 +129,7 @@ private data class TextUndoEntry(
     val body: String,
     val selection: TextRange,
     val embeds: List<TextEmbedItem>,
+    val diagrams: List<LinkedDiagramEmbed>,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -139,6 +143,7 @@ fun TextNoteEditor(
     onShare: () -> Unit,
     onSaveNote: (Note) -> Unit,
     onDeleteNote: () -> Unit,
+    onOpenLinkedNote: ((String) -> Unit)? = null,
     onReplaceNoteAsset: (suspend (oldAssetId: String, newBytes: ByteArray, mime: String) -> ReplacedAssetResult)? = null,
     backgroundScope: CoroutineScope? = null,
 ) {
@@ -153,12 +158,14 @@ fun TextNoteEditor(
     val initialBody = remember(note.id) {
         val md = note.content["markdown"]?.jsonPrimitive?.contentOrNull
         val html = note.content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        if (!md.isNullOrBlank()) md else htmlToMarkdown(html)
+        val raw = if (!md.isNullOrBlank()) md else htmlToMarkdown(html)
+        stripLegacyDiagramFooterMarkdown(raw)
     }
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var bodyField by remember(note.id) { mutableStateOf(TextFieldValue(initialBody)) }
     var embeds by remember(note.id) { mutableStateOf(parseAllEmbeds(note.content, initialBody)) }
+    var linkedDiagrams by remember(note.id) { mutableStateOf(parseLinkedDiagramEmbeds(note.content)) }
     var currentMetaNote by remember(note.id) { mutableStateOf(note) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasDirtyChanges by remember(note.id) { mutableStateOf(false) }
@@ -180,7 +187,13 @@ fun TextNoteEditor(
 
     fun pushUndoEntry(entry: TextUndoEntry) {
         val top = undoStack.lastOrNull()
-        if (top != null && top.title == entry.title && top.body == entry.body && top.embeds == entry.embeds) return
+        if (
+            top != null &&
+            top.title == entry.title &&
+            top.body == entry.body &&
+            top.embeds == entry.embeds &&
+            top.diagrams == entry.diagrams
+        ) return
         undoStack.add(entry)
         if (undoStack.size > MAX_TEXT_HISTORY) {
             undoStack.removeAt(0)
@@ -191,7 +204,12 @@ fun TextNoteEditor(
     fun flushPendingUndoCheckpoint() {
         val pending = pendingUndoCheckpoint ?: return
         pendingUndoCheckpoint = null
-        if (pending.title != title || pending.body != bodyField.text || pending.embeds != embeds) {
+        if (
+            pending.title != title ||
+            pending.body != bodyField.text ||
+            pending.embeds != embeds ||
+            pending.diagrams != linkedDiagrams
+        ) {
             pushUndoEntry(pending)
         }
     }
@@ -200,10 +218,11 @@ fun TextNoteEditor(
         prevTitle: String = title,
         prevBody: String = bodyField.text,
         prevEmbeds: List<TextEmbedItem> = embeds,
+        prevDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         prevSelection: TextRange = bodyField.selection,
     ) {
         flushPendingUndoCheckpoint()
-        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds))
+        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams))
     }
 
     fun recordTypingUndo(
@@ -215,7 +234,7 @@ fun TextNoteEditor(
     ) {
         val now = SystemClock.elapsedRealtime()
         if (pendingUndoCheckpoint == null) {
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams)
             lastTypingEditMs = now
             redoStack.clear()
             return
@@ -229,7 +248,7 @@ fun TextNoteEditor(
             nextText.count { it == '\n' } != prevBody.count { it == '\n' }
         if (now - lastTypingEditMs >= TEXT_UNDO_COALESCE_MS || lenDiff > 12 || hasNewline) {
             flushPendingUndoCheckpoint()
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams)
         }
         lastTypingEditMs = now
         redoStack.clear()
@@ -239,17 +258,32 @@ fun TextNoteEditor(
         newTitle: String = title,
         newBody: String = bodyField.text,
         newEmbeds: List<TextEmbedItem> = embeds,
+        newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         base: Note = currentMetaNote,
     ): Note {
+        val inlineIds = MD_INLINE_IMAGE_REGEX.findAll(newBody).map { it.groupValues[2].lowercase() }.toSet()
+        val bodyWithAllPhotos = buildString {
+            append(newBody)
+            for (img in newEmbeds) {
+                val cleanAid = img.assetId.trim().lowercase()
+                if (cleanAid.isNotEmpty() && cleanAid !in inlineIds) {
+                    if (isNotEmpty() && !endsWith("\n")) append("\n")
+                    append("![图片](asset://$cleanAid)\n")
+                }
+            }
+        }
         val newContent = buildJsonObject {
-            put("html", markdownToHtml(newBody))
-            put("markdown", newBody)
+            put("html", markdownToHtml(bodyWithAllPhotos))
+            put("markdown", bodyWithAllPhotos)
             put("embeds", buildJsonArray {
-                for (item in newEmbeds) {
+                for (diag in newDiagrams) {
                     add(buildJsonObject {
-                        put("assetId", item.assetId)
-                        put("mime", item.mime)
-                        put("name", item.name)
+                        if (diag.id.isNotEmpty()) put("id", diag.id)
+                        put("sourceNoteId", diag.sourceNoteId)
+                        put("type", diag.type)
+                        put("title", diag.title)
+                        put("assetId", diag.assetId)
+                        if (diag.updatedAt.isNotEmpty()) put("updatedAt", diag.updatedAt)
                     })
                 }
             })
@@ -261,12 +295,14 @@ fun TextNoteEditor(
         newTitle: String = title,
         newBody: String = bodyField.text,
         newEmbeds: List<TextEmbedItem> = embeds,
+        newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         base: Note = currentMetaNote,
     ) {
         val updated = buildUpdatedNote(
             newTitle = newTitle,
             newBody = newBody,
             newEmbeds = newEmbeds,
+            newDiagrams = newDiagrams,
             base = base,
         )
         currentMetaNote = updated
@@ -287,6 +323,7 @@ fun TextNoteEditor(
     val latestTitle by rememberUpdatedState(title)
     val latestBody by rememberUpdatedState(bodyField.text)
     val latestEmbeds by rememberUpdatedState(embeds)
+    val latestDiagrams by rememberUpdatedState(linkedDiagrams)
     val latestMeta by rememberUpdatedState(currentMetaNote)
 
     fun flushPendingIfDirty() {
@@ -295,6 +332,7 @@ fun TextNoteEditor(
                 newTitle = latestTitle,
                 newBody = latestBody,
                 newEmbeds = latestEmbeds,
+                newDiagrams = latestDiagrams,
                 base = latestMeta,
             )
             currentMetaNote = updated
@@ -740,7 +778,7 @@ fun TextNoteEditor(
                                 onClick = {
                                     flushPendingUndoCheckpoint()
                                     if (undoStack.isNotEmpty()) {
-                                        redoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds))
+                                        redoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds, linkedDiagrams))
                                         val prev = undoStack.removeAt(undoStack.lastIndex)
                                         title = prev.title
                                         val maxLen = prev.body.length
@@ -750,6 +788,7 @@ fun TextNoteEditor(
                                         )
                                         bodyField = TextFieldValue(prev.body, restoredSel)
                                         embeds = prev.embeds
+                                        linkedDiagrams = prev.diagrams
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -768,7 +807,7 @@ fun TextNoteEditor(
                                 onClick = {
                                     flushPendingUndoCheckpoint()
                                     if (redoStack.isNotEmpty()) {
-                                        undoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds))
+                                        undoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds, linkedDiagrams))
                                         val next = redoStack.removeAt(redoStack.lastIndex)
                                         title = next.title
                                         val maxLen = next.body.length
@@ -778,6 +817,7 @@ fun TextNoteEditor(
                                         )
                                         bodyField = TextFieldValue(next.body, restoredSel)
                                         embeds = next.embeds
+                                        linkedDiagrams = next.diagrams
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -992,14 +1032,14 @@ fun TextNoteEditor(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 320.dp)
-                            .padding(bottom = 48.dp),
+                            .padding(bottom = if (linkedDiagrams.isEmpty()) 48.dp else 16.dp),
                     )
                 } else {
                     val inlineReferencedIds = remember(bodyField.text) {
-                        MD_INLINE_IMAGE_REGEX.findAll(bodyField.text).map { it.groupValues[2] }.toSet()
+                        MD_INLINE_IMAGE_REGEX.findAll(bodyField.text).map { it.groupValues[2].lowercase() }.toSet()
                     }
                     val unreferencedEmbeds = remember(embeds, inlineReferencedIds) {
-                        embeds.filterNot { it.assetId in inlineReferencedIds }
+                        embeds.filterNot { it.assetId.lowercase() in inlineReferencedIds }
                     }
 
                     MarkdownPreviewView(
@@ -1037,7 +1077,7 @@ fun TextNoteEditor(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 4.dp, bottom = 32.dp),
+                                .padding(top = 4.dp, bottom = if (linkedDiagrams.isEmpty()) 32.dp else 8.dp),
                         ) {
                             for (item in unreferencedEmbeds) {
                                 InlineAssetImageBlock(
@@ -1047,9 +1087,31 @@ fun TextNoteEditor(
                                 )
                             }
                         }
-                    } else {
+                    } else if (linkedDiagrams.isEmpty()) {
                         Spacer(Modifier.height(32.dp))
                     }
+                }
+
+                if (linkedDiagrams.isNotEmpty()) {
+                    LinkedDiagramsSection(
+                        diagrams = linkedDiagrams,
+                        vault = vault,
+                        editable = editorMode == "edit",
+                        onOpenDiagram = { targetNoteId ->
+                            flushPendingIfDirty()
+                            onOpenLinkedNote?.invoke(targetNoteId)
+                        },
+                        onRemoveDiagram = { removed ->
+                            pushUndo(title, bodyField.text, embeds, linkedDiagrams)
+                            val nextDiagrams = linkedDiagrams.filterNot {
+                                (it.id.isNotEmpty() && it.id == removed.id) ||
+                                    (it.id.isEmpty() && it.sourceNoteId == removed.sourceNoteId)
+                            }
+                            linkedDiagrams = nextDiagrams
+                            commitSave(newDiagrams = nextDiagrams)
+                        },
+                        modifier = Modifier.padding(top = 4.dp, bottom = 36.dp),
+                    )
                 }
             }
         }
@@ -1286,11 +1348,15 @@ fun TextNoteEditor(
                             }
                             replaceRes.onSuccess { replaced ->
                                 pushUndo(title, bodyField.text, embeds)
-                                val nextMd = replaced.note.content["markdown"]?.jsonPrimitive?.contentOrNull
-                                    ?: bodyField.text.replace("asset://${req.assetId}", "asset://${replaced.newAssetId}")
+                                val nextMd = stripLegacyDiagramFooterMarkdown(
+                                    replaced.note.content["markdown"]?.jsonPrimitive?.contentOrNull
+                                        ?: bodyField.text.replace("asset://${req.assetId}", "asset://${replaced.newAssetId}")
+                                )
                                 val nextEmbeds = parseAllEmbeds(replaced.note.content, nextMd)
+                                val nextDiagrams = parseLinkedDiagramEmbeds(replaced.note.content)
                                 currentMetaNote = replaced.note
                                 embeds = nextEmbeds
+                                linkedDiagrams = nextDiagrams
                                 bodyField = TextFieldValue(nextMd, TextRange(bodyField.selection.start.coerceIn(0, nextMd.length)))
                                 hasDirtyChanges = false
                                 saveStatus = "已保存"

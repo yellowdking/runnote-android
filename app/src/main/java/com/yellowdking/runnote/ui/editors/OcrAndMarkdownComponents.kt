@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -90,11 +92,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.MultiZoneRecognizeResult
 import com.yellowdking.runnote.data.NormalizedQuad
 import com.yellowdking.runnote.data.OcrClient
@@ -518,38 +522,62 @@ internal fun OcrDualModeResultSheet(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedButton(
                     onClick = { onCopy(editableText) },
                     enabled = !switchingBusy && editableText.isNotBlank(),
                     shape = RoundedCornerShape(RunNoteRadii.pill),
-                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(42.dp),
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("复制", color = colors.textPrimary)
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = "复制",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (onSaveIndexOnly != null) {
                     OutlinedButton(
                         onClick = { onSaveIndexOnly(editableText.trim(), assetIds) },
                         enabled = !switchingBusy && editableText.isNotBlank(),
                         shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(42.dp),
                     ) {
-                        Text("仅存索引", color = colors.textPrimary)
+                        Text(
+                            text = "仅存索引",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 Button(
                     onClick = { onPrimaryAction(editableText.trim(), assetIds) },
                     enabled = !switchingBusy && editableText.isNotBlank(),
                     shape = RoundedCornerShape(RunNoteRadii.pill),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = colors.onAccent,
                     ),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(42.dp),
                 ) {
-                    Text(primaryActionLabel)
+                    Text(
+                        text = primaryActionLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -1264,12 +1292,17 @@ internal fun FullscreenImagePreviewDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        ConfigureEdgeToEdgeDialogWindow()
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.92f))
+                .systemBarsPadding()
                 .onSizeChanged { stageSize = it }
                 .pointerInput(item.assetId) {
                     detectTransformGestures { _, pan, zoom, _ ->
@@ -1431,13 +1464,147 @@ internal fun FormatIconButton(
     }
 }
 
+@Composable
+internal fun LinkedDiagramsSection(
+    diagrams: List<LinkedDiagramEmbed>,
+    vault: VaultManager,
+    editable: Boolean,
+    onOpenDiagram: (String) -> Unit,
+    onRemoveDiagram: (LinkedDiagramEmbed) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (diagrams.isEmpty()) return
+    val colors = RunNoteTheme.colors
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "关联图示 (${diagrams.size})",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.textSecondary,
+        )
+        for (emb in diagrams) {
+            val typeLabel = when (emb.type) {
+                "topology" -> "网络拓扑"
+                "mindmap" -> "思维导图"
+                else -> "涂鸦画板"
+            }
+            var snapBitmap by remember(emb.assetId) { mutableStateOf<ImageBitmap?>(null) }
+            LaunchedEffect(emb.assetId) {
+                if (emb.assetId.isNotEmpty()) {
+                    snapBitmap = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val (bytes, _) = vault.getAssetBytes(emb.assetId)
+                            decodeSampledImageBitmap(bytes, maxDim = 960)
+                        }.getOrNull()
+                    }
+                } else {
+                    snapBitmap = null
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.md),
+                color = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RunNoteRadii.md))
+                    .clickable { onOpenDiagram(emb.sourceNoteId) },
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (snapBitmap != null) {
+                        Image(
+                            bitmap = snapBitmap!!,
+                            contentDescription = emb.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(148.dp)
+                                .background(colors.bgInset),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(84.dp)
+                                .background(colors.bgInset),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = typeLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                color = colors.accent.copy(alpha = 0.12f),
+                            ) {
+                                Text(
+                                    text = typeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.accent,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            Text(
+                                text = emb.title.ifBlank { typeLabel },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (editable) {
+                            IconButton(
+                                onClick = { onRemoveDiagram(emb) },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "移除",
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 internal fun parseAllEmbeds(content: JsonObject, markdown: String): List<TextEmbedItem> {
     val result = LinkedHashMap<String, TextEmbedItem>()
     val arr = content["embeds"] as? JsonArray
     if (arr != null) {
         for (el in arr) {
             val obj = el as? JsonObject ?: continue
-            val id = obj["assetId"]?.jsonPrimitive?.contentOrNull ?: continue
+            val srcNoteId = obj["sourceNoteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (srcNoteId.isNotEmpty() && !srcNoteId.equals("undefined", ignoreCase = true)) {
+                continue
+            }
+            val id = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: continue
+            if (id.isEmpty()) continue
             val mime = obj["mime"]?.jsonPrimitive?.contentOrNull ?: "image/png"
             val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "image"
             result[id] = TextEmbedItem(id, mime, name)
@@ -1445,13 +1612,13 @@ internal fun parseAllEmbeds(content: JsonObject, markdown: String): List<TextEmb
     }
     val html = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
     for (match in ASSET_URI_REGEX.findAll("$markdown\n$html")) {
-        val id = match.groupValues[1]
+        val id = match.groupValues[1].lowercase()
         if (id.isNotBlank() && !result.containsKey(id)) {
             result[id] = TextEmbedItem(id, "image/png", "image")
         }
     }
     for (match in DATA_ASSET_REGEX.findAll(html)) {
-        val id = match.groupValues[1]
+        val id = match.groupValues[1].lowercase()
         if (id.isNotBlank() && !result.containsKey(id)) {
             result[id] = TextEmbedItem(id, "image/png", "image")
         }
