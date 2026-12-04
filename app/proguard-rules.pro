@@ -16,6 +16,13 @@
 -keepclasseswithmembers class com.yellowdking.runnote.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.yellowdking.synctool.**$$serializer { *; }
+-keepclassmembers class com.yellowdking.synctool.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.yellowdking.synctool.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 -keepattributes Signature, Exceptions
 
 # OkHttp
