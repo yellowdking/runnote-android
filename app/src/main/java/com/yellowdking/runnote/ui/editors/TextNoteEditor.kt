@@ -1,8 +1,11 @@
 package com.yellowdking.runnote.ui.editors
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -49,8 +52,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,11 +64,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,6 +103,7 @@ import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -110,11 +118,13 @@ import kotlinx.serialization.json.put
 import java.io.File
 
 private const val MAX_TEXT_HISTORY = 50
+private const val TEXT_UNDO_COALESCE_MS = 800L
 private val MD_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
 
 private data class TextUndoEntry(
     val title: String,
     val body: String,
+    val selection: TextRange,
     val embeds: List<TextEmbedItem>,
 )
 
@@ -130,12 +140,14 @@ fun TextNoteEditor(
     onSaveNote: (Note) -> Unit,
     onDeleteNote: () -> Unit,
     onReplaceNoteAsset: (suspend (oldAssetId: String, newBytes: ByteArray, mime: String) -> ReplacedAssetResult)? = null,
+    backgroundScope: CoroutineScope? = null,
 ) {
     val colors = RunNoteTheme.colors
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val bgScope = backgroundScope ?: scope
     val snackbarHostState = remember { SnackbarHostState() }
 
     val initialBody = remember(note.id) {
@@ -158,23 +170,68 @@ fun TextNoteEditor(
     var previewImageItem by remember { mutableStateOf<TextEmbedItem?>(null) }
     var cropRequest by remember { mutableStateOf<PerspectiveCropRequest?>(null) }
     var activePdfSession by remember { mutableStateOf<PdfPreviewSession?>(null) }
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
-    var pendingCameraIsRectify by remember { mutableStateOf(false) }
+    var pendingCameraFilePath by rememberSaveable(note.id) { mutableStateOf<String?>(null) }
+    var pendingCameraIsRectify by rememberSaveable(note.id) { mutableStateOf(false) }
 
     val undoStack = remember(note.id) { mutableStateListOf<TextUndoEntry>() }
     val redoStack = remember(note.id) { mutableStateListOf<TextUndoEntry>() }
+    var pendingUndoCheckpoint by remember(note.id) { mutableStateOf<TextUndoEntry?>(null) }
+    var lastTypingEditMs by remember(note.id) { mutableLongStateOf(0L) }
+
+    fun pushUndoEntry(entry: TextUndoEntry) {
+        val top = undoStack.lastOrNull()
+        if (top != null && top.title == entry.title && top.body == entry.body && top.embeds == entry.embeds) return
+        undoStack.add(entry)
+        if (undoStack.size > MAX_TEXT_HISTORY) {
+            undoStack.removeAt(0)
+        }
+        redoStack.clear()
+    }
+
+    fun flushPendingUndoCheckpoint() {
+        val pending = pendingUndoCheckpoint ?: return
+        pendingUndoCheckpoint = null
+        if (pending.title != title || pending.body != bodyField.text || pending.embeds != embeds) {
+            pushUndoEntry(pending)
+        }
+    }
 
     fun pushUndo(
         prevTitle: String = title,
         prevBody: String = bodyField.text,
         prevEmbeds: List<TextEmbedItem> = embeds,
+        prevSelection: TextRange = bodyField.selection,
     ) {
-        val top = undoStack.lastOrNull()
-        if (top != null && top.title == prevTitle && top.body == prevBody && top.embeds == prevEmbeds) return
-        undoStack.add(TextUndoEntry(prevTitle, prevBody, prevEmbeds))
-        if (undoStack.size > MAX_TEXT_HISTORY) {
-            undoStack.removeAt(0)
+        flushPendingUndoCheckpoint()
+        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds))
+    }
+
+    fun recordTypingUndo(
+        prevTitle: String,
+        prevBody: String,
+        prevSelection: TextRange,
+        nextText: String,
+        isComposing: Boolean,
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        if (pendingUndoCheckpoint == null) {
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds)
+            lastTypingEditMs = now
+            redoStack.clear()
+            return
         }
+        if (isComposing) {
+            lastTypingEditMs = now
+            return
+        }
+        val lenDiff = kotlin.math.abs(nextText.length - prevBody.length)
+        val hasNewline = lenDiff > 0 && nextText.length > prevBody.length && nextText.contains('\n') &&
+            nextText.count { it == '\n' } != prevBody.count { it == '\n' }
+        if (now - lastTypingEditMs >= TEXT_UNDO_COALESCE_MS || lenDiff > 12 || hasNewline) {
+            flushPendingUndoCheckpoint()
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds)
+        }
+        lastTypingEditMs = now
         redoStack.clear()
     }
 
@@ -218,8 +275,8 @@ fun TextNoteEditor(
         saveStatus = "已保存"
     }
 
-    LaunchedEffect(title, bodyField.text) {
-        if (hasDirtyChanges) {
+    LaunchedEffect(title, bodyField.text, bodyField.composition) {
+        if (hasDirtyChanges && bodyField.composition == null) {
             saveStatus = "未保存"
             delay(600)
             commitSave()
@@ -265,9 +322,19 @@ fun TextNoteEditor(
         onBack()
     }
 
-    fun updateBodyWithUndo(nextField: TextFieldValue) {
+    fun updateBodyWithUndo(nextField: TextFieldValue, discreteAction: Boolean = false) {
         if (nextField.text != bodyField.text) {
-            pushUndo(title, bodyField.text)
+            if (discreteAction) {
+                pushUndo(title, bodyField.text, embeds, bodyField.selection)
+            } else {
+                recordTypingUndo(
+                    prevTitle = title,
+                    prevBody = bodyField.text,
+                    prevSelection = bodyField.selection,
+                    nextText = nextField.text,
+                    isComposing = nextField.composition != null,
+                )
+            }
             hasDirtyChanges = true
             saveStatus = "未保存"
         }
@@ -294,7 +361,7 @@ fun TextNoteEditor(
         val nextText = text.substring(0, lineStart) + updatedLine + text.substring(lineEnd)
         val delta = updatedLine.length - line.length
         val nextCursor = (selStart + delta).coerceIn(0, nextText.length)
-        updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)))
+        updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
     }
 
     fun wrapSelection(left: String, right: String, placeholder: String) {
@@ -306,7 +373,7 @@ fun TextNoteEditor(
         val nextText = text.substring(0, start) + insert + text.substring(end)
         val cursorStart = start + left.length
         val cursorEnd = if (selected.isNotEmpty()) cursorStart + selected.length else cursorStart + placeholder.length
-        updateBodyWithUndo(TextFieldValue(nextText, TextRange(cursorStart, cursorEnd)))
+        updateBodyWithUndo(TextFieldValue(nextText, TextRange(cursorStart, cursorEnd)), discreteAction = true)
     }
 
     fun insertBlockAtCursor(snippet: String) {
@@ -317,7 +384,7 @@ fun TextNoteEditor(
         val insert = "$prefix$snippet$suffix"
         val nextText = text.substring(0, pos) + insert + text.substring(pos)
         val nextCursor = (pos + insert.length).coerceIn(0, nextText.length)
-        updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)))
+        updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
     }
 
     fun runOcrPayloads(
@@ -439,7 +506,7 @@ fun TextNoteEditor(
                 commitSave(newBody = nextBody, newEmbeds = nextEmbeds)
 
                 if (ocrConfig.autoIndex && ocrConfig.configured) {
-                    launch(Dispatchers.IO) {
+                    bgScope.launch(Dispatchers.IO) {
                         runCatching {
                             val res = OcrClient.enqueueAutoIndex(
                                 imageBytes = bytes,
@@ -546,9 +613,9 @@ fun TextNoteEditor(
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { success ->
-        val file = pendingCameraFile
+        val file = pendingCameraFilePath?.let { File(it) }
         val shouldRectify = pendingCameraIsRectify
-        pendingCameraFile = null
+        pendingCameraFilePath = null
         pendingCameraIsRectify = false
         if (!success || file == null || !file.exists()) {
             file?.delete()
@@ -581,10 +648,11 @@ fun TextNoteEditor(
             val dir = File(context.cacheDir, "shared_media").apply { mkdirs() }
             val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
             val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            pendingCameraFile = file
+            pendingCameraFilePath = file.absolutePath
             pendingCameraIsRectify = rectifyAfterCapture
             takePictureLauncher.launch(uri)
         }.onFailure {
+            pendingCameraFilePath = null
             pendingCameraIsRectify = false
             scope.launch { snackbarHostState.showSnackbar("无法启动相机") }
         }
@@ -597,7 +665,23 @@ fun TextNoteEditor(
             launchCameraCapture(rectifyAfterCapture = pendingCameraIsRectify)
         } else {
             pendingCameraIsRectify = false
-            scope.launch { snackbarHostState.showSnackbar("需要相机权限以拍照") }
+            scope.launch {
+                val res = snackbarHostState.showSnackbar(
+                    message = "需要相机权限以拍照",
+                    actionLabel = "设置",
+                    duration = SnackbarDuration.Short,
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null),
+                            )
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -651,35 +735,48 @@ fun TextNoteEditor(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
+                            val canUndo = undoStack.isNotEmpty() || pendingUndoCheckpoint != null
                             IconButton(
                                 onClick = {
+                                    flushPendingUndoCheckpoint()
                                     if (undoStack.isNotEmpty()) {
-                                        redoStack.add(TextUndoEntry(title, bodyField.text, embeds))
+                                        redoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds))
                                         val prev = undoStack.removeAt(undoStack.lastIndex)
                                         title = prev.title
-                                        bodyField = TextFieldValue(prev.body, TextRange(prev.body.length))
+                                        val maxLen = prev.body.length
+                                        val restoredSel = TextRange(
+                                            prev.selection.start.coerceIn(0, maxLen),
+                                            prev.selection.end.coerceIn(0, maxLen),
+                                        )
+                                        bodyField = TextFieldValue(prev.body, restoredSel)
                                         embeds = prev.embeds
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
                                 },
-                                enabled = undoStack.isNotEmpty(),
+                                enabled = canUndo,
                                 modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
                                     Icons.AutoMirrored.Rounded.Undo,
                                     contentDescription = "撤销",
-                                    tint = if (undoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
+                                    tint = if (canUndo) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
                             IconButton(
                                 onClick = {
+                                    flushPendingUndoCheckpoint()
                                     if (redoStack.isNotEmpty()) {
-                                        undoStack.add(TextUndoEntry(title, bodyField.text, embeds))
+                                        undoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds))
                                         val next = redoStack.removeAt(redoStack.lastIndex)
                                         title = next.title
-                                        bodyField = TextFieldValue(next.body, TextRange(next.body.length))
+                                        val maxLen = next.body.length
+                                        val restoredSel = TextRange(
+                                            next.selection.start.coerceIn(0, maxLen),
+                                            next.selection.end.coerceIn(0, maxLen),
+                                        )
+                                        bodyField = TextFieldValue(next.body, restoredSel)
                                         embeds = next.embeds
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
@@ -799,7 +896,13 @@ fun TextNoteEditor(
                     value = title,
                     onValueChange = { next ->
                         if (next != title) {
-                            pushUndo(title, bodyField.text)
+                            recordTypingUndo(
+                                prevTitle = title,
+                                prevBody = bodyField.text,
+                                prevSelection = bodyField.selection,
+                                nextText = bodyField.text,
+                                isComposing = false,
+                            )
                             title = next
                             hasDirtyChanges = true
                             saveStatus = "未保存"
@@ -1055,14 +1158,17 @@ fun TextNoteEditor(
             onSaveIndexOnly = { textToSave, assetIds ->
                 ocrSession = null
                 if (textToSave.isNotEmpty()) {
-                    scope.launch {
+                    val nid = currentMetaNote.id
+                    bgScope.launch {
                         withContext(Dispatchers.IO) {
-                            vault.updateNoteOcrText(currentMetaNote.id, textToSave, append = true)
-                            for (id in assetIds) {
-                                vault.recordNoteOcrAsset(currentMetaNote.id, id)
+                            runCatching {
+                                vault.updateNoteOcrText(nid, textToSave, append = true)
+                                for (id in assetIds) {
+                                    vault.recordNoteOcrAsset(nid, id)
+                                }
                             }
                         }
-                        snackbarHostState.showSnackbar("已存入检索索引")
+                        runCatching { snackbarHostState.showSnackbar("已存入检索索引") }
                     }
                 }
             },
@@ -1079,19 +1185,20 @@ fun TextNoteEditor(
             onPrimaryAction = { textToInsert, assetIds ->
                 ocrSession = null
                 if (textToInsert.isNotEmpty()) {
-                    scope.launch {
-                        withContext(Dispatchers.IO) {
-                            vault.updateNoteOcrText(currentMetaNote.id, textToInsert, append = true)
+                    val nid = currentMetaNote.id
+                    bgScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            vault.updateNoteOcrText(nid, textToInsert, append = true)
                             for (id in assetIds) {
-                                vault.recordNoteOcrAsset(currentMetaNote.id, id)
+                                vault.recordNoteOcrAsset(nid, id)
                             }
                         }
-                        val nextBody = if (bodyField.text.isBlank()) textToInsert else "${bodyField.text}\n\n$textToInsert"
-                        pushUndo(title, bodyField.text, embeds)
-                        bodyField = TextFieldValue(nextBody, TextRange(nextBody.length))
-                        commitSave(newBody = nextBody)
-                        snackbarHostState.showSnackbar("已插入正文")
                     }
+                    val nextBody = if (bodyField.text.isBlank()) textToInsert else "${bodyField.text}\n\n$textToInsert"
+                    pushUndo(title, bodyField.text, embeds)
+                    bodyField = TextFieldValue(nextBody, TextRange(nextBody.length))
+                    commitSave(newBody = nextBody)
+                    scope.launch { snackbarHostState.showSnackbar("已插入正文") }
                 }
             },
         )
