@@ -105,7 +105,9 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -162,6 +164,7 @@ fun MindMapViewer(
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasPendingChanges by remember(note.id) { mutableStateOf(false) }
     var hasViewportChanges by remember(note.id) { mutableStateOf(false) }
+    var viewportTick by remember(note.id) { mutableIntStateOf(0) }
     var viewMode by remember(note.id) { mutableStateOf("canvas") } // "canvas" | "outline"
 
     var showSearch by remember(note.id) { mutableStateOf(false) }
@@ -298,25 +301,41 @@ fun MindMapViewer(
         }
     }
 
-    fun buildUpdatedNote(base: Note = currentMetaNote): Note {
+    fun buildUpdatedNoteFromSnapshot(
+        titleSnap: String,
+        layoutSnap: String,
+        panSnap: Offset,
+        zoomSnap: Float,
+        nodesSnap: Map<String, MindMapNode>,
+        base: Note,
+    ): Note {
         val viewport = buildJsonObject {
-            put("x", (panOffset.x / density).roundToInt())
-            put("y", (panOffset.y / density).roundToInt())
-            put("zoom", ((zoom * 100f).roundToInt() / 100.0))
+            put("x", (panSnap.x / density).roundToInt())
+            put("y", (panSnap.y / density).roundToInt())
+            put("zoom", ((zoomSnap * 100f).roundToInt() / 100.0))
         }
         val nodesJson = buildJsonObject {
-            for ((k, node) in nodesMap) {
+            for ((k, node) in nodesSnap) {
                 put(k, RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(node)))
             }
         }
         val newContent = buildJsonObject {
-            put("layout", layoutMode)
+            put("layout", layoutSnap)
             put("viewport", viewport)
             put("rootId", rootId)
             put("nodes", nodesJson)
         }
-        return base.copy(title = title, content = newContent)
+        return base.copy(title = titleSnap, content = newContent)
     }
+
+    fun buildUpdatedNote(base: Note = currentMetaNote): Note = buildUpdatedNoteFromSnapshot(
+        titleSnap = title,
+        layoutSnap = layoutMode,
+        panSnap = panOffset,
+        zoomSnap = zoom,
+        nodesSnap = nodesMap.toMap(),
+        base = base,
+    )
 
     fun commitSave(base: Note = currentMetaNote) {
         val updated = buildUpdatedNote(base)
@@ -327,13 +346,30 @@ fun MindMapViewer(
         saveStatus = "已保存"
     }
 
-    // Auto-save debounced title edits & flush on leave
-    LaunchedEffect(title) {
+    // Auto-save debounced title, collapse & viewport edits on Default dispatcher
+    LaunchedEffect(title, hasPendingChanges, hasViewportChanges, viewportTick) {
         if (title != currentMetaNote.title) {
             hasPendingChanges = true
             saveStatus = "未保存"
-            delay(600)
-            commitSave()
+        } else if (!hasPendingChanges && saveStatus == "未保存") {
+            saveStatus = ""
+        }
+        if (hasPendingChanges || hasViewportChanges) {
+            delay(if (hasPendingChanges) 600L else 900L)
+            val titleSnap = title
+            val layoutSnap = layoutMode
+            val panSnap = panOffset
+            val zoomSnap = zoom
+            val nodesSnap = nodesMap.toMap()
+            val baseSnap = currentMetaNote
+            val updated = withContext(Dispatchers.Default) {
+                buildUpdatedNoteFromSnapshot(titleSnap, layoutSnap, panSnap, zoomSnap, nodesSnap, baseSnap)
+            }
+            currentMetaNote = updated
+            hasPendingChanges = false
+            hasViewportChanges = false
+            onSaveNote(updated)
+            saveStatus = "已保存"
         }
     }
 
@@ -569,6 +605,7 @@ fun MindMapViewer(
                 y = -targetBox.rect.center.y * density * targetZoom,
             )
             hasViewportChanges = true
+            viewportTick++
         }
     }
 
@@ -619,6 +656,7 @@ fun MindMapViewer(
         )
         fitToCanvas(nextMap)
         hasViewportChanges = true
+        viewportTick++
     }
 
     val selectedNode = selectedNodeId?.let { nodesMap[it] }
@@ -825,6 +863,7 @@ fun MindMapViewer(
                                             onClick = {
                                                 fitToCanvas()
                                                 hasViewportChanges = true
+                                                viewportTick++
                                             },
                                             modifier = Modifier.size(36.dp),
                                         ) {
@@ -871,8 +910,12 @@ fun MindMapViewer(
                     value = title,
                     onValueChange = {
                         title = it
-                        hasPendingChanges = true
-                        saveStatus = "未保存"
+                        if (it != currentMetaNote.title) {
+                            hasPendingChanges = true
+                            saveStatus = "未保存"
+                        } else if (!hasPendingChanges) {
+                            saveStatus = ""
+                        }
                     },
                     textStyle = MaterialTheme.typography.titleLarge.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
@@ -1008,6 +1051,7 @@ fun MindMapViewer(
                         panOffset = newPan
                         zoom = newZoom
                         hasViewportChanges = true
+                        viewportTick++
                     },
                     onSelectNode = { selectedNodeId = it },
                     onEditNode = { editingNode = it },
