@@ -533,10 +533,11 @@ internal fun decodeEncryptedAssetFile(assetsDir: File, assetId: String, key: Byt
 
 internal fun normalizeIncomingTextContent(ntype: String, orig: JsonObject): JsonObject {
     if (ntype != "text") return orig
-    val htmlVal = orig["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    val mdVal = orig["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val cleaned = sanitizeTextNoteContent(orig)
+    val htmlVal = cleaned["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val mdVal = cleaned["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
     return buildJsonObject {
-        for ((k, v) in orig) put(k, v)
+        for ((k, v) in cleaned) put(k, v)
         if (htmlVal.isBlank() && mdVal.isNotBlank()) {
             put("html", markdownToHtml(mdVal))
         } else if (htmlVal.isBlank()) {
@@ -545,7 +546,7 @@ internal fun normalizeIncomingTextContent(ntype: String, orig: JsonObject): Json
         if (mdVal.isBlank() && htmlVal.isNotBlank()) {
             put("markdown", htmlToMarkdown(htmlVal))
         }
-        if ("embeds" !in orig) {
+        if ("embeds" !in cleaned) {
             put("embeds", buildJsonArray {})
         }
     }
@@ -558,8 +559,9 @@ internal fun rewriteNoteContentAssetId(
     newMime: String,
 ): JsonObject {
     if (oldAssetId == newAssetId) return content
-    val oldMdVal = content["markdown"]?.jsonPrimitive?.contentOrNull
-    val oldHtmlVal = content["html"]?.jsonPrimitive?.contentOrNull
+    val cleaned = sanitizeTextNoteContent(content)
+    val oldMdVal = cleaned["markdown"]?.jsonPrimitive?.contentOrNull
+    val oldHtmlVal = cleaned["html"]?.jsonPrimitive?.contentOrNull
     val nextMd = oldMdVal?.replace(
         Regex("asset://${Regex.escape(oldAssetId)}", RegexOption.IGNORE_CASE),
         "asset://$newAssetId",
@@ -569,37 +571,29 @@ internal fun rewriteNoteContentAssetId(
         ?.replace(Regex("data-asset-id=([\"'])${Regex.escape(oldAssetId)}\\1", RegexOption.IGNORE_CASE), "data-asset-id=$1$newAssetId$1")
         ?: if (nextMd != null) markdownToHtml(nextMd) else null
 
-    val oldEmbeds = content["embeds"] as? JsonArray
-    val seenIds = HashSet<String>()
+    val oldEmbeds = cleaned["embeds"] as? JsonArray
     val nextEmbeds = buildJsonArray {
         if (oldEmbeds != null) {
             for (el in oldEmbeds) {
                 val obj = el as? JsonObject ?: continue
-                val curId = obj["assetId"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: continue
-                if (curId == oldAssetId) {
-                    if (seenIds.add(newAssetId)) {
-                        add(buildJsonObject {
-                            for ((k, v) in obj) put(k, v)
-                            put("assetId", newAssetId)
-                            put("mime", newMime)
-                        })
-                    }
-                } else if (seenIds.add(curId)) {
+                val curId = obj["assetId"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val curSnapId = obj["snapshotAssetId"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                if (curId == oldAssetId || curSnapId == oldAssetId) {
+                    add(buildJsonObject {
+                        for ((k, v) in obj) put(k, v)
+                        if (curId == oldAssetId) put("assetId", newAssetId)
+                        if (curSnapId == oldAssetId) put("snapshotAssetId", newAssetId)
+                        if ("mime" in obj) put("mime", newMime)
+                    })
+                } else {
                     add(obj)
                 }
             }
         }
-        if (newAssetId !in seenIds) {
-            add(buildJsonObject {
-                put("assetId", newAssetId)
-                put("mime", newMime)
-                put("name", "image")
-            })
-        }
     }
 
     return buildJsonObject {
-        for ((k, v) in content) put(k, v)
+        for ((k, v) in cleaned) put(k, v)
         if (nextMd != null) put("markdown", nextMd)
         if (nextHtml != null) put("html", nextHtml)
         put("embeds", nextEmbeds)

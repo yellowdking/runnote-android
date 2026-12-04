@@ -185,7 +185,7 @@ object ParcelCodec {
 
     fun normalizeNoteForExport(note: Note): Note {
         val normContent = if (note.type == "text") {
-            val orig = note.content
+            val orig = com.yellowdking.runnote.data.sanitizeTextNoteContent(note.content)
             val htmlVal = orig["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val mdVal = orig["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
             buildJsonObject {
@@ -481,7 +481,7 @@ object ParcelCodec {
             }
 
             val normalizedNote = if (baseNote.type == "text") {
-                backfillTextEmbeds(baseNote, savedAssets, inlineMeta.assets)
+                baseNote.copy(content = com.yellowdking.runnote.data.sanitizeTextNoteContent(baseNote.content))
             } else {
                 baseNote
             }
@@ -507,49 +507,5 @@ object ParcelCodec {
                 cleanupReceivedParcel(received, rootTempDir)
             }
         }
-    }
-
-    private fun backfillTextEmbeds(
-        note: Note,
-        savedAssets: Map<String, Pair<String, String>>,
-        parcelAssets: List<ParcelAssetMeta>,
-    ): Note {
-        val referencedIds = collectNoteAssetIds(note)
-        if (referencedIds.isEmpty()) return note
-
-        val existingEmbeds = (note.content["embeds"] as? JsonArray)?.toMutableList() ?: mutableListOf()
-        val existingIds = HashSet<String>()
-        for (el in existingEmbeds) {
-            val obj = el as? JsonObject ?: continue
-            val aid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-            if (aid.isNotEmpty()) existingIds.add(aid)
-        }
-
-        var changed = false
-        for (aid in referencedIds) {
-            if (aid in existingIds) continue
-            val saved = savedAssets[aid]
-            val meta = parcelAssets.firstOrNull { it.assetId.equals(aid, ignoreCase = true) }
-            val mime = saved?.first ?: meta?.mime ?: "image/png"
-            val name = meta?.fileName?.ifBlank { null } ?: saved?.second?.ifBlank { null } ?: "image"
-            existingEmbeds.add(
-                buildJsonObject {
-                    put("assetId", aid)
-                    put("mime", mime)
-                    put("name", name)
-                }
-            )
-            existingIds.add(aid)
-            changed = true
-        }
-        if (!changed) return note
-
-        val updatedContent = buildJsonObject {
-            for ((k, v) in note.content) {
-                if (k != "embeds") put(k, v)
-            }
-            put("embeds", buildJsonArray { existingEmbeds.forEach { add(it) } })
-        }
-        return note.copy(content = updatedContent)
     }
 }

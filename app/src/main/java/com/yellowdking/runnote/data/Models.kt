@@ -22,6 +22,17 @@ const val DEFAULT_OCR_PORT: Int = 18620
 const val SORT_STEP: Double = 1000.0
 
 val VALID_NOTE_TYPES: Set<String> = setOf("text", "sketch", "mindmap", "topology")
+val VALID_DIAGRAM_EMBED_TYPES: Set<String> = setOf("sketch", "mindmap", "topology")
+
+@Serializable
+data class LinkedDiagramEmbed(
+    val id: String = "",
+    val sourceNoteId: String,
+    val type: String = "sketch",
+    val title: String = "未命名图示",
+    val assetId: String = "",
+    val updatedAt: String = "",
+)
 
 val RunNoteJson: Json = Json {
     ignoreUnknownKeys = true
@@ -477,6 +488,112 @@ internal val SAFE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,96}$")
 private val TEXT_ASSET_REF_REGEX = Regex("""(?:data-asset-id=["']|asset://)([a-f0-9]{64})""", RegexOption.IGNORE_CASE)
 private val MD_ASSET_IMG_REGEX = Regex("^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]{64})\\)$")
 private val MD_INLINE_ASSET_IMG_REGEX = Regex("!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", RegexOption.IGNORE_CASE)
+private val MD_LINKED_DIAGRAM_FOOTER_REGEX = Regex(
+    "(?:^|\\n+)(?:---\\s*\\n+)?##\\s*关联图示\\s*\\n+(?:-\\s*\\[[^\\]]*\\]\\(runnote://note/[^)]*\\)(?:\\s*\\([^)]*\\))?\\s*\\n*)+",
+    RegexOption.MULTILINE,
+)
+private val HTML_LINKED_DIAGRAM_FOOTER_REGEX = Regex(
+    "(?:<hr\\s*/?>\\s*)?<h2[^>]*>\\s*关联图示\\s*</h2>\\s*<ul>(?:\\s*<li[^>]*>.*?runnote://note/.*?\\s*</li>)+\\s*</ul>",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+
+fun stripLegacyDiagramFooterMarkdown(md: String): String =
+    if (md.isBlank()) "" else MD_LINKED_DIAGRAM_FOOTER_REGEX.replace(md, "\n").trim()
+
+fun parseLinkedDiagramEmbeds(content: JsonObject): List<LinkedDiagramEmbed> {
+    val arr = content["embeds"] as? JsonArray ?: return emptyList()
+    val out = ArrayList<LinkedDiagramEmbed>()
+    for ((idx, el) in arr.withIndex()) {
+        val obj = el as? JsonObject ?: continue
+        val srcId = obj["sourceNoteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (srcId.isEmpty() || srcId.equals("undefined", ignoreCase = true) || !SAFE_ID_REGEX.matches(srcId)) continue
+        val rawType = obj["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val dtype = if (rawType in VALID_DIAGRAM_EMBED_TYPES) rawType else "sketch"
+        val eid = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "emb-$idx-$srcId" }
+        val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "未命名图示" }
+        val aid = (
+            obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["snapshotAssetId"]?.jsonPrimitive?.contentOrNull?.trim()
+            ).orEmpty().lowercase().takeIf { ASSET_ID_REGEX.matches(it) }.orEmpty()
+        val updatedAt = obj["updatedAt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        out.add(
+            LinkedDiagramEmbed(
+                id = eid,
+                sourceNoteId = srcId,
+                type = dtype,
+                title = title,
+                assetId = aid,
+                updatedAt = updatedAt,
+            )
+        )
+    }
+    return out
+}
+
+fun sanitizeTextNoteContent(content: JsonObject): JsonObject {
+    val rawMd = content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val rawHtml = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    var cleanMd = stripLegacyDiagramFooterMarkdown(rawMd)
+    var cleanHtml = if (rawHtml.isNotEmpty()) HTML_LINKED_DIAGRAM_FOOTER_REGEX.replace(rawHtml, "") else ""
+
+    val rawEmbeds = content["embeds"] as? JsonArray
+    var hadInvalidEmbed = false
+    val validDiagramElements = ArrayList<JsonObject>()
+    if (rawEmbeds != null) {
+        var combinedLc = "$cleanHtml\n$cleanMd".lowercase()
+        for (el in rawEmbeds) {
+            val obj = el as? JsonObject
+            if (obj == null) {
+                hadInvalidEmbed = true
+                continue
+            }
+            val srcId = obj["sourceNoteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (srcId.isNotEmpty() && !srcId.equals("undefined", ignoreCase = true) && SAFE_ID_REGEX.matches(srcId)) {
+                val rawType = obj["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val dtype = if (rawType in VALID_DIAGRAM_EMBED_TYPES) rawType else "sketch"
+                validDiagramElements.add(
+                    if (rawType == dtype && srcId == obj["sourceNoteId"]?.jsonPrimitive?.contentOrNull) {
+                        obj
+                    } else {
+                        buildJsonObject {
+                            for ((k, v) in obj) put(k, v)
+                            put("sourceNoteId", srcId)
+                            put("type", dtype)
+                        }
+                    }
+                )
+            } else {
+                hadInvalidEmbed = true
+                val aid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                if (ASSET_ID_REGEX.matches(aid) && aid !in combinedLc) {
+                    cleanMd = if (cleanMd.isNotEmpty()) "$cleanMd\n\n![图片](asset://$aid)" else "![图片](asset://$aid)"
+                    val fig = """<figure class="rn-image-block" contenteditable="false" data-asset-id="$aid" data-width="100"><img data-asset-id="$aid" alt="图片" /></figure>"""
+                    cleanHtml = if (cleanHtml.isNotEmpty()) "$cleanHtml$fig" else fig
+                    combinedLc += "\n$aid"
+                }
+            }
+        }
+    }
+
+    val mdChanged = (rawMd.isNotEmpty() && cleanMd != rawMd.trim()) || (rawMd.isEmpty() && cleanMd.isNotEmpty())
+    val htmlChanged = cleanHtml != rawHtml
+    if (!hadInvalidEmbed && !mdChanged && !htmlChanged) {
+        return content
+    }
+
+    return buildJsonObject {
+        for ((k, v) in content) put(k, v)
+        if (mdChanged) {
+            put("markdown", if (rawMd.endsWith("\n") && cleanMd.isNotEmpty()) "$cleanMd\n" else cleanMd)
+        }
+        if (htmlChanged) {
+            put("html", cleanHtml.ifBlank { if (cleanMd.isNotEmpty()) markdownToHtml(cleanMd) else "<p></p>" })
+        }
+        if (hadInvalidEmbed) {
+            put("embeds", buildJsonArray { validDiagramElements.forEach { add(it) } })
+        }
+    }
+}
 private val MD_HEADING_REGEX = Regex("^(#{1,3})\\s+(.*)$")
 private val MD_CHECKLIST_REGEX = Regex("^[-*]\\s+\\[([ xX])\\]\\s*(.*)$")
 private val MD_UL_REGEX = Regex("^[-*+]\\s+(.*)$")
@@ -893,25 +1010,25 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
 
     when (note.type) {
         "text" -> {
-            val htmlStr = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val mdStr = content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val sanitized = sanitizeTextNoteContent(content)
+            val htmlStr = sanitized["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val mdStr = sanitized["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val rawPlain = stripHtml(htmlStr).ifBlank { stripHtml(markdownToHtml(mdStr)) }
             val plain = MD_INLINE_ASSET_IMG_REGEX.replace(rawPlain, " ").replace(WS_REGEX, " ").trim()
             if (plain.isNotEmpty()) parts.add(plain)
-            val embeds = content["embeds"] as? JsonArray
-            embeds?.forEach { item ->
-                val title = (item as? JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull
-                if (!title.isNullOrBlank()) parts.add(title)
+            val diagrams = parseLinkedDiagramEmbeds(sanitized)
+            diagrams.forEach { emb ->
+                if (emb.title.isNotBlank()) parts.add(emb.title)
             }
-            val assetImgCount = TEXT_ASSET_REF_REGEX
+            val imgCount = TEXT_ASSET_REF_REGEX
                 .findAll("$htmlStr\n$mdStr")
                 .map { it.groupValues[1].lowercase() }
                 .distinct()
                 .count()
-            val imgCount = maxOf(assetImgCount, embeds?.size ?: 0)
             excerpt = when {
                 plain.isNotEmpty() -> plain.take(96)
                 imgCount > 0 -> "[图片 · ${imgCount}张]"
+                diagrams.isNotEmpty() -> "[关联图示 · ${diagrams.size}]"
                 else -> ""
             }
         }

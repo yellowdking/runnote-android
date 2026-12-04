@@ -88,7 +88,26 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.0.0", st.appVersion)
+        assertEquals("3.0.1", st.appVersion)
+
+        val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
+        val polluted = buildJsonObject {
+            put("markdown", "![图片](asset://$aid)\n## 关联图示\n\n- [未命名图示](runnote://note/undefined) (undefined)\n")
+            put("html", "<p><img data-asset-id=\"$aid\" /></p><h2>关联图示</h2><ul><li>[未命名图示](runnote://note/undefined) (undefined)</li></ul>")
+            put("embeds", buildJsonArray {
+                add(buildJsonObject {
+                    put("assetId", aid)
+                    put("mime", "image/jpeg")
+                    put("name", "image")
+                })
+            })
+        }
+        val cleaned = com.yellowdking.runnote.data.sanitizeTextNoteContent(polluted)
+        val cleanMd = cleaned["markdown"]!!.jsonPrimitive.content
+        assertFalse("runnote://note/undefined" in cleanMd)
+        assertFalse("关联图示" in cleanMd)
+        assertTrue("asset://$aid" in cleanMd)
+        assertEquals(0, (cleaned["embeds"] as kotlinx.serialization.json.JsonArray).size)
 
         val cacheDir = File(tmpDir.root, "cache_test").apply { mkdirs() }
         val exportsDir = File(cacheDir, "exports").apply { mkdirs() }
@@ -209,7 +228,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.0.0",
+            appVersion = "3.0.1",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -245,7 +264,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.0.0",
+            appVersion = "3.0.1",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")

@@ -1175,6 +1175,24 @@ private fun RunNoteApp(
                                 onShare = onShareActive,
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
+                                onOpenLinkedNote = { targetNoteId ->
+                                    if (openingNote) return@TextNoteEditor
+                                    scope.launch {
+                                        openingNote = true
+                                        saveCoordinator.awaitIdle()
+                                        val res = withContext(Dispatchers.IO) {
+                                            runCatching { vault.getNote(targetNoteId) }
+                                        }
+                                        openingNote = false
+                                        res.onSuccess { target ->
+                                            latestEditedNotes[target.id] = target
+                                            editorMountToken++
+                                            navigateTo(AppRoute.Editor(target))
+                                        }.onFailure {
+                                            showError("未找到关联图示")
+                                        }
+                                    }
+                                },
                                 onReplaceNoteAsset = { oldAssetId, newBytes, mime ->
                                     saveCoordinator.awaitIdle()
                                     val replaced = saveCoordinator.mutex.withLock {
