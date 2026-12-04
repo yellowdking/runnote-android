@@ -205,6 +205,8 @@ object RelayConfig {
                     statusText = "已连通 ${res.rttMs}ms",
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: SyncError) {
             RelayPingResult(ok = false, error = mapSyncError(e, "中继连接失败"))
         } catch (_: Exception) {
