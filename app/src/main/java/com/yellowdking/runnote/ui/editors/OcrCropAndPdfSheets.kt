@@ -1,7 +1,10 @@
 package com.yellowdking.runnote.ui.editors
 
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.ViewGroup
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -18,16 +21,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -74,13 +80,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import com.yellowdking.runnote.data.AspectPreset
@@ -120,6 +126,12 @@ internal fun ConfigureEdgeToEdgeDialogWindow() {
     SideEffect {
         val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         window.setLayout(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -133,9 +145,33 @@ internal fun PerspectiveCropDialog(
     onDismiss: () -> Unit,
     onConfirm: (rectifiedJpegBytes: ByteArray, actionToggleChecked: Boolean) -> Unit,
 ) {
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnConfirm by rememberUpdatedState(onConfirm)
+    FullscreenOverlayPortal(key = "perspective_crop_${request.requestId}") {
+        PerspectiveCropOverlayContent(
+            request = request,
+            onDismiss = { latestOnDismiss() },
+            onConfirm = { bytes, checked -> latestOnConfirm(bytes, checked) },
+        )
+    }
+}
+
+@Composable
+private fun PerspectiveCropOverlayContent(
+    request: PerspectiveCropRequest,
+    onDismiss: () -> Unit,
+    onConfirm: (rectifiedJpegBytes: ByteArray, actionToggleChecked: Boolean) -> Unit,
+) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(request.requestId) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
 
     var basePixels by remember(request.requestId) { mutableStateOf<IntArray?>(null) }
     var baseW by remember(request.requestId) { mutableIntStateOf(0) }
@@ -219,106 +255,301 @@ internal fun PerspectiveCropDialog(
 
     val latestQuad by rememberUpdatedState(quad)
 
-    Dialog(
-        onDismissRequest = { if (!warpingBusy) onDismiss() },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+    BackHandler(enabled = !warpingBusy) {
+        onDismiss()
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = STAGE_BG,
     ) {
-        ConfigureEdgeToEdgeDialogWindow()
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(STAGE_BG)
-                .systemBarsPadding(),
-        ) {
-            // Top Bar: 取消 | 区域矫正 | 旋转 | 增强
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(STAGE_SURFACE)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                TextButton(
-                    onClick = onDismiss,
-                    enabled = !warpingBusy,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = "取消",
-                        color = Color.White.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-
-                Text(
-                    text = "区域矫正",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    TextButton(
-                        onClick = {
-                            if (hasManualQuadEdit) {
-                                quad = quad.rotatedClockwise()
-                            }
-                            quarterTurns = (quarterTurns + 1) % 4
-                        },
-                        enabled = !warpingBusy && displayBitmap != null,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = STAGE_BG,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            topBar = {
+                Surface(color = STAGE_SURFACE) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.RotateRight,
-                            contentDescription = "旋转",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(3.dp))
+                        TextButton(
+                            onClick = onDismiss,
+                            enabled = !warpingBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "取消",
+                                color = Color.White.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+
                         Text(
-                            text = "旋转",
-                            style = MaterialTheme.typography.labelLarge,
+                            text = "区域矫正",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
                             color = Color.White,
                             maxLines = 1,
                             softWrap = false,
                         )
-                    }
 
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = if (enhance) colors.accent else Color.White.copy(alpha = 0.12f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(RunNoteRadii.pill))
-                            .clickable(enabled = !warpingBusy) { enhance = !enhance },
-                    ) {
-                        Text(
-                            text = "增强",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (enhance) colors.onAccent else Color.White,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    if (hasManualQuadEdit) {
+                                        quad = quad.rotatedClockwise()
+                                    }
+                                    quarterTurns = (quarterTurns + 1) % 4
+                                },
+                                enabled = !warpingBusy && displayBitmap != null,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.RotateRight,
+                                    contentDescription = "旋转",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "旋转",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                color = if (enhance) colors.accent else Color.White.copy(alpha = 0.12f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                    .clickable(enabled = !warpingBusy) { enhance = !enhance },
+                            ) {
+                                Text(
+                                    text = "增强",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (enhance) colors.onAccent else Color.White,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
                 }
-            }
+            },
+            bottomBar = {
+                Surface(color = STAGE_SURFACE) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                            ),
+                    ) {
+                        // Aspect Preset Strip: 自动 | 16:9 | 4:3 | A4
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(STAGE_BG)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            for (preset in AspectPreset.entries) {
+                                val selected = aspectPreset == preset
+                                Surface(
+                                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                                    color = if (selected) colors.accent else STAGE_SURFACE,
+                                    border = BorderStroke(1.dp, if (selected) colors.accent else STAGE_BORDER),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                        .clickable(enabled = !warpingBusy) { aspectPreset = preset },
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) colors.onAccent else Color.White.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
+                        }
 
+                        if (cropError.isNotEmpty()) {
+                            Text(
+                                text = cropError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.danger,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(STAGE_BG)
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        // Bottom Bar: 重置 | 铺满 | 替换原图 [默认关] | 确认
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                        .clickable(enabled = !warpingBusy) {
+                                            quad = autoDetectedQuad
+                                            hasManualQuadEdit = false
+                                        },
+                                ) {
+                                    Text(
+                                        text = "重置",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                        .clickable(enabled = !warpingBusy) {
+                                            quad = NormalizedQuad.FULL
+                                            hasManualQuadEdit = true
+                                        },
+                                ) {
+                                    Text(
+                                        text = "铺满",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    )
+                                }
+                                if (showToggle) {
+                                    Surface(
+                                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                                        color = if (actionChecked) colors.accent.copy(alpha = 0.24f) else Color.Transparent,
+                                        border = BorderStroke(1.dp, if (actionChecked) colors.accent else STAGE_BORDER),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                            .clickable(enabled = !warpingBusy) { actionChecked = !actionChecked },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            if (actionChecked) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = colors.accent,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            }
+                                            Text(
+                                                text = toggleLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (actionChecked) colors.accent else Color.White.copy(alpha = 0.78f),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.width(8.dp))
+
+                            Button(
+                                onClick = {
+                                    if (warpingBusy) return@Button
+                                    warpingBusy = true
+                                    cropError = ""
+                                    val qSnap = quad
+                                    val turnsSnap = quarterTurns
+                                    val presetSnap = aspectPreset
+                                    val enhanceSnap = enhance
+                                    val checkSnap = actionChecked
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.Default) {
+                                            runCatching {
+                                                DocumentCropEngine.rectifyImageBytes(
+                                                    rawBytes = request.rawBytes,
+                                                    quad = qSnap,
+                                                    quarterTurnsClockwise = turnsSnap,
+                                                    aspectPreset = presetSnap,
+                                                    enhance = enhanceSnap,
+                                                )
+                                            }
+                                        }
+                                        warpingBusy = false
+                                        res.onSuccess { jpegBytes ->
+                                            onConfirm(jpegBytes, checkSnap)
+                                        }.onFailure { err ->
+                                            cropError = err.message ?: "矫正失败"
+                                        }
+                                    }
+                                },
+                                enabled = !warpingBusy && displayBitmap != null,
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = colors.onAccent,
+                                ),
+                            ) {
+                                if (warpingBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.onAccent,
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text("确认", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
             // Interactive Quad Canvas + 2.5x Fingertip Magnifier Loupe
             BoxWithConstraints(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 val stageW = constraints.maxWidth.toFloat()
@@ -559,182 +790,6 @@ internal fun PerspectiveCropDialog(
                     }
                 }
             }
-
-            // Aspect Preset Strip: 自动 | 16:9 | 4:3 | A4
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                for (preset in AspectPreset.entries) {
-                    val selected = aspectPreset == preset
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = if (selected) colors.accent else STAGE_SURFACE,
-                        border = BorderStroke(1.dp, if (selected) colors.accent else STAGE_BORDER),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(RunNoteRadii.pill))
-                            .clickable(enabled = !warpingBusy) { aspectPreset = preset },
-                    ) {
-                        Text(
-                            text = preset.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (selected) colors.onAccent else Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-            }
-
-            if (cropError.isNotEmpty()) {
-                Text(
-                    text = cropError,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.danger,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-
-            // Bottom Bar: 重置 | 铺满 | 替换原图 [默认关] | 确认
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(STAGE_SURFACE)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = Color.White.copy(alpha = 0.08f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(RunNoteRadii.pill))
-                            .clickable(enabled = !warpingBusy) {
-                                quad = autoDetectedQuad
-                                hasManualQuadEdit = false
-                            },
-                    ) {
-                        Text(
-                            text = "重置",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White.copy(alpha = 0.92f),
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = Color.White.copy(alpha = 0.08f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(RunNoteRadii.pill))
-                            .clickable(enabled = !warpingBusy) {
-                                quad = NormalizedQuad.FULL
-                                hasManualQuadEdit = true
-                            },
-                    ) {
-                        Text(
-                            text = "铺满",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White.copy(alpha = 0.92f),
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        )
-                    }
-                    if (showToggle) {
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            color = if (actionChecked) colors.accent.copy(alpha = 0.24f) else Color.Transparent,
-                            border = BorderStroke(1.dp, if (actionChecked) colors.accent else STAGE_BORDER),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(RunNoteRadii.pill))
-                                .clickable(enabled = !warpingBusy) { actionChecked = !actionChecked },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                if (actionChecked) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                }
-                                Text(
-                                    text = toggleLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (actionChecked) colors.accent else Color.White.copy(alpha = 0.78f),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.width(8.dp))
-
-                Button(
-                    onClick = {
-                        if (warpingBusy) return@Button
-                        warpingBusy = true
-                        cropError = ""
-                        val qSnap = quad
-                        val turnsSnap = quarterTurns
-                        val presetSnap = aspectPreset
-                        val enhanceSnap = enhance
-                        val checkSnap = actionChecked
-                        scope.launch {
-                            val res = withContext(Dispatchers.Default) {
-                                runCatching {
-                                    DocumentCropEngine.rectifyImageBytes(
-                                        rawBytes = request.rawBytes,
-                                        quad = qSnap,
-                                        quarterTurnsClockwise = turnsSnap,
-                                        aspectPreset = presetSnap,
-                                        enhance = enhanceSnap,
-                                    )
-                                }
-                            }
-                            warpingBusy = false
-                            res.onSuccess { jpegBytes ->
-                                onConfirm(jpegBytes, checkSnap)
-                            }.onFailure { err ->
-                                cropError = err.message ?: "矫正失败"
-                            }
-                        }
-                    },
-                    enabled = !warpingBusy && displayBitmap != null,
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = colors.onAccent,
-                    ),
-                ) {
-                    if (warpingBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.onAccent,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text("确认", maxLines = 1, softWrap = false)
-                }
-            }
         }
     }
 }
@@ -746,9 +801,35 @@ internal fun PdfZoneOcrDialog(
     onDismiss: () -> Unit,
     onCompleted: (MultiZoneRecognizeResult, PdfZonesConfig) -> Unit,
 ) {
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnCompleted by rememberUpdatedState(onCompleted)
+    FullscreenOverlayPortal(key = "pdf_zone_${System.identityHashCode(pdfSession)}") {
+        PdfZoneOcrOverlayContent(
+            pdfSession = pdfSession,
+            ocrConfig = ocrConfig,
+            onDismiss = { latestOnDismiss() },
+            onCompleted = { res, cfg -> latestOnCompleted(res, cfg) },
+        )
+    }
+}
+
+@Composable
+private fun PdfZoneOcrOverlayContent(
+    pdfSession: PdfPreviewSession,
+    ocrConfig: OcrConfig,
+    onDismiss: () -> Unit,
+    onCompleted: (MultiZoneRecognizeResult, PdfZonesConfig) -> Unit,
+) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(pdfSession) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
 
     val totalPages = pdfSession.pageCount.coerceAtLeast(1)
     var currentPage by remember(pdfSession) { mutableIntStateOf(1) }
@@ -813,120 +894,271 @@ internal fun PdfZoneOcrDialog(
     val latestMirror by rememberUpdatedState(mirrorEven)
     val latestLandscape by rememberUpdatedState(isLandscapePage)
 
-    Dialog(
-        onDismissRequest = {
-            if (!isRunning) onDismiss()
-        },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+    BackHandler(enabled = !isRunning) {
+        onDismiss()
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = STAGE_BG,
     ) {
-        ConfigureEdgeToEdgeDialogWindow()
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(STAGE_BG)
-                .systemBarsPadding(),
-        ) {
-            // Top Bar: 取消 | PDF 识图 | ‹ 第 X/N 页 ›
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(STAGE_SURFACE)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                TextButton(
-                    onClick = {
-                        cancelFlag?.set(true)
-                        runningJob?.cancel()
-                        onDismiss()
-                    },
-                ) {
-                    Text("取消", color = Color.White.copy(alpha = 0.85f))
-                }
-
-                Text(
-                    text = "PDF 识图",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { if (currentPage > 1) currentPage-- },
-                        enabled = currentPage > 1 && !isRunning,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                            contentDescription = "上一页",
-                            tint = if (currentPage > 1 && !isRunning) Color.White else Color.White.copy(alpha = 0.3f),
-                        )
-                    }
-                    Text(
-                        text = "第 $currentPage/$totalPages 页",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
-                    )
-                    IconButton(
-                        onClick = { if (currentPage < totalPages) currentPage++ },
-                        enabled = currentPage < totalPages && !isRunning,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = "下一页",
-                            tint = if (currentPage < totalPages && !isRunning) Color.White else Color.White.copy(alpha = 0.3f),
-                        )
-                    }
-                }
-            }
-
-            // Zone Toggles: 正文 | 页眉 | 页脚 + 奇偶镜像
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ZoneToggleChip("正文", ZONE_MAIN_COLOR, mainEnabled, enabled = !isRunning) {
-                    mainEnabled = !mainEnabled
-                }
-                ZoneToggleChip("页眉", ZONE_HEADER_COLOR, headerEnabled, enabled = !isRunning) {
-                    headerEnabled = !headerEnabled
-                }
-                ZoneToggleChip("页脚", ZONE_FOOTER_COLOR, footerEnabled, enabled = !isRunning) {
-                    footerEnabled = !footerEnabled
-                }
-                Spacer(Modifier.width(4.dp))
-                Surface(
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    color = if (mirrorEven) colors.accent.copy(alpha = 0.25f) else STAGE_SURFACE,
-                    border = BorderStroke(1.dp, if (mirrorEven) colors.accent else STAGE_BORDER),
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = STAGE_BG,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            topBar = {
+                Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(RunNoteRadii.pill))
-                        .clickable(enabled = !isRunning) { mirrorEven = !mirrorEven },
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        ),
                 ) {
-                    Text(
-                        text = "奇偶镜像",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (mirrorEven) colors.accent else Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-            }
+                    // Top Bar: 取消 | PDF 识图 | ‹ 第 X/N 页 ›
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(STAGE_SURFACE)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                cancelFlag?.set(true)
+                                runningJob?.cancel()
+                                onDismiss()
+                            },
+                        ) {
+                            Text("取消", color = Color.White.copy(alpha = 0.85f))
+                        }
 
+                        Text(
+                            text = "PDF 识图",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { if (currentPage > 1) currentPage-- },
+                                enabled = currentPage > 1 && !isRunning,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                    contentDescription = "上一页",
+                                    tint = if (currentPage > 1 && !isRunning) Color.White else Color.White.copy(alpha = 0.3f),
+                                )
+                            }
+                            Text(
+                                text = "第 $currentPage/$totalPages 页",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                            )
+                            IconButton(
+                                onClick = { if (currentPage < totalPages) currentPage++ },
+                                enabled = currentPage < totalPages && !isRunning,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = "下一页",
+                                    tint = if (currentPage < totalPages && !isRunning) Color.White else Color.White.copy(alpha = 0.3f),
+                                )
+                            }
+                        }
+                    }
+
+                    // Zone Toggles: 正文 | 页眉 | 页脚 + 奇偶镜像
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(STAGE_BG)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ZoneToggleChip("正文", ZONE_MAIN_COLOR, mainEnabled, enabled = !isRunning) {
+                            mainEnabled = !mainEnabled
+                        }
+                        ZoneToggleChip("页眉", ZONE_HEADER_COLOR, headerEnabled, enabled = !isRunning) {
+                            headerEnabled = !headerEnabled
+                        }
+                        ZoneToggleChip("页脚", ZONE_FOOTER_COLOR, footerEnabled, enabled = !isRunning) {
+                            footerEnabled = !footerEnabled
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            color = if (mirrorEven) colors.accent.copy(alpha = 0.25f) else STAGE_SURFACE,
+                            border = BorderStroke(1.dp, if (mirrorEven) colors.accent else STAGE_BORDER),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                .clickable(enabled = !isRunning) { mirrorEven = !mirrorEven },
+                        ) {
+                            Text(
+                                text = "奇偶镜像",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (mirrorEven) colors.accent else Color.White.copy(alpha = 0.8f),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                Surface(color = STAGE_SURFACE) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                            )
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (errorText.isNotEmpty()) {
+                            Text(
+                                text = errorText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.danger,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = pageRangeText,
+                                onValueChange = {
+                                    pageRangeText = it
+                                    errorText = ""
+                                },
+                                enabled = !isRunning,
+                                singleLine = true,
+                                placeholder = {
+                                    Text("页码（如 1-15）", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.45f))
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    focusedBorderColor = colors.accent,
+                                    unfocusedBorderColor = STAGE_BORDER,
+                                ),
+                                shape = RoundedCornerShape(RunNoteRadii.sm),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    pageRangeText = "$currentPage"
+                                    errorText = ""
+                                },
+                                enabled = !isRunning,
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                border = BorderStroke(1.dp, STAGE_BORDER),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("当前页", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    pageRangeText = ""
+                                    errorText = ""
+                                },
+                                enabled = !isRunning,
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                border = BorderStroke(1.dp, STAGE_BORDER),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("全部", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                if (isRunning) {
+                                    cancelFlag?.set(true)
+                                    runningJob?.cancel()
+                                    runningJob = null
+                                    return@Button
+                                }
+                                val cfgSnap = PdfZonesConfig(
+                                    main = if (mainEnabled) mainCanonical else null,
+                                    header = if (headerEnabled) headerCanonical else null,
+                                    footer = if (footerEnabled) footerCanonical else null,
+                                    mirrorEven = mirrorEven,
+                                    pageRangeSpec = pageRangeText.trim(),
+                                )
+                                if (cfgSnap.activeZoneCount == 0) {
+                                    errorText = "请至少启用一个识别区域"
+                                    return@Button
+                                }
+                                val selCount = try {
+                                    DocumentCropEngine.parsePageSelection(cfgSnap.pageRangeSpec, totalPages).size
+                                } catch (e: IllegalArgumentException) {
+                                    errorText = e.message ?: "页码范围无效"
+                                    return@Button
+                                }
+
+                                errorText = ""
+                                donePages = 0
+                                totalSelected = selCount
+                                val flag = AtomicBoolean(false)
+                                cancelFlag = flag
+
+                                runningJob = scope.launch {
+                                    val res = OcrClient.recognizePdfZones(
+                                        pdfSession = pdfSession,
+                                        zones = cfgSnap,
+                                        config = ocrConfig,
+                                        onProgress = { done, total ->
+                                            donePages = done
+                                            totalSelected = total
+                                        },
+                                        isCancelled = { flag.get() },
+                                    )
+                                    runningJob = null
+                                    if (flag.get() || res.code == "CANCELLED") return@launch
+                                    if (res.ok) {
+                                        onCompleted(res, cfgSnap)
+                                    } else {
+                                        errorText = res.error.ifBlank { "未识别到文字" }
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isRunning) colors.danger else colors.accent,
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isRunning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("识别中 $donePages/$totalSelected")
+                            } else {
+                                Text("开始识图")
+                            }
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
             // PDF Page Preview + Interactive Draggable Zone Overlays
             BoxWithConstraints(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
+                    .fillMaxSize()
+                    .padding(innerPadding)
                     .padding(horizontal = 14.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1086,147 +1318,6 @@ internal fun PdfZoneOcrDialog(
                         if (mainEnabled) drawZoneOverlay(dispMain, ZONE_MAIN_COLOR)
                         if (headerEnabled) drawZoneOverlay(dispHeader, ZONE_HEADER_COLOR)
                         if (footerEnabled) drawZoneOverlay(dispFooter, ZONE_FOOTER_COLOR)
-                    }
-                }
-            }
-
-            if (errorText.isNotEmpty()) {
-                Text(
-                    text = errorText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.danger,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-
-            // Bottom Bar: 页码范围 + 当前页/全部 + 开始识图 / 识别中 k/N
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(STAGE_SURFACE)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = pageRangeText,
-                        onValueChange = {
-                            pageRangeText = it
-                            errorText = ""
-                        },
-                        enabled = !isRunning,
-                        singleLine = true,
-                        placeholder = {
-                            Text("页码（如 1-15）", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.45f))
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = colors.accent,
-                            unfocusedBorderColor = STAGE_BORDER,
-                        ),
-                        shape = RoundedCornerShape(RunNoteRadii.sm),
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            pageRangeText = "$currentPage"
-                            errorText = ""
-                        },
-                        enabled = !isRunning,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        border = BorderStroke(1.dp, STAGE_BORDER),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("当前页", style = MaterialTheme.typography.labelMedium, color = Color.White)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            pageRangeText = ""
-                            errorText = ""
-                        },
-                        enabled = !isRunning,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        border = BorderStroke(1.dp, STAGE_BORDER),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("全部", style = MaterialTheme.typography.labelMedium, color = Color.White)
-                    }
-                }
-
-                Button(
-                    onClick = {
-                        if (isRunning) {
-                            cancelFlag?.set(true)
-                            runningJob?.cancel()
-                            runningJob = null
-                            return@Button
-                        }
-                        val cfgSnap = PdfZonesConfig(
-                            main = if (mainEnabled) mainCanonical else null,
-                            header = if (headerEnabled) headerCanonical else null,
-                            footer = if (footerEnabled) footerCanonical else null,
-                            mirrorEven = mirrorEven,
-                            pageRangeSpec = pageRangeText.trim(),
-                        )
-                        if (cfgSnap.activeZoneCount == 0) {
-                            errorText = "请至少启用一个识别区域"
-                            return@Button
-                        }
-                        val selCount = try {
-                            DocumentCropEngine.parsePageSelection(cfgSnap.pageRangeSpec, totalPages).size
-                        } catch (e: IllegalArgumentException) {
-                            errorText = e.message ?: "页码范围无效"
-                            return@Button
-                        }
-
-                        errorText = ""
-                        donePages = 0
-                        totalSelected = selCount
-                        val flag = AtomicBoolean(false)
-                        cancelFlag = flag
-
-                        runningJob = scope.launch {
-                            val res = OcrClient.recognizePdfZones(
-                                pdfSession = pdfSession,
-                                zones = cfgSnap,
-                                config = ocrConfig,
-                                onProgress = { done, total ->
-                                    donePages = done
-                                    totalSelected = total
-                                },
-                                isCancelled = { flag.get() },
-                            )
-                            runningJob = null
-                            if (flag.get() || res.code == "CANCELLED") return@launch
-                            if (res.ok) {
-                                onCompleted(res, cfgSnap)
-                            } else {
-                                errorText = res.error.ifBlank { "未识别到文字" }
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isRunning) colors.danger else colors.accent,
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    if (isRunning) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("识别中 $donePages/$totalSelected")
-                    } else {
-                        Text("开始识图")
                     }
                 }
             }
