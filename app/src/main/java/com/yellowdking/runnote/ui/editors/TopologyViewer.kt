@@ -47,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -85,8 +86,10 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -129,6 +132,7 @@ fun TopologyViewer(
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasPendingChanges by remember(note.id) { mutableStateOf(false) }
     var hasViewportChanges by remember(note.id) { mutableStateOf(false) }
+    var viewportTick by remember(note.id) { mutableIntStateOf(0) }
     var viewMode by remember(note.id) { mutableStateOf("canvas") }
     var listTab by remember { mutableStateOf("nodes") }
 
@@ -235,37 +239,60 @@ fun TopologyViewer(
         selectedGroupId = null
     }
 
-    fun buildUpdatedNote(base: Note = currentMetaNote): Note {
+    fun buildTopologyNote(
+        base: Note,
+        noteTitle: String,
+        snapGrid: Boolean,
+        visibleGrid: Boolean,
+        curPanPx: Offset,
+        curZoom: Float,
+        groupsSnap: List<TopologyGroup>,
+        nodesSnap: List<TopologyNode>,
+        linksSnap: List<TopologyLink>,
+    ): Note {
         val viewport = buildJsonObject {
-            put("x", ((panPx.x / density) * 100f).roundToInt() / 100.0)
-            put("y", ((panPx.y / density) * 100f).roundToInt() / 100.0)
-            put("zoom", ((zoom * 1000f).roundToInt() / 1000.0))
+            put("x", ((curPanPx.x / density) * 100f).roundToInt() / 100.0)
+            put("y", ((curPanPx.y / density) * 100f).roundToInt() / 100.0)
+            put("zoom", ((curZoom * 1000f).roundToInt() / 1000.0))
         }
         val groupsJson = buildJsonArray {
-            for (g in groups) {
+            for (g in groupsSnap) {
                 add(RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(g)))
             }
         }
         val nodesJson = buildJsonArray {
-            for (n in nodes) {
+            for (n in nodesSnap) {
                 add(RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(n)))
             }
         }
         val linksJson = buildJsonArray {
-            for (l in links) {
+            for (l in linksSnap) {
                 add(RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(l)))
             }
         }
         val newContent = buildJsonObject {
-            put("gridSnap", gridSnap)
-            put("showGrid", showGrid)
+            put("gridSnap", snapGrid)
+            put("showGrid", visibleGrid)
             put("viewport", viewport)
             put("groups", groupsJson)
             put("nodes", nodesJson)
             put("links", linksJson)
         }
-        return base.copy(title = title, content = newContent)
+        return base.copy(title = noteTitle, content = newContent)
     }
+
+    fun buildUpdatedNote(base: Note = currentMetaNote): Note =
+        buildTopologyNote(
+            base = base,
+            noteTitle = title,
+            snapGrid = gridSnap,
+            visibleGrid = showGrid,
+            curPanPx = panPx,
+            curZoom = zoom,
+            groupsSnap = groups.toList(),
+            nodesSnap = nodes.toList(),
+            linksSnap = links.toList(),
+        )
 
     fun commitSave(base: Note = currentMetaNote, statusMsg: String = "已保存") {
         val updated = buildUpdatedNote(base)
@@ -276,13 +303,48 @@ fun TopologyViewer(
         saveStatus = statusMsg
     }
 
-    LaunchedEffect(title) {
-        if (title != currentMetaNote.title) {
-            hasPendingChanges = true
-            saveStatus = "未保存"
-            delay(600)
-            commitSave()
+    LaunchedEffect(title, hasPendingChanges, hasViewportChanges, viewportTick) {
+        val titleChanged = title != currentMetaNote.title
+        when {
+            titleChanged || hasPendingChanges -> {
+                saveStatus = "未保存"
+                delay(600)
+            }
+            hasViewportChanges -> {
+                delay(900)
+            }
+            else -> {
+                if (saveStatus == "未保存") saveStatus = ""
+                return@LaunchedEffect
+            }
         }
+        val baseSnap = currentMetaNote
+        val titleSnap = title
+        val gridSnapVal = gridSnap
+        val showGridVal = showGrid
+        val panSnap = panPx
+        val zoomSnap = zoom
+        val groupsSnap = groups.toList()
+        val nodesSnap = nodes.toList()
+        val linksSnap = links.toList()
+        val updated = withContext(Dispatchers.Default) {
+            buildTopologyNote(
+                base = baseSnap,
+                noteTitle = titleSnap,
+                snapGrid = gridSnapVal,
+                visibleGrid = showGridVal,
+                curPanPx = panSnap,
+                curZoom = zoomSnap,
+                groupsSnap = groupsSnap,
+                nodesSnap = nodesSnap,
+                linksSnap = linksSnap,
+            )
+        }
+        currentMetaNote = updated
+        hasPendingChanges = false
+        hasViewportChanges = false
+        onSaveNote(updated)
+        saveStatus = "已保存"
     }
 
     val latestTitle by rememberUpdatedState(title)
@@ -499,8 +561,8 @@ fun TopologyViewer(
                 links[i] = l.copy(fromPort = fp, toPort = tp)
             }
         }
-        commitSave(statusMsg = "已分层整理")
         fitToCanvas()
+        commitSave(statusMsg = "已分层整理")
     }
 
     fun createLinkBetween(
@@ -717,8 +779,8 @@ fun TopologyViewer(
         selectedLinkId = null
         selectedGroupId = null
         liveLatencies.clear()
-        commitSave(statusMsg = "已套用模板")
         fitToCanvas()
+        commitSave(statusMsg = "已套用模板")
     }
 
     val selectedNode = nodes.firstOrNull { it.id == selectedNodeId }
@@ -1104,8 +1166,9 @@ fun TopologyViewer(
                     value = title,
                     onValueChange = {
                         title = it
-                        hasPendingChanges = true
-                        saveStatus = "未保存"
+                        val changed = it != currentMetaNote.title
+                        hasPendingChanges = changed
+                        saveStatus = if (changed) "未保存" else if (saveStatus == "未保存") "" else saveStatus
                     },
                     textStyle = MaterialTheme.typography.titleMedium.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
@@ -1192,6 +1255,7 @@ fun TopologyViewer(
                         panPx = nextPan
                         zoom = nextZoom
                         hasViewportChanges = true
+                        viewportTick++
                     },
                     onSelectionChange = { nextNode, nextLink, nextGrp ->
                         selectedNodeId = nextNode
@@ -1222,6 +1286,7 @@ fun TopologyViewer(
                     onFitToCanvas = {
                         fitToCanvas()
                         hasViewportChanges = true
+                        viewportTick++
                     },
                     onToggleShowGrid = {
                         pushUndo()
