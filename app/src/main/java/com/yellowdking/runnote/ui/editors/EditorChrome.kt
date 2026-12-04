@@ -59,14 +59,19 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -106,12 +111,73 @@ data class EditorChromeHost(
 
 val LocalEditorChromeHost = staticCompositionLocalOf { EditorChromeHost() }
 
+class FullscreenOverlayHostState {
+    internal data class Entry(
+        val key: Any,
+        val content: @Composable () -> Unit,
+    )
+
+    internal val entries = mutableStateListOf<Entry>()
+
+    fun setOverlay(key: Any, content: @Composable () -> Unit) {
+        val idx = entries.indexOfFirst { it.key == key }
+        if (idx >= 0) {
+            if (entries[idx].content !== content) {
+                entries[idx] = Entry(key, content)
+            }
+        } else {
+            entries.add(Entry(key, content))
+        }
+    }
+
+    fun removeOverlay(key: Any) {
+        entries.removeAll { it.key == key }
+    }
+}
+
+val LocalFullscreenOverlayHost = staticCompositionLocalOf<FullscreenOverlayHostState?> { null }
+
+@Composable
+internal fun FullscreenOverlayPortal(
+    key: Any,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val host = LocalFullscreenOverlayHost.current
+    if (host == null || !enabled) {
+        content()
+        return
+    }
+    SideEffect {
+        host.setOverlay(key, content)
+    }
+    DisposableEffect(host, key) {
+        host.setOverlay(key, content)
+        onDispose {
+            host.removeOverlay(key)
+        }
+    }
+}
+
 @Composable
 fun ProvideEditorChromeHost(
     host: EditorChromeHost,
     content: @Composable () -> Unit,
 ) {
-    CompositionLocalProvider(LocalEditorChromeHost provides host, content = content)
+    val overlayHost = remember { FullscreenOverlayHostState() }
+    CompositionLocalProvider(
+        LocalEditorChromeHost provides host,
+        LocalFullscreenOverlayHost provides overlayHost,
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            content()
+            for (entry in overlayHost.entries) {
+                key(entry.key) {
+                    entry.content()
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
