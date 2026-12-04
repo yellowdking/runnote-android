@@ -206,6 +206,9 @@ internal fun TopologyCanvasStage(
                         var wasMultiTouch = false
                         var inPinch = false
                         var undoPushedForDrag = false
+                        var dragEntityTarget: DragTarget? = null
+                        var curPan = latestPanPx
+                        var curZoom = latestZoom
                         var activePointerId: PointerId = down.id
                         var lastSinglePos = startPos
                         var lastCentroid = startPos
@@ -228,12 +231,14 @@ internal fun TopologyCanvasStage(
                                 val span = hypot(p1.x - p0.x, p1.y - p0.y)
                                 if (lastSpan > 0f && span > 0f) {
                                     val zoomChange = span / lastSpan
-                                    val oldZoom = latestZoom
+                                    val oldZoom = curZoom
                                     val newZoom = (oldZoom * zoomChange).coerceIn(0.3f, 2.8f)
                                     val factor = newZoom / oldZoom
                                     val panDelta = centroid - lastCentroid
-                                    val nextPan = centroid - (centroid - latestPanPx) * factor + panDelta
-                                    onTransformChange(nextPan, newZoom)
+                                    val nextPan = centroid - (centroid - curPan) * factor + panDelta
+                                    curPan = nextPan
+                                    curZoom = newZoom
+                                    onTransformChange(curPan, curZoom)
                                 }
                                 lastCentroid = centroid
                                 lastSpan = span
@@ -257,12 +262,13 @@ internal fun TopologyCanvasStage(
                                     }
                                     if (isDragging) {
                                         val deltaPx = curPos - lastSinglePos
-                                        val z = latestZoom
+                                        val z = curZoom
                                         when (val t = target) {
                                             is DragTarget.Node -> {
                                                 if (!undoPushedForDrag) {
                                                     onPushUndo()
                                                     undoPushedForDrag = true
+                                                    dragEntityTarget = t
                                                     onSelectionChange(t.id, null, null)
                                                 }
                                                 val idx = nodes.indexOfFirst { it.id == t.id }
@@ -278,6 +284,7 @@ internal fun TopologyCanvasStage(
                                                 if (!undoPushedForDrag) {
                                                     onPushUndo()
                                                     undoPushedForDrag = true
+                                                    dragEntityTarget = t
                                                     onSelectionChange(null, null, t.id)
                                                 }
                                                 val dxWorld = deltaPx.x / (density * z)
@@ -300,6 +307,7 @@ internal fun TopologyCanvasStage(
                                                 if (!undoPushedForDrag) {
                                                     onPushUndo()
                                                     undoPushedForDrag = true
+                                                    dragEntityTarget = t
                                                 }
                                                 val idx = groups.indexOfFirst { it.id == t.id }
                                                 if (idx >= 0) {
@@ -312,13 +320,14 @@ internal fun TopologyCanvasStage(
                                             }
                                             is DragTarget.PortLink -> {
                                                 val curWorld = Offset(
-                                                    x = (curPos.x - latestPanPx.x) / (density * z),
-                                                    y = (curPos.y - latestPanPx.y) / (density * z),
+                                                    x = (curPos.x - curPan.x) / (density * z),
+                                                    y = (curPos.y - curPan.y) / (density * z),
                                                 )
                                                 dragLinkPreview = Triple(t.fromNodeId, t.fromPort, curWorld)
                                             }
                                             DragTarget.Canvas -> {
-                                                onTransformChange(latestPanPx + deltaPx, latestZoom)
+                                                curPan += deltaPx
+                                                onTransformChange(curPan, curZoom)
                                             }
                                         }
                                         ch.consume()
@@ -335,7 +344,7 @@ internal fun TopologyCanvasStage(
                             if (target is DragTarget.PortLink && endedLinkPreview != null) {
                                 val ptTarget = target as DragTarget.PortLink
                                 val endWorld = endedLinkPreview.third
-                                val dropZoom = latestZoom
+                                val dropZoom = curZoom
                                 val portMatch = latestNodes.asReversed().firstNotNullOfOrNull { n ->
                                     if (n.id == ptTarget.fromNodeId) {
                                         null
@@ -354,7 +363,7 @@ internal fun TopologyCanvasStage(
                                     onLinkingChange(null, "auto")
                                 }
                             } else if (undoPushedForDrag) {
-                                when (val t = target) {
+                                when (val t = dragEntityTarget) {
                                     is DragTarget.Node -> {
                                         val idx = nodes.indexOfFirst { it.id == t.id }
                                         if (idx >= 0 && latestGridSnap) {
@@ -391,18 +400,17 @@ internal fun TopologyCanvasStage(
                                             )
                                         }
                                     }
-                                    is DragTarget.PortLink -> Unit
-                                    DragTarget.Canvas -> Unit
+                                    is DragTarget.PortLink, DragTarget.Canvas, null -> Unit
                                 }
                                 onCommitSave()
                             }
                         } else if (!wasMultiTouch && !latestReadOnly) {
-                            val tapZoom = latestZoom
+                            val tapZoom = curZoom
                             val curLinkFrom = latestLinkingFrom
                             if (target is DragTarget.PortLink && curLinkFrom == null) {
                                 val ptTarget = target as DragTarget.PortLink
                                 onLinkingChange(ptTarget.fromNodeId, ptTarget.fromPort)
-                                onSelectionChange(null, latestSelectedLinkId, latestSelectedGroupId)
+                                onSelectionChange(null, null, null)
                             } else if (curLinkFrom != null) {
                                 val portMatch = latestNodes.firstNotNullOfOrNull { n ->
                                     val p = hitTestPort(n, startWorld.x, startWorld.y, tapZoom)
@@ -430,7 +438,7 @@ internal fun TopologyCanvasStage(
                                 val portOnSelected = selNode?.let { hitTestPort(it, startWorld.x, startWorld.y, tapZoom) }
                                 if (selNode != null && portOnSelected != null) {
                                     onLinkingChange(selNode.id, portOnSelected)
-                                    onSelectionChange(null, latestSelectedLinkId, latestSelectedGroupId)
+                                    onSelectionChange(null, null, null)
                                 } else {
                                     val hitNode = hitTestNode(latestNodes, startWorld.x, startWorld.y, tapZoom)
                                     if (hitNode != null) {
