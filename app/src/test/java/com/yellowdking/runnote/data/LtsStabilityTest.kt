@@ -89,7 +89,7 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.0.1", st.appVersion)
+        assertEquals("3.0.2", st.appVersion)
 
         val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
         val polluted = buildJsonObject {
@@ -229,7 +229,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.0.1",
+            appVersion = "3.0.2",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -265,7 +265,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.0.1",
+            appVersion = "3.0.2",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")
@@ -489,5 +489,78 @@ class LtsStabilityTest {
             serverThread.join(500)
             OcrClient.clearSessionCache()
         }
+    }
+
+    @Test
+    fun v302InlineBodyBlocksAndClassroomQuadDetection() {
+        val aidA = "e988dc8c253f70e6a966586737944376a431bfab19456751fd8ad08702b927fe"
+        val aidB = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
+
+        // 1. Bijective round-trip across single image, interleaved text+images, consecutive images, and blank lines
+        val cases = listOf(
+            "",
+            "纯文本段落\n第二行",
+            "![图片](asset://$aidA)",
+            "第一段\n![图片](asset://$aidA)",
+            "![图片](asset://$aidA)\n第二段",
+            "第一段\n![图片](asset://$aidA)\n第二段",
+            "第一段\n\n![图片](asset://$aidA)\n\n第二段",
+            "![图片](asset://$aidA)\n![图片](asset://$aidB)",
+        )
+        for (md in cases) {
+            val blocks = parseNoteBodyBlocks(md)
+            assertTrue("First block must be Text", blocks.first() is NoteBodyBlock.Text)
+            assertTrue("Last block must be Text", blocks.last() is NoteBodyBlock.Text)
+            for (b in blocks) {
+                if (b is NoteBodyBlock.Text) {
+                    assertFalse("No raw asset:// URI may remain inside Text block", "asset://" in b.text)
+                }
+            }
+            assertEquals("Round-trip mismatch for: $md", md, serializeNoteBodyBlocks(blocks))
+        }
+
+        // Character count ignores 64-hex asset URIs completely
+        val imgNoteBlocks = parseNoteBodyBlocks("课堂笔记\n![图片](asset://$aidA)\n重点整理")
+        assertEquals(8, countVisibleBodyChars(imgNoteBlocks))
+
+        // 2. Classroom slide surrounded by bright window & dark desk clutter auto-detects skewed trapezoid
+        val w = 240
+        val h = 180
+        val pixels = IntArray(w * h)
+        // Expected skewed slide quad in [0..1]
+        val expTL = Point2D(0.18, 0.20)
+        val expTR = Point2D(0.84, 0.14)
+        val expBR = Point2D(0.88, 0.82)
+        val expBL = Point2D(0.14, 0.86)
+        val slideQuad = listOf(expTL, expTR, expBR, expBL)
+
+        fun insideQuad(nx: Double, ny: Double): Boolean {
+            for (i in 0 until 4) {
+                val a = slideQuad[i]
+                val b = slideQuad[(i + 1) % 4]
+                val cross = (b.x - a.x) * (ny - a.y) - (b.y - a.y) * (nx - a.x)
+                if (cross < 0.0) return false
+            }
+            return true
+        }
+
+        for (y in 0 until h) {
+            val ny = y.toDouble() / (h - 1).toDouble()
+            for (x in 0 until w) {
+                val nx = x.toDouble() / (w - 1).toDouble()
+                val gray = when {
+                    insideQuad(nx, ny) -> 236
+                    ny < 0.08 && nx < 0.12 -> 250 // corner lamp clutter
+                    else -> 42
+                }
+                pixels[y * w + x] = (0xFF shl 24) or (gray shl 16) or (gray shl 8) or gray
+            }
+        }
+        val detected = DocumentCropEngine.detectAutoQuadFromPixels(pixels, w, h)
+        assertTrue(detected.isConvex)
+        assertTrue("Expected topLeft near (0.18, 0.20), got ${detected.topLeft}", kotlin.math.hypot(detected.topLeft.x - expTL.x, detected.topLeft.y - expTL.y) < 0.06)
+        assertTrue("Expected topRight near (0.84, 0.14), got ${detected.topRight}", kotlin.math.hypot(detected.topRight.x - expTR.x, detected.topRight.y - expTR.y) < 0.06)
+        assertTrue("Expected bottomRight near (0.88, 0.82), got ${detected.bottomRight}", kotlin.math.hypot(detected.bottomRight.x - expBR.x, detected.bottomRight.y - expBR.y) < 0.06)
+        assertTrue("Expected bottomLeft near (0.14, 0.86), got ${detected.bottomLeft}", kotlin.math.hypot(detected.bottomLeft.x - expBL.x, detected.bottomLeft.y - expBL.y) < 0.06)
     }
 }
