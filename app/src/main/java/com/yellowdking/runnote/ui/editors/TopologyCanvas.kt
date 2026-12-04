@@ -150,11 +150,11 @@ internal fun TopologyCanvasStage(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startPos = down.position
-                        val curZoom = latestZoom
-                        val curPan = latestPanPx
+                        val startZoom = latestZoom
+                        val startPan = latestPanPx
                         val startWorld = Offset(
-                            x = (startPos.x - curPan.x) / (density * curZoom),
-                            y = (startPos.y - curPan.y) / (density * curZoom),
+                            x = (startPos.x - startPan.x) / (density * startZoom),
+                            y = (startPos.y - startPan.y) / (density * startZoom),
                         )
 
                         var target: DragTarget = DragTarget.Canvas
@@ -163,16 +163,16 @@ internal fun TopologyCanvasStage(
                             val selGrp = latestSelectedGroupId?.let { id ->
                                 latestGroups.firstOrNull { it.id == id }
                             }
-                            if (selGrp != null && hitTestGroupResizeHandle(selGrp, startWorld.x, startWorld.y, curZoom)) {
+                            if (selGrp != null && hitTestGroupResizeHandle(selGrp, startWorld.x, startWorld.y, startZoom)) {
                                 target = DragTarget.GroupResize(selGrp.id)
                             } else {
                                 val selNode = latestSelectedNodeId?.let { id ->
                                     latestNodes.firstOrNull { it.id == id }
                                 }
-                                val portOnSelected = selNode?.let { hitTestPort(it, startWorld.x, startWorld.y, curZoom) }
-                                val portOnAny = if (portOnSelected == null && curZoom >= 0.5f) {
+                                val portOnSelected = selNode?.let { hitTestPort(it, startWorld.x, startWorld.y, startZoom) }
+                                val portOnAny = if (portOnSelected == null && startZoom >= 0.5f) {
                                     latestNodes.asReversed().firstNotNullOfOrNull { n ->
-                                        val p = hitTestPort(n, startWorld.x, startWorld.y, curZoom * 1.4f)
+                                        val p = hitTestPort(n, startWorld.x, startWorld.y, startZoom * 1.4f)
                                         if (p != null) n to p else null
                                     }
                                 } else {
@@ -183,11 +183,11 @@ internal fun TopologyCanvasStage(
                                 } else if (portOnAny != null) {
                                     target = DragTarget.PortLink(portOnAny.first.id, portOnAny.second)
                                 } else {
-                                    val hitNode = hitTestNode(latestNodes, startWorld.x, startWorld.y, curZoom)
+                                    val hitNode = hitTestNode(latestNodes, startWorld.x, startWorld.y, startZoom)
                                     if (hitNode != null) {
                                         target = DragTarget.Node(hitNode.id)
                                     } else {
-                                        val hitGrpHdr = hitTestGroupHeader(latestGroups, startWorld.x, startWorld.y, curZoom)
+                                        val hitGrpHdr = hitTestGroupHeader(latestGroups, startWorld.x, startWorld.y, startZoom)
                                         if (hitGrpHdr != null) {
                                             target = DragTarget.Group(hitGrpHdr.id)
                                             enclosedNodeIds = latestNodes.filter { n ->

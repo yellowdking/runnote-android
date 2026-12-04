@@ -166,7 +166,7 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
         return super.dispatchKeyEvent(event)
     }
@@ -252,7 +252,7 @@ private fun RunNoteApp(
     val latestEditedNotes = remember { mutableStateMapOf<String, Note>() }
     val autoPushJobs = remember { HashMap<String, Job>() }
 
-    var vaultStatus by remember { mutableStateOf(VaultStatus()) }
+    var vaultStatus by remember { mutableStateOf(VaultStatus(exists = false, unlocked = false)) }
     var initializing by remember { mutableStateOf(true) }
     var config by remember { mutableStateOf(AppConfig()) }
     var authError by remember { mutableStateOf<String?>(null) }
