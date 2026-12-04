@@ -363,7 +363,7 @@ fun TextNoteEditor(
     fun updateBodyWithUndo(nextField: TextFieldValue, discreteAction: Boolean = false) {
         if (nextField.text != bodyField.text) {
             if (discreteAction) {
-                pushUndo(title, bodyField.text, embeds, bodyField.selection)
+                pushUndo(title, bodyField.text, embeds, prevSelection = bodyField.selection)
             } else {
                 recordTypingUndo(
                     prevTitle = title,
