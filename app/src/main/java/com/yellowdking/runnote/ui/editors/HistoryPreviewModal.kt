@@ -348,6 +348,7 @@ private fun HistoryTextPreviewPane(
             onDismiss = { previewAssetId = null },
             onRectify = null,
             onMessage = {},
+            useActivityOverlay = false,
         )
     }
 }
