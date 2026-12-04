@@ -21,7 +21,10 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 data class LanSubnetInfo(
@@ -689,9 +692,9 @@ object LanScanner {
 
         val multicastLock = acquireMulticastLock(context)
         try {
-            val ssdpDeferred = async { querySsdpHints() }
-            val nbDeferred = async { scanSubnetNetBios(hosts) }
-            val mdnsDeferred = async { queryMdnsHints() }
+            val ssdpDeferred = async { querySsdpHints(subnet.boundNetwork) }
+            val nbDeferred = async { scanSubnetNetBios(hosts, subnet.boundNetwork) }
+            val mdnsDeferred = async { queryMdnsHints(subnet.boundNetwork) }
             val discovered = coroutineScope {
                 hosts.map { ip ->
                     async {
@@ -713,6 +716,9 @@ object LanScanner {
             }
 
             if (isLikelyProxyHijack(discovered)) {
+                ssdpDeferred.cancel()
+                nbDeferred.cancel()
+                mdnsDeferred.cancel()
                 return@withContext LanScanOutcome(
                     devices = emptyList(),
                     warning = PROXY_HIJACK_WARNING,
@@ -931,7 +937,7 @@ object LanScanner {
         devices.map { dev ->
             async {
                 semaphore.withPermit {
-                    val nb = nbMap[dev.ip] ?: if (445 in dev.openPorts) queryNetBiosInfo(dev.ip) else null
+                    val nb = nbMap[dev.ip] ?: if (445 in dev.openPorts) queryNetBiosInfo(dev.ip, boundNetwork) else null
                     val ptrHost = if (nb?.first.isNullOrBlank()) resolvePtrHostname(dev.ip) else ""
                     val hostname = nb?.first?.takeIf { it.isNotBlank() } ?: ptrHost
                     val mac = nb?.second.orEmpty()
@@ -1014,14 +1020,27 @@ object LanScanner {
         0x00, 0x01,
     )
 
-    private fun scanSubnetNetBios(hosts: List<String>): Map<String, Pair<String, String>> {
+    private val ptrDnsPool = Executors.newCachedThreadPool { r ->
+        Thread(r, "lan-ptr-dns").apply { isDaemon = true }
+    }
+
+    private fun openBoundDatagramSocket(boundNetwork: Network?): DatagramSocket? {
+        return try {
+            DatagramSocket().also { sock ->
+                runCatching { boundNetwork?.bindSocket(sock) }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun scanSubnetNetBios(
+        hosts: List<String>,
+        boundNetwork: Network? = null,
+    ): Map<String, Pair<String, String>> {
         if (hosts.isEmpty()) return emptyMap()
         val out = HashMap<String, Pair<String, String>>()
-        val sock = try {
-            DatagramSocket()
-        } catch (_: Throwable) {
-            return emptyMap()
-        }
+        val sock = openBoundDatagramSocket(boundNetwork) ?: return emptyMap()
         try {
             sock.soTimeout = 180
             for (ip in hosts) {
@@ -1059,12 +1078,8 @@ object LanScanner {
         return out
     }
 
-    internal fun queryNetBiosInfo(ip: String): Pair<String, String>? {
-        val sock = try {
-            DatagramSocket()
-        } catch (_: Throwable) {
-            return null
-        }
+    internal fun queryNetBiosInfo(ip: String, boundNetwork: Network? = null): Pair<String, String>? {
+        val sock = openBoundDatagramSocket(boundNetwork) ?: return null
         return try {
             sock.soTimeout = 220
             val addr = InetAddress.getByName(ip)
@@ -1110,11 +1125,19 @@ object LanScanner {
         return if (hostname.isNotEmpty() || mac.isNotEmpty()) hostname to mac else null
     }
 
-    private fun resolvePtrHostname(ip: String): String {
+    private fun resolvePtrHostname(ip: String, timeoutMs: Long = 450L): String {
+        val fut = CompletableFuture.supplyAsync({
+            try {
+                val host = InetAddress.getByName(ip).canonicalHostName
+                if (host != ip && host.isNotBlank()) host.substringBefore('.') else ""
+            } catch (_: Throwable) {
+                ""
+            }
+        }, ptrDnsPool)
         return try {
-            val host = InetAddress.getByName(ip).canonicalHostName
-            if (host != ip && host.isNotBlank()) host.substringBefore('.') else ""
+            fut.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
+            fut.cancel(true)
             ""
         }
     }
@@ -1144,7 +1167,7 @@ object LanScanner {
         return out.toByteArray()
     }
 
-    private fun queryMdnsHints(): Map<String, List<String>> {
+    private fun queryMdnsHints(boundNetwork: Network? = null): Map<String, List<String>> {
         val out = ConcurrentHashMap<String, MutableSet<String>>()
         val services = listOf(
             "_services._dns-sd._udp.local",
@@ -1155,11 +1178,7 @@ object LanScanner {
             "_hap._tcp.local",
         )
         val query = buildMdnsPtrQuery(services)
-        val sock = try {
-            DatagramSocket()
-        } catch (_: Throwable) {
-            return emptyMap()
-        }
+        val sock = openBoundDatagramSocket(boundNetwork) ?: return emptyMap()
         try {
             sock.soTimeout = 320
             val group = InetAddress.getByName("224.0.0.251")
@@ -1200,7 +1219,7 @@ object LanScanner {
         return out.mapValues { it.value.toList() }
     }
 
-    private fun querySsdpHints(): Map<String, List<String>> {
+    private fun querySsdpHints(boundNetwork: Network? = null): Map<String, List<String>> {
         val out = ConcurrentHashMap<String, MutableSet<String>>()
         val msg = (
             "M-SEARCH * HTTP/1.1\r\n" +
@@ -1209,11 +1228,7 @@ object LanScanner {
                 "MX: 1\r\n" +
                 "ST: ssdp:all\r\n\r\n"
             ).toByteArray(StandardCharsets.US_ASCII)
-        val sock = try {
-            DatagramSocket()
-        } catch (_: Throwable) {
-            return emptyMap()
-        }
+        val sock = openBoundDatagramSocket(boundNetwork) ?: return emptyMap()
         try {
             sock.soTimeout = 650
             val group = InetAddress.getByName("239.255.255.250")
