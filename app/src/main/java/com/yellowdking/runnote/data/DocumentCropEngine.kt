@@ -1086,20 +1086,31 @@ object DocumentCropEngine {
             if (srcW <= 0 || srcH <= 0) return null
 
             val srcLong = max(srcW, srcH)
+            val sampleLimit = max(maxDim, (maxDim * 1.25).toInt())
             var inSample = 1
-            while (srcLong / (inSample * 2) >= maxDim) {
+            while (srcLong / inSample > sampleLimit) {
                 inSample *= 2
             }
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = inSample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+            var bmp: Bitmap? = null
+            var curSample = inSample
+            while (bmp == null) {
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = curSample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                try {
+                    bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+                } catch (oom: OutOfMemoryError) {
+                    if (srcLong / curSample <= 512) throw oom
+                    curSample *= 2
+                }
             }
-            var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
-            if (bmp.config != Bitmap.Config.ARGB_8888) {
-                val soft = bmp.copy(Bitmap.Config.ARGB_8888, false)
-                if (soft != null && soft !== bmp) {
-                    bmp.recycle()
-                    bmp = soft
+            var decodedBmp = bmp!!
+            if (decodedBmp.config != Bitmap.Config.ARGB_8888) {
+                val soft = decodedBmp.copy(Bitmap.Config.ARGB_8888, false)
+                if (soft != null && soft !== decodedBmp) {
+                    decodedBmp.recycle()
+                    decodedBmp = soft
                 }
             }
 
@@ -1121,21 +1132,21 @@ object DocumentCropEngine {
                 }
             }
 
-            val orientedW = if (rotated) bmp.height else bmp.width
-            val orientedH = if (rotated) bmp.width else bmp.height
+            val orientedW = if (rotated) decodedBmp.height else decodedBmp.width
+            val orientedH = if (rotated) decodedBmp.width else decodedBmp.height
             val orientedLong = max(orientedW, orientedH)
             if (orientedLong > maxDim) {
                 val sc = maxDim.toFloat() / orientedLong.toFloat()
                 matrix.postScale(sc, sc)
             }
             if (!matrix.isIdentity) {
-                val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-                if (transformed !== bmp) {
-                    bmp.recycle()
-                    bmp = transformed
+                val transformed = Bitmap.createBitmap(decodedBmp, 0, 0, decodedBmp.width, decodedBmp.height, matrix, true)
+                if (transformed !== decodedBmp) {
+                    decodedBmp.recycle()
+                    decodedBmp = transformed
                 }
             }
-            bmp
+            decodedBmp
         } catch (_: Throwable) {
             null
         }
