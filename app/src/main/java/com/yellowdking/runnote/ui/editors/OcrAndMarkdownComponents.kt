@@ -9,6 +9,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.os.Build
 import android.provider.MediaStore
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,9 +33,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +75,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1135,6 +1140,137 @@ internal fun InlineAssetImageBlock(
     }
 }
 
+@Composable
+internal fun EditorInlineImageCard(
+    assetId: String,
+    vault: VaultManager,
+    ocrBusy: Boolean,
+    onPreview: () -> Unit,
+    onOcr: () -> Unit,
+    onRectify: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(assetId) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val (bytes, _) = vault.getAssetBytes(assetId)
+                decodeSampledImageBitmap(bytes, maxDim = 2048)
+            }.getOrNull()
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(RunNoteRadii.card))
+            .clickable(onClick = onPreview),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 128.dp, max = 320.dp),
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.Center),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(128.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                }
+            }
+
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(colors.bgSurface.copy(alpha = 0.88f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "移除图片",
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                        .clickable(enabled = !ocrBusy, onClick = onOcr),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DocumentScanner,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (ocrBusy) "识别中" else "识图",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                        .clickable(enabled = !ocrBusy, onClick = onRectify),
+                ) {
+                    Text(
+                        text = "区域矫正",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun EmbedImageCard(
@@ -1269,6 +1405,61 @@ internal fun FullscreenImagePreviewDialog(
     onDismiss: () -> Unit,
     onRectify: ((ByteArray, String) -> Unit)? = null,
     onMessage: (String) -> Unit,
+    useActivityOverlay: Boolean = true,
+) {
+    val host = LocalFullscreenOverlayHost.current
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnRectify by rememberUpdatedState(onRectify)
+    val latestOnMessage by rememberUpdatedState(onMessage)
+
+    if (useActivityOverlay && host != null) {
+        FullscreenOverlayPortal(key = "image_preview_${item.assetId}") {
+            BackHandler { latestOnDismiss() }
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = Color.Black.copy(alpha = 0.94f),
+            ) {
+                FullscreenImagePreviewBody(
+                    item = item,
+                    vault = vault,
+                    onDismiss = { latestOnDismiss() },
+                    onRectify = latestOnRectify,
+                    onMessage = { latestOnMessage(it) },
+                )
+            }
+        }
+    } else {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            ConfigureEdgeToEdgeDialogWindow()
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = Color.Black.copy(alpha = 0.94f),
+            ) {
+                FullscreenImagePreviewBody(
+                    item = item,
+                    vault = vault,
+                    onDismiss = onDismiss,
+                    onRectify = onRectify,
+                    onMessage = onMessage,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullscreenImagePreviewBody(
+    item: TextEmbedItem,
+    vault: VaultManager,
+    onDismiss: () -> Unit,
+    onRectify: ((ByteArray, String) -> Unit)?,
+    onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1290,99 +1481,89 @@ internal fun FullscreenImagePreviewDialog(
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        ConfigureEdgeToEdgeDialogWindow()
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.92f))
-                .systemBarsPadding()
-                .onSizeChanged { stageSize = it }
-                .pointerInput(item.assetId) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                        scale = nextScale
-                        if (nextScale > 1f && stageSize.width > 0 && stageSize.height > 0) {
-                            val maxX = stageSize.width * (nextScale - 1f) * 0.5f
-                            val maxY = stageSize.height * (nextScale - 1f) * 0.5f
-                            offset = Offset(
-                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
-                                y = (offset.y + pan.y).coerceIn(-maxY, maxY),
-                            )
-                        } else {
-                            offset = Offset.Zero
-                        }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .onSizeChanged { stageSize = it }
+            .pointerInput(item.assetId) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                    scale = nextScale
+                    if (nextScale > 1f && stageSize.width > 0 && stageSize.height > 0) {
+                        val maxX = stageSize.width * (nextScale - 1f) * 0.5f
+                        val maxY = stageSize.height * (nextScale - 1f) * 0.5f
+                        offset = Offset(
+                            x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                            y = (offset.y + pan.y).coerceIn(-maxY, maxY),
+                        )
+                    } else {
+                        offset = Offset.Zero
                     }
-                },
+                }
+            },
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap!!,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y,
+                    ),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = offset.x,
-                            translationY = offset.y,
-                        ),
-                )
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
             }
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
+                if (onRectify != null && rawBytes != null) {
+                    TextButton(
+                        onClick = {
+                            val b = rawBytes ?: return@TextButton
+                            onRectify(b, rawMime)
+                        },
+                    ) {
+                        Text("区域矫正", color = Color.White)
+                    }
                 }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (onRectify != null && rawBytes != null) {
-                        TextButton(
-                            onClick = {
-                                val b = rawBytes ?: return@TextButton
-                                onRectify(b, rawMime)
-                            },
-                        ) {
-                            Text("区域矫正", color = Color.White)
+                IconButton(onClick = {
+                    val bytes = rawBytes ?: return@IconButton
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            saveImageToGallery(context, bytes, rawMime, "runnote_${item.assetId.take(8)}")
                         }
+                        onMessage(if (ok) "已保存到相册" else "保存失败")
                     }
-                    IconButton(onClick = {
-                        val bytes = rawBytes ?: return@IconButton
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                saveImageToGallery(context, bytes, rawMime, "runnote_${item.assetId.take(8)}")
-                            }
-                            onMessage(if (ok) "已保存到相册" else "保存失败")
-                        }
-                    }) {
-                        Icon(Icons.Rounded.Download, contentDescription = "保存", tint = Color.White)
+                }) {
+                    Icon(Icons.Rounded.Download, contentDescription = "保存", tint = Color.White)
+                }
+                IconButton(onClick = {
+                    val bytes = rawBytes ?: return@IconButton
+                    val ext = when {
+                        rawMime.contains("jpeg", ignoreCase = true) || rawMime.contains("jpg", ignoreCase = true) -> "jpg"
+                        rawMime.contains("webp", ignoreCase = true) -> "webp"
+                        else -> "png"
                     }
-                    IconButton(onClick = {
-                        val bytes = rawBytes ?: return@IconButton
-                        val ext = when {
-                            rawMime.contains("jpeg", ignoreCase = true) || rawMime.contains("jpg", ignoreCase = true) -> "jpg"
-                            rawMime.contains("webp", ignoreCase = true) -> "webp"
-                            else -> "png"
-                        }
-                        shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.$ext")
-                    }) {
-                        Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
-                    }
+                    shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.$ext")
+                }) {
+                    Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
                 }
             }
         }
