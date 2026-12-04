@@ -1,5 +1,7 @@
 package com.yellowdking.runnote.ui.sync
 
+import android.view.WindowManager
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -46,9 +48,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,6 +61,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +78,7 @@ import com.yellowdking.runnote.sync.PairOfferInfo
 import com.yellowdking.runnote.sync.PairedDevice
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
+import com.yellowdking.runnote.sync.RelayPingResult
 import com.yellowdking.runnote.sync.RelayStatus
 import com.yellowdking.runnote.sync.SmartAcceptResult
 import com.yellowdking.runnote.sync.SyncEngine
@@ -117,17 +124,12 @@ fun ShareSyncSheet(
     var busy by remember { mutableStateOf(false) }
 
     var activeTab by remember {
-        mutableStateOf(
-            when {
-                noteToShare != null -> "send"
-                initialInboxCount > 0 -> "inbox"
-                else -> "inbox"
-            }
-        )
+        mutableStateOf(if (noteToShare != null) "send" else "inbox")
     }
     var offerMode by remember { mutableIntStateOf(Handshake.MODE_QR_OOB) }
 
     var activeOffer by remember { mutableStateOf<PairOfferInfo?>(null) }
+    var activeOfferSeq by remember { mutableLongStateOf(0L) }
     var offerIsOneshot by remember { mutableStateOf(false) }
     var pairAcceptInput by remember { mutableStateOf("") }
     var oneshotRecvInput by remember { mutableStateOf("") }
@@ -185,16 +187,21 @@ fun ShareSyncSheet(
         }
         syncEngine.listInbox().onSuccess { items ->
             inbox = items
-            if (noteToShare == null && items.isNotEmpty()) {
-                activeTab = "inbox"
-            }
         }
     }
 
     fun runPing() {
         scope.launch {
             pingStatusText = "测试中…"
-            val res = syncEngine.ping()
+            val res = when {
+                selectedMode == RelayMode.CUSTOM && customUriInput.isNotBlank() -> {
+                    syncEngine.pingRelayDraft(customUriInput)
+                }
+                selectedMode == RelayMode.CUSTOM && (relayStatus.mode != RelayMode.CUSTOM || !relayStatus.customUriSet) -> {
+                    RelayPingResult(ok = false, error = "请先保存自定义中继")
+                }
+                else -> syncEngine.ping()
+            }
             pingOk = res.ok
             pingStatusText = if (res.ok) {
                 "已连通 ${res.latencyMs}ms"
@@ -272,8 +279,17 @@ fun ShareSyncSheet(
         runPing()
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            activeOfferSeq++
+            sasInputDeferred?.completeExceptionally(CancellationException("已取消"))
+            syncEngine.cancelPairingOffer()
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = {
+            activeOfferSeq++
             displayingSasCode = null
             sasInputDeferred?.completeExceptionally(CancellationException("已取消"))
             syncEngine.cancelPairingOffer()
@@ -283,6 +299,18 @@ fun ShareSyncSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        val sheetWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        val protectSheetSecrets = activeOffer != null || displayingSasCode != null
+        DisposableEffect(sheetWindow, protectSheetSecrets) {
+            if (sheetWindow != null && protectSheetSecrets) {
+                sheetWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            onDispose {
+                if (sheetWindow != null && protectSheetSecrets) {
+                    sheetWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -421,10 +449,10 @@ fun ShareSyncSheet(
                             onValueChange = { customUriInput = it },
                             placeholder = {
                                 Text(
-                                    text = if (relayStatus.customUriSet && relayStatus.customRelaySummary.isNotBlank()) {
-                                        "已配置：${relayStatus.customRelaySummary}"
+                                    text = if (relayStatus.customUriSet) {
+                                        "已保存自定义中继，粘贴新链接可替换"
                                     } else {
-                                        "粘贴 synctool://relay?... 中继链接"
+                                        "粘贴中继链接"
                                     },
                                     color = colors.textMuted,
                                     maxLines = 1,
@@ -617,8 +645,10 @@ fun ShareSyncSheet(
                                 )
                             }
                             TextButton(onClick = {
+                                activeOfferSeq++
                                 syncEngine.cancelPairingOffer()
                                 activeOffer = null
+                                sasRetryHint = ""
                                 busy = false
                                 postStatus("已取消")
                             }) {
@@ -761,6 +791,7 @@ fun ShareSyncSheet(
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
+                                    val seq = ++activeOfferSeq
                                     busy = true
                                     offerIsOneshot = true
                                     sasRetryHint = ""
@@ -769,15 +800,20 @@ fun ShareSyncSheet(
                                         mode = offerMode,
                                         includeRelay = true,
                                         onOfferReady = { info ->
-                                            withContext(Dispatchers.Main) { activeOffer = info }
+                                            withContext(Dispatchers.Main) {
+                                                if (seq == activeOfferSeq) activeOffer = info
+                                            }
                                         },
                                         onSasInputRequired = { awaitSasInput() },
                                         onSasRetry = { rem ->
                                             scope.launch(Dispatchers.Main) {
-                                                sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
+                                                if (seq == activeOfferSeq) {
+                                                    sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
+                                                }
                                             }
                                         },
                                     )
+                                    if (seq != activeOfferSeq) return@launch
                                     busy = false
                                     activeOffer = null
                                     sasRetryHint = ""
@@ -968,6 +1004,7 @@ fun ShareSyncSheet(
                         Button(
                             onClick = {
                                 scope.launch {
+                                    val seq = ++activeOfferSeq
                                     busy = true
                                     offerIsOneshot = false
                                     sasRetryHint = ""
@@ -976,15 +1013,20 @@ fun ShareSyncSheet(
                                         deviceLabel = deviceLabel,
                                         includeRelay = true,
                                         onOfferReady = { info ->
-                                            withContext(Dispatchers.Main) { activeOffer = info }
+                                            withContext(Dispatchers.Main) {
+                                                if (seq == activeOfferSeq) activeOffer = info
+                                            }
                                         },
                                         onSasInputRequired = { awaitSasInput() },
                                         onSasRetry = { rem ->
                                             scope.launch(Dispatchers.Main) {
-                                                sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
+                                                if (seq == activeOfferSeq) {
+                                                    sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
+                                                }
                                             }
                                         },
                                     )
+                                    if (seq != activeOfferSeq) return@launch
                                     busy = false
                                     activeOffer = null
                                     sasRetryHint = ""
@@ -1085,8 +1127,11 @@ fun ShareSyncSheet(
         SasResponderDisplayDialog(
             sas = sas,
             onCancel = {
+                activeOfferSeq++
                 displayingSasCode = null
                 syncEngine.cancelPairingOffer()
+                activeOffer = null
+                sasRetryHint = ""
                 busy = false
                 postStatus("已取消")
             },
