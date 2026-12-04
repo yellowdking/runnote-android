@@ -16,14 +16,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -64,6 +69,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +82,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -91,6 +101,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.Note
+import com.yellowdking.runnote.data.NoteBodyBlock
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
@@ -98,10 +109,13 @@ import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.PdfPreviewSession
 import com.yellowdking.runnote.data.ReplacedAssetResult
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.countVisibleBodyChars
 import com.yellowdking.runnote.data.htmlToMarkdown
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
+import com.yellowdking.runnote.data.parseNoteBodyBlocks
+import com.yellowdking.runnote.data.serializeNoteBodyBlocks
 import com.yellowdking.runnote.data.stripLegacyDiagramFooterMarkdown
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
@@ -130,7 +144,49 @@ private data class TextUndoEntry(
     val selection: TextRange,
     val embeds: List<TextEmbedItem>,
     val diagrams: List<LinkedDiagramEmbed>,
+    val focusedBlockIndex: Int = -1,
 )
+
+private sealed interface EditableNoteSegment {
+    val uid: Long
+    data class Text(override val uid: Long, val field: TextFieldValue) : EditableNoteSegment
+    data class Image(override val uid: Long, val assetId: String, val alt: String = "图片") : EditableNoteSegment
+}
+
+private var nextEditableSegmentUid: Long = 1L
+private fun allocateSegmentUid(): Long = nextEditableSegmentUid++
+
+private fun buildEditableSegments(
+    markdown: String,
+    embeds: List<TextEmbedItem>,
+    targetBlockIndex: Int = -1,
+    targetSelection: TextRange? = null,
+): List<EditableNoteSegment> {
+    val parsed = parseNoteBodyBlocks(markdown, embeds.map { it.assetId })
+    return parsed.mapIndexed { idx, block ->
+        when (block) {
+            is NoteBodyBlock.Text -> {
+                val sel = if (targetSelection != null && (idx == targetBlockIndex || (targetBlockIndex < 0 && idx == parsed.lastIndex))) {
+                    TextRange(
+                        targetSelection.start.coerceIn(0, block.text.length),
+                        targetSelection.end.coerceIn(0, block.text.length),
+                    )
+                } else {
+                    TextRange(block.text.length)
+                }
+                EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(block.text, sel))
+            }
+            is NoteBodyBlock.Image -> EditableNoteSegment.Image(allocateSegmentUid(), block.assetId, block.alt)
+        }
+    }
+}
+
+private fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBodyBlock> = segments.map {
+    when (it) {
+        is EditableNoteSegment.Text -> NoteBodyBlock.Text(it.field.text)
+        is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt)
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -162,13 +218,55 @@ fun TextNoteEditor(
         stripLegacyDiagramFooterMarkdown(raw)
     }
 
+    val initialEmbeds = remember(note.id) { parseAllEmbeds(note.content, initialBody) }
+
     var title by remember(note.id) { mutableStateOf(note.title) }
-    var bodyField by remember(note.id) { mutableStateOf(TextFieldValue(initialBody)) }
-    var embeds by remember(note.id) { mutableStateOf(parseAllEmbeds(note.content, initialBody)) }
+    var embeds by remember(note.id) { mutableStateOf(initialEmbeds) }
+    var editSegments by remember(note.id) { mutableStateOf(buildEditableSegments(initialBody, initialEmbeds)) }
+    var focusedSegUid by remember(note.id) {
+        mutableLongStateOf(editSegments.lastOrNull { it is EditableNoteSegment.Text }?.uid ?: -1L)
+    }
+    var pendingFocusUid by remember(note.id) { mutableLongStateOf(-1L) }
+    var bodyRevision by remember(note.id) { mutableIntStateOf(0) }
     var linkedDiagrams by remember(note.id) { mutableStateOf(parseLinkedDiagramEmbeds(note.content)) }
     var currentMetaNote by remember(note.id) { mutableStateOf(note) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasDirtyChanges by remember(note.id) { mutableStateOf(false) }
+
+    val currentBodyBlocks = remember(editSegments) { segmentsToBlocks(editSegments) }
+    val serializedMarkdown = remember(currentBodyBlocks) { serializeNoteBodyBlocks(currentBodyBlocks) }
+    val visibleCharCount = remember(currentBodyBlocks) { countVisibleBodyChars(currentBodyBlocks) }
+    val anySegmentComposing = remember(editSegments) {
+        editSegments.any { it is EditableNoteSegment.Text && it.field.composition != null }
+    }
+
+    fun activeTextIndex(segs: List<EditableNoteSegment> = editSegments): Int {
+        val exact = segs.indexOfFirst { it is EditableNoteSegment.Text && it.uid == focusedSegUid }
+        if (exact >= 0) return exact
+        return segs.indexOfLast { it is EditableNoteSegment.Text }
+    }
+
+    fun activeSelection(segs: List<EditableNoteSegment> = editSegments): TextRange {
+        val idx = activeTextIndex(segs)
+        return (segs.getOrNull(idx) as? EditableNoteSegment.Text)?.field?.selection ?: TextRange.Zero
+    }
+
+    fun replaceSegmentsFromMarkdown(
+        markdown: String,
+        nextEmbeds: List<TextEmbedItem> = embeds,
+        targetBlockIndex: Int = -1,
+        targetSelection: TextRange? = null,
+    ) {
+        val rebuilt = buildEditableSegments(markdown, nextEmbeds, targetBlockIndex, targetSelection)
+        editSegments = rebuilt
+        val focusTarget = if (targetBlockIndex in rebuilt.indices && rebuilt[targetBlockIndex] is EditableNoteSegment.Text) {
+            rebuilt[targetBlockIndex].uid
+        } else {
+            rebuilt.lastOrNull { it is EditableNoteSegment.Text }?.uid ?: -1L
+        }
+        focusedSegUid = focusTarget
+        bodyRevision++
+    }
 
     var editorMode by remember(note.id) { mutableStateOf("edit") } // "edit" | "preview"
     var ocrBusyId by remember(note.id) { mutableStateOf<String?>(null) }
@@ -206,7 +304,7 @@ fun TextNoteEditor(
         pendingUndoCheckpoint = null
         if (
             pending.title != title ||
-            pending.body != bodyField.text ||
+            pending.body != serializedMarkdown ||
             pending.embeds != embeds ||
             pending.diagrams != linkedDiagrams
         ) {
@@ -216,25 +314,27 @@ fun TextNoteEditor(
 
     fun pushUndo(
         prevTitle: String = title,
-        prevBody: String = bodyField.text,
+        prevBody: String = serializedMarkdown,
         prevEmbeds: List<TextEmbedItem> = embeds,
         prevDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
-        prevSelection: TextRange = bodyField.selection,
+        prevSelection: TextRange = activeSelection(),
+        prevBlockIdx: Int = activeTextIndex(),
     ) {
         flushPendingUndoCheckpoint()
-        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams))
+        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams, prevBlockIdx))
     }
 
     fun recordTypingUndo(
         prevTitle: String,
         prevBody: String,
         prevSelection: TextRange,
+        prevBlockIdx: Int,
         nextText: String,
         isComposing: Boolean,
     ) {
         val now = SystemClock.elapsedRealtime()
         if (pendingUndoCheckpoint == null) {
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, prevBlockIdx)
             lastTypingEditMs = now
             redoStack.clear()
             return
@@ -248,7 +348,7 @@ fun TextNoteEditor(
             nextText.count { it == '\n' } != prevBody.count { it == '\n' }
         if (now - lastTypingEditMs >= TEXT_UNDO_COALESCE_MS || lenDiff > 12 || hasNewline) {
             flushPendingUndoCheckpoint()
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, prevBlockIdx)
         }
         lastTypingEditMs = now
         redoStack.clear()
@@ -256,7 +356,7 @@ fun TextNoteEditor(
 
     fun buildUpdatedNote(
         newTitle: String = title,
-        newBody: String = bodyField.text,
+        newBody: String = serializedMarkdown,
         newEmbeds: List<TextEmbedItem> = embeds,
         newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         base: Note = currentMetaNote,
@@ -293,7 +393,7 @@ fun TextNoteEditor(
 
     fun commitSave(
         newTitle: String = title,
-        newBody: String = bodyField.text,
+        newBody: String = serializedMarkdown,
         newEmbeds: List<TextEmbedItem> = embeds,
         newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         base: Note = currentMetaNote,
@@ -311,8 +411,8 @@ fun TextNoteEditor(
         saveStatus = "已保存"
     }
 
-    LaunchedEffect(title, bodyField.text, bodyField.composition) {
-        if (hasDirtyChanges && bodyField.composition == null) {
+    LaunchedEffect(title, bodyRevision, anySegmentComposing) {
+        if (hasDirtyChanges && !anySegmentComposing) {
             saveStatus = "未保存"
             delay(600)
             commitSave()
@@ -321,7 +421,7 @@ fun TextNoteEditor(
 
     val latestDirty by rememberUpdatedState(hasDirtyChanges)
     val latestTitle by rememberUpdatedState(title)
-    val latestBody by rememberUpdatedState(bodyField.text)
+    val latestBody by rememberUpdatedState(serializedMarkdown)
     val latestEmbeds by rememberUpdatedState(embeds)
     val latestDiagrams by rememberUpdatedState(linkedDiagrams)
     val latestMeta by rememberUpdatedState(currentMetaNote)
@@ -360,28 +460,75 @@ fun TextNoteEditor(
         onBack()
     }
 
-    fun updateBodyWithUndo(nextField: TextFieldValue, discreteAction: Boolean = false) {
-        if (nextField.text != bodyField.text) {
-            if (discreteAction) {
-                pushUndo(title, bodyField.text, embeds, prevSelection = bodyField.selection)
-            } else {
-                recordTypingUndo(
-                    prevTitle = title,
-                    prevBody = bodyField.text,
-                    prevSelection = bodyField.selection,
-                    nextText = nextField.text,
-                    isComposing = nextField.composition != null,
-                )
+    fun updateSegmentText(
+        segIndex: Int,
+        nextField: TextFieldValue,
+        discreteAction: Boolean = false,
+    ) {
+        val currentSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Text ?: return
+        focusedSegUid = currentSeg.uid
+        if (nextField.text == currentSeg.field.text) {
+            if (nextField.selection != currentSeg.field.selection || nextField.composition != currentSeg.field.composition) {
+                editSegments = editSegments.toMutableList().also {
+                    it[segIndex] = currentSeg.copy(field = nextField)
+                }
             }
-            hasDirtyChanges = true
-            saveStatus = "未保存"
+            return
         }
-        bodyField = nextField
+
+        val prevMd = serializedMarkdown
+        val prevSel = currentSeg.field.selection
+        val updatedList = editSegments.toMutableList()
+
+        if (nextField.composition == null && MD_INLINE_IMAGE_REGEX.containsMatchIn(nextField.text)) {
+            val expanded = parseNoteBodyBlocks(nextField.text)
+            val expandedSegs = expanded.map { b ->
+                when (b) {
+                    is NoteBodyBlock.Text -> EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(b.text, TextRange(b.text.length)))
+                    is NoteBodyBlock.Image -> EditableNoteSegment.Image(allocateSegmentUid(), b.assetId, b.alt)
+                }
+            }
+            updatedList.removeAt(segIndex)
+            updatedList.addAll(segIndex, expandedSegs)
+            val addedAssets = expanded.filterIsInstance<NoteBodyBlock.Image>().map { it.assetId }
+            var nextEmbeds = embeds
+            for (aid in addedAssets) {
+                if (nextEmbeds.none { it.assetId.equals(aid, ignoreCase = true) }) {
+                    nextEmbeds = nextEmbeds + TextEmbedItem(aid, "image/png", "image")
+                }
+            }
+            embeds = nextEmbeds
+            val tailUid = expandedSegs.lastOrNull { it is EditableNoteSegment.Text }?.uid ?: focusedSegUid
+            focusedSegUid = tailUid
+            pendingFocusUid = tailUid
+        } else {
+            updatedList[segIndex] = currentSeg.copy(field = nextField)
+        }
+
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(updatedList))
+        if (discreteAction) {
+            pushUndo(title, prevMd, embeds, linkedDiagrams, prevSel, segIndex)
+        } else {
+            recordTypingUndo(
+                prevTitle = title,
+                prevBody = prevMd,
+                prevSelection = prevSel,
+                prevBlockIdx = segIndex,
+                nextText = nextMd,
+                isComposing = nextField.composition != null,
+            )
+        }
+        editSegments = updatedList
+        bodyRevision++
+        hasDirtyChanges = true
+        saveStatus = "未保存"
     }
 
     fun applyLinePrefix(prefix: String) {
-        val text = bodyField.text
-        val selStart = bodyField.selection.start.coerceIn(0, text.length)
+        val idx = activeTextIndex()
+        val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text ?: return
+        val text = seg.field.text
+        val selStart = seg.field.selection.start.coerceIn(0, text.length)
         val lineStart = text.lastIndexOf('\n', (selStart - 1).coerceAtLeast(0)).let {
             if (selStart == 0 || it < 0) 0 else it + 1
         }
@@ -399,30 +546,112 @@ fun TextNoteEditor(
         val nextText = text.substring(0, lineStart) + updatedLine + text.substring(lineEnd)
         val delta = updatedLine.length - line.length
         val nextCursor = (selStart + delta).coerceIn(0, nextText.length)
-        updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
+        updateSegmentText(idx, TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
     }
 
     fun wrapSelection(left: String, right: String, placeholder: String) {
-        val text = bodyField.text
-        val start = bodyField.selection.min.coerceIn(0, text.length)
-        val end = bodyField.selection.max.coerceIn(0, text.length)
+        val idx = activeTextIndex()
+        val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text ?: return
+        val text = seg.field.text
+        val start = seg.field.selection.min.coerceIn(0, text.length)
+        val end = seg.field.selection.max.coerceIn(0, text.length)
         val selected = text.substring(start, end)
         val insert = if (selected.isNotEmpty()) "$left$selected$right" else "$left$placeholder$right"
         val nextText = text.substring(0, start) + insert + text.substring(end)
         val cursorStart = start + left.length
         val cursorEnd = if (selected.isNotEmpty()) cursorStart + selected.length else cursorStart + placeholder.length
-        updateBodyWithUndo(TextFieldValue(nextText, TextRange(cursorStart, cursorEnd)), discreteAction = true)
+        updateSegmentText(idx, TextFieldValue(nextText, TextRange(cursorStart, cursorEnd)), discreteAction = true)
     }
 
     fun insertBlockAtCursor(snippet: String) {
-        val text = bodyField.text
-        val pos = bodyField.selection.max.coerceIn(0, text.length)
+        val idx = activeTextIndex()
+        val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text ?: return
+        val text = seg.field.text
+        val pos = seg.field.selection.max.coerceIn(0, text.length)
         val prefix = if (pos > 0 && text[pos - 1] != '\n') "\n" else ""
         val suffix = if (pos < text.length && text[pos] != '\n') "\n" else ""
         val insert = "$prefix$snippet$suffix"
         val nextText = text.substring(0, pos) + insert + text.substring(pos)
         val nextCursor = (pos + insert.length).coerceIn(0, nextText.length)
-        updateBodyWithUndo(TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
+        updateSegmentText(idx, TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
+    }
+
+    fun insertImageSegmentAtCursor(item: TextEmbedItem) {
+        val prevMd = serializedMarkdown
+        val idx = activeTextIndex()
+        val prevSel = activeSelection()
+        pushUndo(title, prevMd, embeds, linkedDiagrams, prevSel, idx)
+
+        val nextEmbeds = if (embeds.any { it.assetId.equals(item.assetId, ignoreCase = true) }) embeds else embeds + item
+        embeds = nextEmbeds
+
+        val mutable = editSegments.toMutableList()
+        val targetSeg = mutable.getOrNull(idx) as? EditableNoteSegment.Text
+        val afterUid = allocateSegmentUid()
+        if (targetSeg != null) {
+            val raw = targetSeg.field.text
+            val splitPos = targetSeg.field.selection.max.coerceIn(0, raw.length)
+            var before = raw.substring(0, splitPos)
+            if (before.endsWith("\n")) before = before.dropLast(1)
+            var after = raw.substring(splitPos)
+            if (after.startsWith("\n")) after = after.substring(1)
+            mutable[idx] = EditableNoteSegment.Text(targetSeg.uid, TextFieldValue(before, TextRange(before.length)))
+            mutable.add(idx + 1, EditableNoteSegment.Image(allocateSegmentUid(), item.assetId, "图片"))
+            mutable.add(idx + 2, EditableNoteSegment.Text(afterUid, TextFieldValue(after, TextRange(0))))
+        } else {
+            mutable.add(EditableNoteSegment.Image(allocateSegmentUid(), item.assetId, "图片"))
+            mutable.add(EditableNoteSegment.Text(afterUid, TextFieldValue("", TextRange.Zero)))
+        }
+        editSegments = mutable
+        focusedSegUid = afterUid
+        pendingFocusUid = afterUid
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd, newEmbeds = nextEmbeds)
+    }
+
+    fun removeImageSegmentAt(segIndex: Int) {
+        val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, activeSelection(), activeTextIndex())
+
+        val mutable = editSegments.toMutableList()
+        mutable.removeAt(segIndex)
+
+        // Merge neighboring Text segments around the removed image
+        if (segIndex - 1 in mutable.indices && segIndex in mutable.indices) {
+            val prevText = mutable[segIndex - 1] as? EditableNoteSegment.Text
+            val nextText = mutable[segIndex] as? EditableNoteSegment.Text
+            if (prevText != null && nextText != null) {
+                val mergedStr = when {
+                    prevText.field.text.isEmpty() -> nextText.field.text
+                    nextText.field.text.isEmpty() -> prevText.field.text
+                    else -> "${prevText.field.text}\n${nextText.field.text}"
+                }
+                val cursor = prevText.field.text.length.coerceIn(0, mergedStr.length)
+                mutable[segIndex - 1] = EditableNoteSegment.Text(prevText.uid, TextFieldValue(mergedStr, TextRange(cursor)))
+                mutable.removeAt(segIndex)
+                focusedSegUid = prevText.uid
+            }
+        }
+        if (mutable.none { it is EditableNoteSegment.Text }) {
+            val fallbackUid = allocateSegmentUid()
+            mutable.add(EditableNoteSegment.Text(fallbackUid, TextFieldValue("")))
+            focusedSegUid = fallbackUid
+        }
+
+        val stillReferenced = mutable.any {
+            it is EditableNoteSegment.Image && it.assetId.equals(imgSeg.assetId, ignoreCase = true)
+        }
+        val nextEmbeds = if (stillReferenced) {
+            embeds
+        } else {
+            embeds.filterNot { it.assetId.equals(imgSeg.assetId, ignoreCase = true) }
+        }
+        embeds = nextEmbeds
+        editSegments = mutable
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd, newEmbeds = nextEmbeds)
     }
 
     fun runOcrPayloads(
@@ -530,18 +759,7 @@ fun TextNoteEditor(
                 }
             }
             saved.onSuccess { item ->
-                val nextEmbeds = if (embeds.any { it.assetId == item.assetId }) embeds else embeds + item
-                embeds = nextEmbeds
-                val mdTag = "![图片](asset://${item.assetId})"
-                val text = bodyField.text
-                val pos = bodyField.selection.max.coerceIn(0, text.length)
-                val prefix = if (pos > 0 && text[pos - 1] != '\n') "\n" else ""
-                val suffix = "\n"
-                val insert = "$prefix$mdTag$suffix"
-                val nextBody = text.substring(0, pos) + insert + text.substring(pos)
-                pushUndo(title, text)
-                bodyField = TextFieldValue(nextBody, TextRange((pos + insert.length).coerceAtMost(nextBody.length)))
-                commitSave(newBody = nextBody, newEmbeds = nextEmbeds)
+                insertImageSegmentAtCursor(item)
 
                 if (ocrConfig.autoIndex && ocrConfig.configured) {
                     bgScope.launch(Dispatchers.IO) {
@@ -761,7 +979,7 @@ fun TextNoteEditor(
             Surface(
                 color = colors.bgSurface,
                 border = BorderStroke(1.dp, colors.borderSubtle),
-                modifier = Modifier.imePadding(),
+                modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     if (editorMode == "edit") {
@@ -778,17 +996,21 @@ fun TextNoteEditor(
                                 onClick = {
                                     flushPendingUndoCheckpoint()
                                     if (undoStack.isNotEmpty()) {
-                                        redoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds, linkedDiagrams))
+                                        redoStack.add(
+                                            TextUndoEntry(
+                                                title = title,
+                                                body = serializedMarkdown,
+                                                selection = activeSelection(),
+                                                embeds = embeds,
+                                                diagrams = linkedDiagrams,
+                                                focusedBlockIndex = activeTextIndex(),
+                                            )
+                                        )
                                         val prev = undoStack.removeAt(undoStack.lastIndex)
                                         title = prev.title
-                                        val maxLen = prev.body.length
-                                        val restoredSel = TextRange(
-                                            prev.selection.start.coerceIn(0, maxLen),
-                                            prev.selection.end.coerceIn(0, maxLen),
-                                        )
-                                        bodyField = TextFieldValue(prev.body, restoredSel)
                                         embeds = prev.embeds
                                         linkedDiagrams = prev.diagrams
+                                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.focusedBlockIndex, prev.selection)
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -807,17 +1029,21 @@ fun TextNoteEditor(
                                 onClick = {
                                     flushPendingUndoCheckpoint()
                                     if (redoStack.isNotEmpty()) {
-                                        undoStack.add(TextUndoEntry(title, bodyField.text, bodyField.selection, embeds, linkedDiagrams))
+                                        undoStack.add(
+                                            TextUndoEntry(
+                                                title = title,
+                                                body = serializedMarkdown,
+                                                selection = activeSelection(),
+                                                embeds = embeds,
+                                                diagrams = linkedDiagrams,
+                                                focusedBlockIndex = activeTextIndex(),
+                                            )
+                                        )
                                         val next = redoStack.removeAt(redoStack.lastIndex)
                                         title = next.title
-                                        val maxLen = next.body.length
-                                        val restoredSel = TextRange(
-                                            next.selection.start.coerceIn(0, maxLen),
-                                            next.selection.end.coerceIn(0, maxLen),
-                                        )
-                                        bodyField = TextFieldValue(next.body, restoredSel)
                                         embeds = next.embeds
                                         linkedDiagrams = next.diagrams
+                                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.focusedBlockIndex, next.selection)
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -905,9 +1131,8 @@ fun TextNoteEditor(
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            val charCount = bodyField.text.replace(Regex("\\s+"), "").length
                             Text(
-                                text = "$charCount 字",
+                                text = "$visibleCharCount 字",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.textMuted,
                             )
@@ -938,9 +1163,10 @@ fun TextNoteEditor(
                         if (next != title) {
                             recordTypingUndo(
                                 prevTitle = title,
-                                prevBody = bodyField.text,
-                                prevSelection = bodyField.selection,
-                                nextText = bodyField.text,
+                                prevBody = serializedMarkdown,
+                                prevSelection = activeSelection(),
+                                prevBlockIdx = activeTextIndex(),
+                                nextText = serializedMarkdown,
                                 isComposing = false,
                             )
                             title = next
@@ -981,69 +1207,88 @@ fun TextNoteEditor(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (embeds.isNotEmpty() && editorMode == "edit") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        for (item in embeds) {
-                            EmbedImageCard(
-                                assetId = item.assetId,
-                                vault = vault,
-                                ocrBusy = ocrBusyId == item.assetId,
-                                onPreview = { previewImageItem = item },
-                                onOcr = { runOcrForAssets(listOf(item.assetId)) },
-                                onRectify = { openCropForAsset(item.assetId) },
-                                onRemove = {
-                                    pushUndo(title, bodyField.text, embeds)
-                                    val nextEmbeds = embeds.filterNot { it.assetId == item.assetId }
-                                    embeds = nextEmbeds
-                                    val cleanedBody = bodyField.text
-                                        .replace(Regex("""!\[[^\]]*\]\(asset://${Regex.escape(item.assetId)}\)\n?"""), "")
-                                    bodyField = TextFieldValue(cleanedBody, TextRange(cleanedBody.length))
-                                    commitSave(newBody = cleanedBody, newEmbeds = nextEmbeds)
-                                },
-                            )
+                if (editorMode == "edit") {
+                    val hasAnyImageSeg = editSegments.any { it is EditableNoteSegment.Image }
+                    val allTextEmpty = editSegments.all { it !is EditableNoteSegment.Text || it.field.text.isEmpty() }
+
+                    for ((segIdx, seg) in editSegments.withIndex()) {
+                        key(seg.uid) {
+                            when (seg) {
+                                is EditableNoteSegment.Text -> {
+                                    val isLastSeg = segIdx == editSegments.lastIndex
+                                    val focusReq = remember { FocusRequester() }
+                                    LaunchedEffect(pendingFocusUid) {
+                                        if (pendingFocusUid == seg.uid) {
+                                            pendingFocusUid = -1L
+                                            runCatching { focusReq.requestFocus() }
+                                        }
+                                    }
+                                    val minFieldHeight = when {
+                                        !hasAnyImageSeg -> 320.dp
+                                        isLastSeg -> 180.dp
+                                        else -> 26.dp
+                                    }
+                                    val bottomPad = if (isLastSeg) {
+                                        if (linkedDiagrams.isEmpty()) 48.dp else 16.dp
+                                    } else {
+                                        0.dp
+                                    }
+                                    BasicTextField(
+                                        value = seg.field,
+                                        onValueChange = { nextVal -> updateSegmentText(segIdx, nextVal) },
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                            color = colors.textPrimary,
+                                            lineHeight = 24.sp,
+                                        ),
+                                        cursorBrush = SolidColor(colors.accent),
+                                        decorationBox = { inner ->
+                                            if (seg.field.text.isEmpty() && isLastSeg && allTextEmpty) {
+                                                Text(
+                                                    text = if (hasAnyImageSeg) "输入内容…" else "开始记录…",
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = colors.textMuted,
+                                                )
+                                            }
+                                            inner()
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = minFieldHeight)
+                                            .padding(bottom = bottomPad)
+                                            .focusRequester(focusReq)
+                                            .onFocusChanged { fs ->
+                                                if (fs.isFocused) {
+                                                    focusedSegUid = seg.uid
+                                                }
+                                            },
+                                    )
+                                }
+                                is EditableNoteSegment.Image -> {
+                                    val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
+                                        ?: TextEmbedItem(seg.assetId, "image/png", "image")
+                                    EditorInlineImageCard(
+                                        assetId = seg.assetId,
+                                        vault = vault,
+                                        ocrBusy = ocrBusyId == seg.assetId,
+                                        onPreview = { previewImageItem = item },
+                                        onOcr = { runOcrForAssets(listOf(seg.assetId)) },
+                                        onRectify = { openCropForAsset(seg.assetId) },
+                                        onRemove = { removeImageSegmentAt(segIdx) },
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-
-                if (editorMode == "edit") {
-                    BasicTextField(
-                        value = bodyField,
-                        onValueChange = { updateBodyWithUndo(it) },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = colors.textPrimary,
-                            lineHeight = 24.sp,
-                        ),
-                        cursorBrush = SolidColor(colors.accent),
-                        decorationBox = { inner ->
-                            if (bodyField.text.isEmpty()) {
-                                Text(
-                                    text = "开始记录…",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = colors.textMuted,
-                                )
-                            }
-                            inner()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 320.dp)
-                            .padding(bottom = if (linkedDiagrams.isEmpty()) 48.dp else 16.dp),
-                    )
                 } else {
-                    val inlineReferencedIds = remember(bodyField.text) {
-                        MD_INLINE_IMAGE_REGEX.findAll(bodyField.text).map { it.groupValues[2].lowercase() }.toSet()
+                    val inlineReferencedIds = remember(serializedMarkdown) {
+                        MD_INLINE_IMAGE_REGEX.findAll(serializedMarkdown).map { it.groupValues[2].lowercase() }.toSet()
                     }
                     val unreferencedEmbeds = remember(embeds, inlineReferencedIds) {
                         embeds.filterNot { it.assetId.lowercase() in inlineReferencedIds }
                     }
 
                     MarkdownPreviewView(
-                        markdown = bodyField.text,
+                        markdown = serializedMarkdown,
                         vault = vault,
                         onPreviewAsset = { assetId ->
                             val target = embeds.firstOrNull { it.assetId == assetId }
@@ -1051,7 +1296,7 @@ fun TextNoteEditor(
                             previewImageItem = target
                         },
                         onToggleTodoLine = { lineIdx ->
-                            val lines = bodyField.text.split('\n').toMutableList()
+                            val lines = serializedMarkdown.split('\n').toMutableList()
                             if (lineIdx in lines.indices) {
                                 val line = lines[lineIdx]
                                 val toggled = when {
@@ -1063,8 +1308,8 @@ fun TextNoteEditor(
                                 if (toggled != line) {
                                     lines[lineIdx] = toggled
                                     val nextText = lines.joinToString("\n")
-                                    pushUndo(title, bodyField.text)
-                                    bodyField = TextFieldValue(nextText, TextRange(nextText.length))
+                                    pushUndo(title, serializedMarkdown)
+                                    replaceSegmentsFromMarkdown(nextText, embeds)
                                     commitSave(newBody = nextText)
                                 }
                             }
@@ -1102,7 +1347,7 @@ fun TextNoteEditor(
                             onOpenLinkedNote?.invoke(targetNoteId)
                         },
                         onRemoveDiagram = { removed ->
-                            pushUndo(title, bodyField.text, embeds, linkedDiagrams)
+                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams)
                             val nextDiagrams = linkedDiagrams.filterNot {
                                 (it.id.isNotEmpty() && it.id == removed.id) ||
                                     (it.id.isEmpty() && it.sourceNoteId == removed.sourceNoteId)
@@ -1256,10 +1501,24 @@ fun TextNoteEditor(
                             }
                         }
                     }
-                    val nextBody = if (bodyField.text.isBlank()) textToInsert else "${bodyField.text}\n\n$textToInsert"
-                    pushUndo(title, bodyField.text, embeds)
-                    bodyField = TextFieldValue(nextBody, TextRange(nextBody.length))
-                    commitSave(newBody = nextBody)
+                    val idx = activeTextIndex()
+                    val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text
+                    pushUndo(title, serializedMarkdown, embeds)
+                    if (seg != null) {
+                        val curText = seg.field.text
+                        val appended = if (curText.isBlank()) textToInsert else "$curText\n\n$textToInsert"
+                        val nextSegs = editSegments.toMutableList().also {
+                            it[idx] = seg.copy(field = TextFieldValue(appended, TextRange(appended.length)))
+                        }
+                        editSegments = nextSegs
+                        bodyRevision++
+                        val nextBody = serializeNoteBodyBlocks(segmentsToBlocks(nextSegs))
+                        commitSave(newBody = nextBody)
+                    } else {
+                        val nextBody = if (serializedMarkdown.isBlank()) textToInsert else "$serializedMarkdown\n\n$textToInsert"
+                        replaceSegmentsFromMarkdown(nextBody, embeds)
+                        commitSave(newBody = nextBody)
+                    }
                     scope.launch { snackbarHostState.showSnackbar("已插入正文") }
                 }
             },
@@ -1302,17 +1561,7 @@ fun TextNoteEditor(
                                 }
                             }
                             saved.onSuccess { newItem ->
-                                pushUndo(title, bodyField.text, embeds)
-                                val nextEmbeds = if (embeds.any { it.assetId == newItem.assetId }) embeds else embeds + newItem
-                                embeds = nextEmbeds
-                                val mdTag = "![图片](asset://${newItem.assetId})"
-                                val text = bodyField.text
-                                val pos = bodyField.selection.max.coerceIn(0, text.length)
-                                val prefix = if (pos > 0 && text[pos - 1] != '\n') "\n" else ""
-                                val insert = "$prefix$mdTag\n"
-                                val nextBody = text.substring(0, pos) + insert + text.substring(pos)
-                                bodyField = TextFieldValue(nextBody, TextRange((pos + insert.length).coerceAtMost(nextBody.length)))
-                                commitSave(newBody = nextBody, newEmbeds = nextEmbeds)
+                                insertImageSegmentAtCursor(newItem)
                                 runOcrPayloads(
                                     busyTag = newItem.assetId,
                                     payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = newItem.mime, assetId = newItem.assetId)),
@@ -1347,17 +1596,17 @@ fun TextNoteEditor(
                                 }
                             }
                             replaceRes.onSuccess { replaced ->
-                                pushUndo(title, bodyField.text, embeds)
+                                pushUndo(title, serializedMarkdown, embeds)
                                 val nextMd = stripLegacyDiagramFooterMarkdown(
                                     replaced.note.content["markdown"]?.jsonPrimitive?.contentOrNull
-                                        ?: bodyField.text.replace("asset://${req.assetId}", "asset://${replaced.newAssetId}")
+                                        ?: serializedMarkdown.replace("asset://${req.assetId}", "asset://${replaced.newAssetId}")
                                 )
                                 val nextEmbeds = parseAllEmbeds(replaced.note.content, nextMd)
                                 val nextDiagrams = parseLinkedDiagramEmbeds(replaced.note.content)
                                 currentMetaNote = replaced.note
                                 embeds = nextEmbeds
                                 linkedDiagrams = nextDiagrams
-                                bodyField = TextFieldValue(nextMd, TextRange(bodyField.selection.start.coerceIn(0, nextMd.length)))
+                                replaceSegmentsFromMarkdown(nextMd, nextEmbeds)
                                 hasDirtyChanges = false
                                 saveStatus = "已保存"
                                 runOcrPayloads(
