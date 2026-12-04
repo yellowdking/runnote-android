@@ -50,6 +50,7 @@ class VaultKeyStore(
 ) : KeyStore {
     private val mutex = Mutex()
     private var loaded = false
+    private var loadedEpoch: Long = -1L
 
     private var masterSeed: ByteArray? = null
     private var localMetaKey: ByteArray? = null
@@ -69,8 +70,35 @@ class VaultKeyStore(
     private val deviceLabelUpdatedAt = LinkedHashMap<String, Long>()
     private var deviceTransferInitialized: Boolean = false
 
+    private fun resetInMemoryFields() {
+        masterSeed?.let { KeysAndAuth.zeroBytes(it) }
+        localMetaKey?.let { KeysAndAuth.zeroBytes(it) }
+        masterSeed = null
+        localMetaKey = null
+        localLabel = null
+        relayMode = RelayMode.BUILTIN
+        customRelayUri = ""
+        relays.clear()
+        devices.clear()
+        pendingTokenDeletes.clear()
+        seenMsgs.clear()
+        minSeenAtCache = null
+        replayWatermarkTs = 0L
+        sealedManifestCache.clear()
+        sealedCheckpoints.clear()
+        deviceLastTransferAt.clear()
+        deviceLabelUpdatedAt.clear()
+        deviceTransferInitialized = false
+        loaded = false
+        loadedEpoch = -1L
+    }
+
     private fun ensureLoadedLocked() {
-        if (loaded) return
+        val currentEpoch = vault.stateEpoch
+        if (loaded && loadedEpoch == currentEpoch) return
+        if (loaded) {
+            resetInMemoryFields()
+        }
         val raw = runCatching { vault.loadSyncState() }.getOrNull()
         if (raw != null && raw.isNotEmpty()) {
             val state = runCatching {
@@ -112,6 +140,7 @@ class VaultKeyStore(
             }
         }
         loaded = true
+        loadedEpoch = currentEpoch
     }
 
     private fun deriveMetaKeyLocked(seed: ByteArray): ByteArray {
@@ -174,25 +203,24 @@ class VaultKeyStore(
     }
 
     suspend fun clearMemory() = mutex.withLock {
-        masterSeed?.let { KeysAndAuth.zeroBytes(it) }
-        localMetaKey?.let { KeysAndAuth.zeroBytes(it) }
-        masterSeed = null
-        localMetaKey = null
-        localLabel = null
-        relayMode = RelayMode.BUILTIN
-        customRelayUri = ""
-        relays.clear()
-        devices.clear()
-        pendingTokenDeletes.clear()
-        seenMsgs.clear()
-        minSeenAtCache = null
-        replayWatermarkTs = 0L
-        sealedManifestCache.clear()
-        sealedCheckpoints.clear()
-        deviceLastTransferAt.clear()
-        deviceLabelUpdatedAt.clear()
-        deviceTransferInitialized = false
-        loaded = false
+        resetInMemoryFields()
+    }
+
+    fun clearMemoryImmediate() {
+        if (mutex.tryLock()) {
+            try {
+                resetInMemoryFields()
+            } finally {
+                mutex.unlock()
+            }
+        } else {
+            masterSeed?.let { KeysAndAuth.zeroBytes(it) }
+            localMetaKey?.let { KeysAndAuth.zeroBytes(it) }
+            masterSeed = null
+            localMetaKey = null
+            loaded = false
+            loadedEpoch = -1L
+        }
     }
 
     override suspend fun loadOrCreateMasterSeed(): ByteArray = mutex.withLock {
@@ -493,11 +521,32 @@ class VaultKeyStore(
 
     override suspend fun pruneCachedManifests(activeItemIds: Set<String>) = mutex.withLock {
         ensureLoadedLocked()
+        var mutated = false
         val toRemove = sealedManifestCache.keys.filter { it !in activeItemIds }
         if (toRemove.isNotEmpty()) {
             for (id in toRemove) {
                 sealedManifestCache.remove(id)
             }
+            mutated = true
+        }
+        if (sealedCheckpoints.isNotEmpty()) {
+            val metaKey = ensureMetaKeyLocked()
+            val nowSec = nowSecProvider()
+            val expiredKeys = ArrayList<String>()
+            for ((k, sealed) in sealedCheckpoints) {
+                val cp = LocalMetaCacheCodec.openCheckpoint(metaKey, k, sealed)
+                if (cp == null || (cp.expiresAt > 0L && cp.expiresAt < nowSec)) {
+                    expiredKeys.add(k)
+                }
+            }
+            if (expiredKeys.isNotEmpty()) {
+                for (k in expiredKeys) {
+                    sealedCheckpoints.remove(k)
+                }
+                mutated = true
+            }
+        }
+        if (mutated) {
             persistLocked()
         }
     }
@@ -508,7 +557,7 @@ class VaultKeyStore(
         val sealed = sealedCheckpoints[k] ?: return@withLock null
         val metaKey = ensureMetaKeyLocked()
         val cp = LocalMetaCacheCodec.openCheckpoint(metaKey, k, sealed)
-        val nowSec = System.currentTimeMillis() / 1000L
+        val nowSec = nowSecProvider()
         if (cp == null || (cp.expiresAt > 0L && cp.expiresAt < nowSec)) {
             sealedCheckpoints.remove(k)
             persistLocked()
