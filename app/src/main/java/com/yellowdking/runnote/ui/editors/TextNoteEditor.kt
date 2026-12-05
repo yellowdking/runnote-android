@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -104,6 +105,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteBodyBlock
@@ -111,8 +113,11 @@ import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.OcrRecognizeResult
+import com.yellowdking.runnote.data.OfficeCodec
 import com.yellowdking.runnote.data.PdfPreviewSession
 import com.yellowdking.runnote.data.ReplacedAssetResult
+import com.yellowdking.runnote.data.encodeDocAttachmentJson
+import com.yellowdking.runnote.data.parseTextDocAttachments
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceClipData
@@ -160,6 +165,7 @@ private data class TextUndoEntry(
     val embeds: List<TextEmbedItem>,
     val diagrams: List<LinkedDiagramEmbed>,
     val voiceClips: List<VoiceClipData> = emptyList(),
+    val docAttachments: List<DocAttachmentData> = emptyList(),
     val focusedBlockIndex: Int = -1,
 )
 
@@ -177,6 +183,10 @@ private sealed interface EditableNoteSegment {
         override val uid: Long,
         val voiceId: String,
     ) : EditableNoteSegment
+    data class Doc(
+        override val uid: Long,
+        val docId: String,
+    ) : EditableNoteSegment
 }
 
 private var nextEditableSegmentUid: Long = 1L
@@ -186,6 +196,7 @@ private fun buildEditableSegments(
     markdown: String,
     embeds: List<TextEmbedItem>,
     voiceClips: List<VoiceClipData> = emptyList(),
+    docAttachments: List<DocAttachmentData> = emptyList(),
     targetBlockIndex: Int = -1,
     targetSelection: TextRange? = null,
 ): List<EditableNoteSegment> {
@@ -193,6 +204,7 @@ private fun buildEditableSegments(
         markdown = markdown,
         knownAssetIds = embeds.map { it.assetId },
         knownVoiceIds = voiceClips.map { it.id },
+        knownDocIds = docAttachments.map { it.id },
     )
     return parsed.mapIndexed { idx, block ->
         when (block) {
@@ -218,6 +230,10 @@ private fun buildEditableSegments(
                 allocateSegmentUid(),
                 block.voiceId,
             )
+            is NoteBodyBlock.Doc -> EditableNoteSegment.Doc(
+                allocateSegmentUid(),
+                block.docId,
+            )
         }
     }
 }
@@ -227,6 +243,7 @@ private fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBody
         is EditableNoteSegment.Text -> NoteBodyBlock.Text(it.field.text)
         is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt, it.widthPercent, it.wrapMode)
         is EditableNoteSegment.Voice -> NoteBodyBlock.Voice(it.voiceId)
+        is EditableNoteSegment.Doc -> NoteBodyBlock.Doc(it.docId)
     }
 }
 
@@ -263,11 +280,15 @@ fun TextNoteEditor(
 
     val initialEmbeds = remember(note.id) { parseAllEmbeds(note.content, initialBody) }
     val initialVoiceClips = remember(note.id) { parseTextVoiceClips(note.content) }
+    val initialDocAttachments = remember(note.id) { parseTextDocAttachments(note.content) }
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var embeds by remember(note.id) { mutableStateOf(initialEmbeds) }
     var voiceClips by remember(note.id) { mutableStateOf(initialVoiceClips) }
-    var editSegments by remember(note.id) { mutableStateOf(buildEditableSegments(initialBody, initialEmbeds, initialVoiceClips)) }
+    var docAttachments by remember(note.id) { mutableStateOf(initialDocAttachments) }
+    var editSegments by remember(note.id) {
+        mutableStateOf(buildEditableSegments(initialBody, initialEmbeds, initialVoiceClips, initialDocAttachments))
+    }
     var focusedSegUid by remember(note.id) {
         mutableLongStateOf(editSegments.lastOrNull { it is EditableNoteSegment.Text }?.uid ?: -1L)
     }
@@ -300,10 +321,11 @@ fun TextNoteEditor(
         markdown: String,
         nextEmbeds: List<TextEmbedItem> = embeds,
         nextVoiceClips: List<VoiceClipData> = voiceClips,
+        nextDocAttachments: List<DocAttachmentData> = docAttachments,
         targetBlockIndex: Int = -1,
         targetSelection: TextRange? = null,
     ) {
-        val rebuilt = buildEditableSegments(markdown, nextEmbeds, nextVoiceClips, targetBlockIndex, targetSelection)
+        val rebuilt = buildEditableSegments(markdown, nextEmbeds, nextVoiceClips, nextDocAttachments, targetBlockIndex, targetSelection)
         editSegments = rebuilt
         val focusTarget = if (targetBlockIndex in rebuilt.indices && rebuilt[targetBlockIndex] is EditableNoteSegment.Text) {
             rebuilt[targetBlockIndex].uid
@@ -323,6 +345,8 @@ fun TextNoteEditor(
     var activePdfSession by remember { mutableStateOf<PdfPreviewSession?>(null) }
     var showTableDialog by remember { mutableStateOf(false) }
     var showVoiceMenu by remember { mutableStateOf(false) }
+    var showDocMenu by remember { mutableStateOf(false) }
+    var autoOpenDocId by remember { mutableStateOf<String?>(null) }
     var showVoicePickerSheet by remember { mutableStateOf(false) }
     var showTranslateSheet by remember { mutableStateOf(false) }
     var autoRecordClipId by remember { mutableStateOf<String?>(null) }
@@ -342,7 +366,8 @@ fun TextNoteEditor(
             top.body == entry.body &&
             top.embeds == entry.embeds &&
             top.diagrams == entry.diagrams &&
-            top.voiceClips == entry.voiceClips
+            top.voiceClips == entry.voiceClips &&
+            top.docAttachments == entry.docAttachments
         ) return
         undoStack.add(entry)
         if (undoStack.size > MAX_TEXT_HISTORY) {
@@ -372,9 +397,10 @@ fun TextNoteEditor(
         prevVoiceClips: List<VoiceClipData> = voiceClips,
         prevSelection: TextRange = activeSelection(),
         prevBlockIdx: Int = activeTextIndex(),
+        prevDocAttachments: List<DocAttachmentData> = docAttachments,
     ) {
         flushPendingUndoCheckpoint()
-        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams, prevVoiceClips, prevBlockIdx))
+        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams, prevVoiceClips, prevDocAttachments, prevBlockIdx))
     }
 
     fun recordTypingUndo(
@@ -387,7 +413,7 @@ fun TextNoteEditor(
     ) {
         val now = SystemClock.elapsedRealtime()
         if (pendingUndoCheckpoint == null) {
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, voiceClips, prevBlockIdx)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, voiceClips, docAttachments, prevBlockIdx)
             lastTypingEditMs = now
             redoStack.clear()
             return
@@ -401,7 +427,7 @@ fun TextNoteEditor(
             nextText.count { it == '\n' } != prevBody.count { it == '\n' }
         if (now - lastTypingEditMs >= TEXT_UNDO_COALESCE_MS || lenDiff > 12 || hasNewline) {
             flushPendingUndoCheckpoint()
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, voiceClips, prevBlockIdx)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, voiceClips, docAttachments, prevBlockIdx)
         }
         lastTypingEditMs = now
         redoStack.clear()
@@ -413,6 +439,7 @@ fun TextNoteEditor(
         newEmbeds: List<TextEmbedItem> = embeds,
         newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         newVoiceClips: List<VoiceClipData> = voiceClips,
+        newDocAttachments: List<DocAttachmentData> = docAttachments,
         base: Note = currentMetaNote,
     ): Note {
         val inlineIds = MD_INLINE_IMAGE_REGEX.findAll(newBody).map { it.groupValues[2].lowercase() }.toSet()
@@ -448,6 +475,13 @@ fun TextNoteEditor(
                     }
                 })
             }
+            if (newDocAttachments.isNotEmpty()) {
+                put("docAttachments", buildJsonArray {
+                    for (da in newDocAttachments) {
+                        add(encodeDocAttachmentJson(da))
+                    }
+                })
+            }
         }
         return base.copy(title = newTitle, content = newContent)
     }
@@ -458,6 +492,7 @@ fun TextNoteEditor(
         newEmbeds: List<TextEmbedItem> = embeds,
         newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
         newVoiceClips: List<VoiceClipData> = voiceClips,
+        newDocAttachments: List<DocAttachmentData> = docAttachments,
         base: Note = currentMetaNote,
     ) {
         val updated = buildUpdatedNote(
@@ -466,6 +501,7 @@ fun TextNoteEditor(
             newEmbeds = newEmbeds,
             newDiagrams = newDiagrams,
             newVoiceClips = newVoiceClips,
+            newDocAttachments = newDocAttachments,
             base = base,
         )
         currentMetaNote = updated
@@ -488,6 +524,7 @@ fun TextNoteEditor(
     val latestEmbeds by rememberUpdatedState(embeds)
     val latestDiagrams by rememberUpdatedState(linkedDiagrams)
     val latestVoiceClips by rememberUpdatedState(voiceClips)
+    val latestDocAttachments by rememberUpdatedState(docAttachments)
     val latestMeta by rememberUpdatedState(currentMetaNote)
 
     fun flushPendingIfDirty() {
@@ -498,6 +535,7 @@ fun TextNoteEditor(
                 newEmbeds = latestEmbeds,
                 newDiagrams = latestDiagrams,
                 newVoiceClips = latestVoiceClips,
+                newDocAttachments = latestDocAttachments,
                 base = latestMeta,
             )
             currentMetaNote = updated
@@ -560,6 +598,10 @@ fun TextNoteEditor(
                     is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(
                         allocateSegmentUid(),
                         b.voiceId,
+                    )
+                    is NoteBodyBlock.Doc -> EditableNoteSegment.Doc(
+                        allocateSegmentUid(),
+                        b.docId,
                     )
                 }
             }
@@ -861,6 +903,120 @@ fun TextNoteEditor(
         bodyRevision++
         val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
         commitSave(newBody = nextMd, newVoiceClips = nextVoice)
+    }
+
+    fun insertDocAttachmentAtCursor(doc: DocAttachmentData, openEditorNow: Boolean = false) {
+        val prevMd = serializedMarkdown
+        val idx = activeTextIndex()
+        val prevSel = activeSelection()
+        pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, idx, docAttachments)
+
+        val nextDocs = docAttachments.filterNot { it.id == doc.id } + doc
+        docAttachments = nextDocs
+        if (openEditorNow) autoOpenDocId = doc.id
+
+        val mutable = editSegments.toMutableList()
+        val targetSeg = mutable.getOrNull(idx) as? EditableNoteSegment.Text
+        val afterUid = allocateSegmentUid()
+        if (targetSeg != null) {
+            val raw = targetSeg.field.text
+            val splitPos = targetSeg.field.selection.max.coerceIn(0, raw.length)
+            var before = raw.substring(0, splitPos)
+            if (before.endsWith("\n")) before = before.dropLast(1)
+            var after = raw.substring(splitPos)
+            if (after.startsWith("\n")) after = after.substring(1)
+            mutable[idx] = EditableNoteSegment.Text(targetSeg.uid, TextFieldValue(before, TextRange(before.length)))
+            mutable.add(idx + 1, EditableNoteSegment.Doc(allocateSegmentUid(), doc.id))
+            mutable.add(idx + 2, EditableNoteSegment.Text(afterUid, TextFieldValue(after, TextRange(0))))
+        } else {
+            mutable.add(EditableNoteSegment.Doc(allocateSegmentUid(), doc.id))
+            mutable.add(EditableNoteSegment.Text(afterUid, TextFieldValue("", TextRange.Zero)))
+        }
+        editSegments = mutable
+        focusedSegUid = afterUid
+        pendingFocusUid = afterUid
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd, newDocAttachments = nextDocs)
+    }
+
+    fun removeDocSegmentAt(segIndex: Int) {
+        val dSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Doc ?: return
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex(), docAttachments)
+
+        val mutable = editSegments.toMutableList()
+        mutable.removeAt(segIndex)
+        if (segIndex - 1 in mutable.indices && segIndex in mutable.indices) {
+            val prevText = mutable[segIndex - 1] as? EditableNoteSegment.Text
+            val nextText = mutable[segIndex] as? EditableNoteSegment.Text
+            if (prevText != null && nextText != null) {
+                val mergedStr = when {
+                    prevText.field.text.isEmpty() -> nextText.field.text
+                    nextText.field.text.isEmpty() -> prevText.field.text
+                    else -> "${prevText.field.text}\n${nextText.field.text}"
+                }
+                val cursor = prevText.field.text.length.coerceIn(0, mergedStr.length)
+                mutable[segIndex - 1] = EditableNoteSegment.Text(prevText.uid, TextFieldValue(mergedStr, TextRange(cursor)))
+                mutable.removeAt(segIndex)
+                focusedSegUid = prevText.uid
+            }
+        }
+        if (mutable.none { it is EditableNoteSegment.Text }) {
+            val fallbackUid = allocateSegmentUid()
+            mutable.add(EditableNoteSegment.Text(fallbackUid, TextFieldValue("")))
+            focusedSegUid = fallbackUid
+        }
+        val stillUsed = mutable.any { it is EditableNoteSegment.Doc && it.docId == dSeg.docId }
+        val nextDocs = if (stillUsed) docAttachments else docAttachments.filterNot { it.id == dSeg.docId }
+        docAttachments = nextDocs
+        editSegments = mutable
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd, newDocAttachments = nextDocs)
+    }
+
+    val inlineDocPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    var displayName = ""
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val colIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (colIdx >= 0 && !c.isNull(colIdx)) {
+                                displayName = c.getString(colIdx).orEmpty().trim()
+                            }
+                        }
+                    }
+                    val rawMime = context.contentResolver.getType(uri)?.trim().orEmpty()
+                    val (normMime, ext) = OfficeCodec.normalizeMimeAndExt(displayName, rawMime)
+                    val finalName = displayName.ifEmpty { "文档$ext" }
+                    val bytes = context.contentResolver.openInputStream(uri)?.use {
+                        readStreamBounded(it, 40 * 1024 * 1024)
+                    } ?: error("文档体积超出上限")
+                    if (bytes.isEmpty()) error("文档内容为空")
+                    val (aid, savedMime) = vault.saveAsset(bytes, normMime)
+                    val docId = "doc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                    DocAttachmentData(
+                        id = docId,
+                        assetId = aid,
+                        fileName = finalName,
+                        mime = savedMime,
+                        docKind = OfficeCodec.classifyDocKind(finalName, savedMime),
+                        sizeBytes = bytes.size.toLong(),
+                        updatedAt = utcNowIso(),
+                    )
+                }
+            }
+            loaded.onSuccess { newDoc ->
+                insertDocAttachmentAtCursor(newDoc, openEditorNow = false)
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "导入文档失败")
+            }
+        }
     }
 
     val inlineAudioPicker = rememberLauncherForActivityResult(
@@ -1278,6 +1434,7 @@ fun TextNoteEditor(
                                                 embeds = embeds,
                                                 diagrams = linkedDiagrams,
                                                 voiceClips = voiceClips,
+                                                docAttachments = docAttachments,
                                                 focusedBlockIndex = activeTextIndex(),
                                             )
                                         )
@@ -1286,7 +1443,8 @@ fun TextNoteEditor(
                                         embeds = prev.embeds
                                         linkedDiagrams = prev.diagrams
                                         voiceClips = prev.voiceClips
-                                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.voiceClips, prev.focusedBlockIndex, prev.selection)
+                                        docAttachments = prev.docAttachments
+                                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.voiceClips, prev.docAttachments, prev.focusedBlockIndex, prev.selection)
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -1313,6 +1471,7 @@ fun TextNoteEditor(
                                                 embeds = embeds,
                                                 diagrams = linkedDiagrams,
                                                 voiceClips = voiceClips,
+                                                docAttachments = docAttachments,
                                                 focusedBlockIndex = activeTextIndex(),
                                             )
                                         )
@@ -1321,7 +1480,8 @@ fun TextNoteEditor(
                                         embeds = next.embeds
                                         linkedDiagrams = next.diagrams
                                         voiceClips = next.voiceClips
-                                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.voiceClips, next.focusedBlockIndex, next.selection)
+                                        docAttachments = next.docAttachments
+                                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.voiceClips, next.docAttachments, next.focusedBlockIndex, next.selection)
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -1385,6 +1545,71 @@ fun TextNoteEditor(
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text("相册", color = colors.textPrimary)
+                            }
+                            Box {
+                                TextButton(onClick = { showDocMenu = true }) {
+                                    Text("文档", color = colors.textPrimary)
+                                }
+                                DropdownMenu(
+                                    expanded = showDocMenu,
+                                    onDismissRequest = { showDocMenu = false },
+                                    containerColor = colors.bgSurface,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("导入文件", color = colors.textPrimary) },
+                                        onClick = {
+                                            showDocMenu = false
+                                            inlineDocPicker.launch(
+                                                arrayOf(
+                                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                                    "application/msword",
+                                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                                    "application/vnd.ms-excel",
+                                                    "text/csv",
+                                                    "text/comma-separated-values",
+                                                    "text/tab-separated-values",
+                                                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                                    "application/vnd.ms-powerpoint",
+                                                    "application/pdf",
+                                                    "text/plain",
+                                                    "text/markdown",
+                                                    "*/*",
+                                                )
+                                            )
+                                        },
+                                    )
+                                    for ((kKey, kLabel) in listOf("doc" to "新建文档", "sheet" to "新建表格", "ppt" to "新建演示")) {
+                                        DropdownMenuItem(
+                                            text = { Text(kLabel, color = colors.textPrimary) },
+                                            onClick = {
+                                                showDocMenu = false
+                                                scope.launch {
+                                                    val created = withContext(Dispatchers.IO) {
+                                                        runCatching {
+                                                            val (bytes, fname, mime) = OfficeCodec.createBlank(kKey)
+                                                            val (aid, savedMime) = vault.saveAsset(bytes, mime)
+                                                            val docId = "doc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                                                            DocAttachmentData(
+                                                                id = docId,
+                                                                assetId = aid,
+                                                                fileName = fname,
+                                                                mime = savedMime,
+                                                                docKind = kKey,
+                                                                sizeBytes = bytes.size.toLong(),
+                                                                updatedAt = utcNowIso(),
+                                                            )
+                                                        }
+                                                    }
+                                                    created.onSuccess { d ->
+                                                        insertDocAttachmentAtCursor(d, openEditorNow = true)
+                                                    }.onFailure { err ->
+                                                        snackbarHostState.showSnackbar(err.message ?: "创建失败")
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
                             }
                             Box {
                                 TextButton(onClick = { showVoiceMenu = true }) {
@@ -1736,6 +1961,28 @@ fun TextNoteEditor(
                                         onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                                     )
                                 }
+                                is EditableNoteSegment.Doc -> {
+                                    val docItem = docAttachments.firstOrNull { it.id == seg.docId }
+                                    if (docItem != null) {
+                                        InlineDocAttachmentCard(
+                                            doc = docItem,
+                                            vault = vault,
+                                            readOnly = false,
+                                            autoOpenEditor = (autoOpenDocId == seg.docId),
+                                            onAutoOpenConsumed = {
+                                                if (autoOpenDocId == seg.docId) autoOpenDocId = null
+                                            },
+                                            onUpdateDoc = { updated ->
+                                                val nextDocs = docAttachments.filterNot { it.id == seg.docId } + updated.copy(id = seg.docId)
+                                                docAttachments = nextDocs
+                                                bodyRevision++
+                                                commitSave(newDocAttachments = nextDocs)
+                                            },
+                                            onRemoveDoc = { removeDocSegmentAt(curIdx) },
+                                            onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                        )
+                                    }
+                                }
                             }
                         }
                         segIdx++
@@ -1776,6 +2023,13 @@ fun TextNoteEditor(
                             }
                         },
                         voiceClips = voiceClips,
+                        docAttachments = docAttachments,
+                        onUpdateDoc = { updated ->
+                            val nextDocs = docAttachments.filterNot { it.id == updated.id } + updated
+                            docAttachments = nextDocs
+                            bodyRevision++
+                            commitSave(newDocAttachments = nextDocs)
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
 
