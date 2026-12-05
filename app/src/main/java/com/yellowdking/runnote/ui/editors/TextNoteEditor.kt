@@ -581,7 +581,7 @@ fun TextNoteEditor(
 
         val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(updatedList))
         if (discreteAction) {
-            pushUndo(title, prevMd, embeds, linkedDiagrams, prevSel, segIndex)
+            pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, segIndex)
         } else {
             recordTypingUndo(
                 prevTitle = title,
@@ -654,7 +654,7 @@ fun TextNoteEditor(
         val prevMd = serializedMarkdown
         val idx = activeTextIndex()
         val prevSel = activeSelection()
-        pushUndo(title, prevMd, embeds, linkedDiagrams, prevSel, idx)
+        pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, idx)
 
         val nextEmbeds = if (embeds.any { it.assetId.equals(item.assetId, ignoreCase = true) }) embeds else embeds + item
         embeds = nextEmbeds
@@ -703,7 +703,7 @@ fun TextNoteEditor(
 
     fun moveImageSegment(segIndex: Int, direction: Int) {
         val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
-        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, activeSelection(), activeTextIndex())
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
         val mutable = editSegments.toMutableList()
         if (direction < 0 && segIndex - 1 in mutable.indices) {
             val prev = mutable[segIndex - 1]
@@ -750,7 +750,7 @@ fun TextNoteEditor(
 
     fun removeImageSegmentAt(segIndex: Int) {
         val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
-        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, activeSelection(), activeTextIndex())
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
 
         val mutable = editSegments.toMutableList()
         mutable.removeAt(segIndex)
