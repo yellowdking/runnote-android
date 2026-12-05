@@ -610,18 +610,19 @@ object VoiceClient {
                 builder.method(method.uppercase(), bodyBytes.toRequestBody(contentType.toMediaType()))
             }
 
-            client.newCall(builder.build()).execute().use { resp ->
-                val text = String(readBounded(resp.body?.byteStream()), Charsets.UTF_8)
-                if ((resp.code == 401 || resp.code == 409) && attempt == 0) {
-                    val hdrTime = resp.header("X-VHP-Server-Time")?.trim()?.toDoubleOrNull()
-                    if (hdrTime != null && hdrTime > 0) {
-                        clockOffsetsSec[baseUrl] = hdrTime - (System.currentTimeMillis() / 1_000.0)
-                    }
-                    sessionCache.remove(baseUrl)
-                    continue
-                }
-                return resp.code to text
+            val (respCode, text, hdrTime) = client.newCall(builder.build()).execute().use { resp ->
+                val bodyStr = String(readBounded(resp.body?.byteStream()), Charsets.UTF_8)
+                val srvHdr = resp.header("X-VHP-Server-Time")?.trim()?.toDoubleOrNull()
+                Triple(resp.code, bodyStr, srvHdr)
             }
+            if ((respCode == 401 || respCode == 409) && attempt == 0) {
+                if (hdrTime != null && hdrTime > 0) {
+                    clockOffsetsSec[baseUrl] = hdrTime - (System.currentTimeMillis() / 1_000.0)
+                }
+                sessionCache.remove(baseUrl)
+                continue
+            }
+            return respCode to text
         }
         return 401 to ""
     }
