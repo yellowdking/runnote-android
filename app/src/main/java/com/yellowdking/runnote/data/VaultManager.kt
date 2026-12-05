@@ -55,7 +55,7 @@ class VaultManager internal constructor(
         kdfIterations: Int = VaultCrypto.DEFAULT_PBKDF2_ITERATIONS,
         historyMinIntervalMs: Long = 120_000L,
         historyMaxPerNote: Int = 30,
-        appVersion: String = "3.1.0",
+        appVersion: String = "3.2.0",
     ) : this(
         dataDir = dataDir,
         kdfIterations = kdfIterations,
@@ -562,6 +562,37 @@ class VaultManager internal constructor(
             mode = cleanMode,
         )
         config = config.copy(ocr = next)
+        persistConfig()
+        next
+    }
+
+    fun saveVoiceConfig(
+        host: String,
+        port: Int = DEFAULT_VOICE_PORT,
+        mode: String = "builtin",
+    ): VoiceConfig = lock.withLock {
+        requireUnlocked()
+        val cleanMode = if (mode.trim().lowercase() == "custom") "custom" else "builtin"
+        val parsed = if (cleanMode == "builtin") {
+            try {
+                VoiceClient.parseVoiceEndpoint(host, port)
+            } catch (_: IllegalArgumentException) {
+                ParsedVoiceEndpoint(
+                    host = config.voice.host,
+                    port = config.voice.port,
+                    scheme = "http",
+                    baseUrl = "",
+                )
+            }
+        } else {
+            VoiceClient.parseVoiceEndpoint(host, port)
+        }
+        val next = VoiceConfig(
+            host = parsed.host,
+            port = parsed.port,
+            mode = cleanMode,
+        )
+        config = config.copy(voice = next)
         persistConfig()
         next
     }
@@ -1270,6 +1301,32 @@ class VaultManager internal constructor(
                 if (eid == aid) {
                     val emime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
                     if (!emime.isNullOrEmpty()) return@withLock emime
+                }
+            }
+        }
+        val voiceSegs = note?.content?.get("segments") as? JsonArray
+        if (voiceSegs != null) {
+            for (el in voiceSegs) {
+                val obj = el as? JsonObject ?: continue
+                val sid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                if (sid == aid) {
+                    val smime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!smime.isNullOrEmpty()) return@withLock smime
+                }
+            }
+        }
+        val voiceClips = note?.content?.get("voiceClips") as? JsonArray
+        if (voiceClips != null) {
+            for (clipEl in voiceClips) {
+                val clipObj = clipEl as? JsonObject ?: continue
+                val cSegs = clipObj["segments"] as? JsonArray ?: continue
+                for (el in cSegs) {
+                    val obj = el as? JsonObject ?: continue
+                    val sid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                    if (sid == aid) {
+                        val smime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
+                        if (!smime.isNullOrEmpty()) return@withLock smime
+                    }
                 }
             }
         }
