@@ -8,12 +8,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -76,9 +81,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteVersion
@@ -882,4 +889,26 @@ private fun formatVersionTime(iso: String): String {
         val local = instant.atZone(ZoneId.systemDefault()).toLocalDateTime()
         local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
     }.getOrDefault(iso.take(19))
+}
+
+/**
+ * Keeps bottom toolbars above Android's bottom gesture app-switch strip even when
+ * custom ROMs hide the gesture indicator pill (reporting navigationBars.bottom == 0),
+ * while sitting flush atop the software keyboard when IME is visible.
+ */
+@Composable
+internal fun Modifier.bottomEditorSafePadding(minGestureClearance: Dp = 26.dp): Modifier {
+    val density = LocalDensity.current
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val navBottom = WindowInsets.navigationBars.getBottom(density)
+    val sysGestureBottom = WindowInsets.systemGestures.getBottom(density)
+    val tappableBottom = WindowInsets.tappableElement.getBottom(density)
+    val minClearPx = with(density) { minGestureClearance.roundToPx() }
+    val imeThresholdPx = navBottom + with(density) { 48.dp.roundToPx() }
+    val safeBottomPx = if (imeBottom > imeThresholdPx) {
+        imeBottom
+    } else {
+        maxOf(navBottom, sysGestureBottom, tappableBottom, minClearPx)
+    }
+    return this.padding(bottom = with(density) { safeBottomPx.toDp() })
 }

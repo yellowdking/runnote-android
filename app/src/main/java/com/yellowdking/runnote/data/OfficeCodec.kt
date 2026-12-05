@@ -2,6 +2,8 @@ package com.yellowdking.runnote.data
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipEntry
@@ -118,6 +120,7 @@ object OfficeCodec {
     private const val P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
     private const val REL_DOC_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     private const val REL_PKG_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+    private const val XML_DECL = "<" + """?xml version="1.0" encoding="UTF-8" standalone="yes"?>"""
 
     private const val MAX_OFFICE_RAW_BYTES = 40 * 1024 * 1024
     private const val MAX_XML_ENTRY_BYTES = 24 * 1024 * 1024
@@ -264,7 +267,7 @@ object OfficeCodec {
 
     private fun parseXmlSafe(xmlBytes: ByteArray): Document {
         val head = String(xmlBytes, 0, minOf(xmlBytes.size, 4096), StandardCharsets.ISO_8859_1).uppercase()
-        if ("<!ENTITY" in head || "<!DOCTYPE" in head) {
+        if (("<" + "!ENTITY") in head || ("<" + "!DOCTYPE") in head) {
             throw IllegalArgumentException("不支持的文档 XML 声明")
         }
         val dbf = DocumentBuilderFactory.newInstance()
@@ -350,12 +353,10 @@ object OfficeCodec {
         return styleKind to sb.toString()
     }
 
-    private fun parseDocx(rawBytes: ByteArray): ParsedOfficeDocument {
-        val zip = unzipEntries(rawBytes)
-        val docXml = zip["word/document.xml"] ?: throw IllegalArgumentException("无效的 Word 文档")
-        val dom = parseXmlSafe(docXml)
-        val root = dom.documentElement
-        val body = childElements(root).firstOrNull { localNameOf(it) == "body" } ?: root
+    private fun parseWordXmlRoot(root: Element, fmt: String = "docx"): ParsedOfficeDocument {
+        val body = descendantsByLocal(root, "body").firstOrNull()
+            ?: childElements(root).firstOrNull { localNameOf(it) == "body" }
+            ?: root
 
         val blocks = ArrayList<OfficeDocBlock>()
         val editLines = ArrayList<String>()
@@ -401,11 +402,587 @@ object OfficeCodec {
         }
         return ParsedOfficeDocument(
             docKind = "doc",
-            format = "docx",
+            format = fmt,
             editable = true,
             blocks = blocks,
             editableText = editLines.joinToString("\n").trim(),
         )
+    }
+
+    private fun parseDocx(rawBytes: ByteArray): ParsedOfficeDocument {
+        val zip = unzipEntries(rawBytes)
+        val docXml = zip["word/document.xml"] ?: throw IllegalArgumentException("无效的 Word 文档")
+        val dom = parseXmlSafe(docXml)
+        return parseWordXmlRoot(dom.documentElement, fmt = "docx")
+    }
+
+    // ---- Legacy MS-DOC (OLE2 Word 97-2003 / Word 6-95 / RTF / WordXML / HTML) ----
+
+    private val OLE2_MAGIC = byteArrayOf(
+        0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte(),
+        0xA1.toByte(), 0xB1.toByte(), 0x1A, 0xE1.toByte(),
+    )
+
+    private val RTF_SKIP_DESTS = setOf(
+        "fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
+        "header", "footer", "headerl", "headerr", "headerf", "footerl", "footerr", "footerf",
+        "ftnsep", "ftnsepc", "aftnsep", "aftnsepc", "shpinst", "themedata",
+        "colorschememapping", "latentstyles", "datastore", "xmlopen", "mmathPr",
+    )
+
+    private fun u16le(buf: ByteArray, off: Int): Int =
+        (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun i32le(buf: ByteArray, off: Int): Int =
+        (buf[off].toInt() and 0xFF) or
+            ((buf[off + 1].toInt() and 0xFF) shl 8) or
+            ((buf[off + 2].toInt() and 0xFF) shl 16) or
+            ((buf[off + 3].toInt() and 0xFF) shl 24)
+
+    private fun u32le(buf: ByteArray, off: Int): Long =
+        i32le(buf, off).toLong() and 0xFFFFFFFFL
+
+    private fun stripWordFieldsAndControls(rawText: String): String {
+        val out = StringBuilder(rawText.length)
+        val inResultStack = ArrayList<Boolean>()
+        for (ch in rawText) {
+            val code = ch.code
+            if (code == 0x13) {
+                inResultStack.add(false)
+                continue
+            }
+            if (code == 0x14) {
+                if (inResultStack.isNotEmpty()) inResultStack[inResultStack.lastIndex] = true
+                continue
+            }
+            if (code == 0x15) {
+                if (inResultStack.isNotEmpty()) inResultStack.removeAt(inResultStack.lastIndex)
+                continue
+            }
+            if (inResultStack.isNotEmpty() && !inResultStack.all { it }) {
+                continue
+            }
+            when {
+                code == 0x1E -> out.append('-')
+                code == 0x0B || code == 0x0C -> out.append('\n')
+                code == 0x07 || code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20 -> {
+                    if (code != 0xFFFC && code != 0xFFFD) out.append(ch)
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    private fun wordRawTextToDocResult(rawText: String, fmt: String = "doc"): ParsedOfficeDocument {
+        val cleaned = stripWordFieldsAndControls(rawText).replace("\r\n", "\r").replace('\n', '\r')
+        val blocks = ArrayList<OfficeDocBlock>()
+        val editLines = ArrayList<String>()
+
+        fun emitParagraph(pStr: String) {
+            val s = pStr.trim('\u0000')
+            blocks.add(OfficeDocBlock(type = "p", text = s))
+            editLines.add(s)
+        }
+
+        fun emitTable(rows: List<List<String>>) {
+            if (rows.isEmpty()) return
+            val colN = rows.maxOf { it.size }.coerceAtLeast(1)
+            val normRows = rows.map { r -> r + List((colN - r.size).coerceAtLeast(0)) { "" } }
+            blocks.add(OfficeDocBlock(type = "table", rows = normRows))
+            if (editLines.isNotEmpty() && editLines.last().isNotEmpty()) editLines.add("")
+            editLines.add("| " + normRows[0].joinToString(" | ") { it.replace("|", "\\|") } + " |")
+            editLines.add("| " + List(colN) { "---" }.joinToString(" | ") + " |")
+            for (r in normRows.drop(1)) {
+                editLines.add("| " + r.joinToString(" | ") { it.replace("|", "\\|") } + " |")
+            }
+            editLines.add("")
+        }
+
+        var pos = 0
+        val total = cleaned.length
+        while (pos < total) {
+            val nextCell = cleaned.indexOf('\u0007', pos)
+            if (nextCell < 0) {
+                for (ln in cleaned.substring(pos).split('\r')) {
+                    emitParagraph(ln)
+                }
+                break
+            }
+            val lastCr = cleaned.lastIndexOf('\r', nextCell)
+            if (lastCr >= pos) {
+                for (ln in cleaned.substring(pos, lastCr).split('\r')) {
+                    emitParagraph(ln)
+                }
+                pos = lastCr + 1
+            }
+
+            val tblRows = ArrayList<List<String>>()
+            while (pos < total) {
+                val cIdx = cleaned.indexOf('\u0007', pos)
+                if (cIdx < 0) break
+                val rIdx = cleaned.indexOf('\r', pos)
+                if (rIdx in 0 until cIdx) break
+                val rowEnd = cleaned.indexOf("\u0007\u0007", pos)
+                if (rowEnd < 0) {
+                    val cellVal = cleaned.substring(pos, cIdx).replace('\r', ' ').trim()
+                    if (cellVal.isNotEmpty()) tblRows.add(listOf(cellVal))
+                    pos = cIdx + 1
+                    break
+                }
+                val rowChunk = cleaned.substring(pos, rowEnd)
+                val cells = rowChunk.split('\u0007').map { it.replace('\r', ' ').trim() }
+                tblRows.add(cells)
+                pos = rowEnd + 2
+                while (pos < total && cleaned[pos] == '\r') {
+                    val peekC = cleaned.indexOf('\u0007', pos + 1)
+                    val peekR = cleaned.indexOf('\r', pos + 1)
+                    if (peekC >= 0 && (peekR < 0 || peekC < peekR)) {
+                        pos++
+                    } else {
+                        pos++
+                        break
+                    }
+                }
+            }
+            if (tblRows.isNotEmpty()) emitTable(tblRows)
+        }
+
+        while (blocks.isNotEmpty() && blocks.last().type == "p" && blocks.last().text.isEmpty()) {
+            blocks.removeAt(blocks.lastIndex)
+        }
+        return ParsedOfficeDocument(
+            docKind = "doc",
+            format = fmt,
+            editable = true,
+            blocks = blocks,
+            editableText = editLines.joinToString("\n").trim(),
+        )
+    }
+
+    private fun parseRtf(rawBytes: ByteArray): ParsedOfficeDocument {
+        val headAscii = String(rawBytes, 0, minOf(rawBytes.size, 1024), StandardCharsets.ISO_8859_1)
+        val cpg = Regex("""\\ansicpg(\d+)""").find(headAscii)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 936
+        val charsetName = when (cpg) {
+            950 -> "Big5"
+            932 -> "Shift_JIS"
+            949 -> "EUC-KR"
+            65001 -> "UTF-8"
+            1252 -> "windows-1252"
+            else -> "GB18030"
+        }
+        val primaryCs = runCatching { Charset.forName(charsetName) }.getOrDefault(StandardCharsets.UTF_8)
+        val gbCs = runCatching { Charset.forName("GB18030") }.getOrDefault(StandardCharsets.UTF_8)
+        val winCs = runCatching { Charset.forName("windows-1252") }.getOrDefault(StandardCharsets.ISO_8859_1)
+
+        val src = String(rawBytes, StandardCharsets.ISO_8859_1)
+        val out = StringBuilder()
+        val hexBuf = ByteArrayOutputStream()
+
+        fun flushHex() {
+            if (hexBuf.size() == 0) return
+            val b = hexBuf.toByteArray()
+            hexBuf.reset()
+            for (cs in listOf(primaryCs, gbCs, StandardCharsets.UTF_8, winCs)) {
+                val decoded = runCatching {
+                    cs.newDecoder().decode(ByteBuffer.wrap(b)).toString()
+                }.getOrNull()
+                if (decoded != null) {
+                    out.append(decoded)
+                    return
+                }
+            }
+            out.append(String(b, StandardCharsets.ISO_8859_1))
+        }
+
+        val ucStack = ArrayList<Int>().apply { add(1) }
+        val igStack = ArrayList<Boolean>().apply { add(false) }
+        var i = 0
+        val n = src.length
+        var skipChars = 0
+
+        while (i < n) {
+            val ch = src[i]
+            if (ch == '{') {
+                flushHex()
+                ucStack.add(ucStack.last())
+                igStack.add(igStack.last())
+                i++
+                continue
+            }
+            if (ch == '}') {
+                flushHex()
+                if (ucStack.size > 1) {
+                    ucStack.removeAt(ucStack.lastIndex)
+                    igStack.removeAt(igStack.lastIndex)
+                }
+                i++
+                continue
+            }
+            if (ch == '\r' || ch == '\n') {
+                i++
+                continue
+            }
+            val ignoring = igStack.last()
+            if (ch == '\\') {
+                if (i + 1 >= n) break
+                val nxt = src[i + 1]
+                if (nxt == '*') {
+                    flushHex()
+                    igStack[igStack.lastIndex] = true
+                    i += 2
+                    continue
+                }
+                if (nxt == '\\' || nxt == '{' || nxt == '}') {
+                    flushHex()
+                    if (skipChars > 0) skipChars-- else if (!ignoring) out.append(nxt)
+                    i += 2
+                    continue
+                }
+                if (nxt == '\'') {
+                    if (i + 4 <= n) {
+                        val hx = src.substring(i + 2, i + 4)
+                        val v = hx.toIntOrNull(16)
+                        if (v != null) {
+                            if (skipChars > 0) skipChars-- else if (!ignoring) hexBuf.write(v)
+                            i += 4
+                            continue
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                if (nxt == '~') {
+                    flushHex()
+                    if (!ignoring) out.append(' ')
+                    i += 2
+                    continue
+                }
+                if (nxt == '-' || nxt == '_') {
+                    flushHex()
+                    if (!ignoring && nxt == '_') out.append('-')
+                    i += 2
+                    continue
+                }
+                var j = i + 1
+                while (j < n && src[j].isLetter()) j++
+                val word = src.substring(i + 1, j)
+                var k = j
+                if (k < n && src[k] == '-') k++
+                while (k < n && src[k].isDigit()) k++
+                val numStr = src.substring(j, k)
+                if (k < n && src[k] == ' ') k++
+
+                if (word != "u") flushHex()
+                if (word in RTF_SKIP_DESTS) {
+                    igStack[igStack.lastIndex] = true
+                } else if (word == "uc") {
+                    numStr.toIntOrNull()?.let { ucStack[ucStack.lastIndex] = it.coerceAtLeast(0) }
+                } else if (word == "u") {
+                    flushHex()
+                    val numVal = numStr.toIntOrNull()
+                    if (numVal != null && !ignoring) {
+                        val u16 = if (numVal < 0) numVal + 65536 else numVal
+                        if (u16 in 0..0xFFFF) out.append(u16.toChar())
+                    }
+                    skipChars = ucStack.last()
+                } else if (!ignoring) {
+                    when (word) {
+                        "par", "line", "sect", "page" -> out.append('\r')
+                        "tab" -> out.append('\t')
+                        "cell", "nestcell", "row", "nestrow" -> out.append('\u0007')
+                        "emdash" -> out.append('—')
+                        "endash" -> out.append('–')
+                        "lquote" -> out.append('‘')
+                        "rquote" -> out.append('’')
+                        "ldblquote" -> out.append('“')
+                        "rdblquote" -> out.append('”')
+                        "bullet" -> out.append('•')
+                    }
+                }
+                i = k
+                continue
+            }
+            flushHex()
+            if (skipChars > 0) skipChars-- else if (!ignoring) out.append(ch)
+            i++
+        }
+        flushHex()
+        return wordRawTextToDocResult(out.toString(), fmt = "rtf")
+    }
+
+    private fun extractOle2Streams(raw: ByteArray): Map<String, ByteArray> {
+        if (raw.size < 512) throw IllegalArgumentException("不是有效的 OLE2 文档")
+        for (k in 0 until 8) {
+            if (raw[k] != OLE2_MAGIC[k]) throw IllegalArgumentException("不是有效的 OLE2 文档")
+        }
+        val sectorShift = u16le(raw, 0x1E)
+        val miniShift = u16le(raw, 0x20)
+        if (sectorShift !in 7..16 || miniShift !in 4..12) throw IllegalArgumentException("OLE2 扇区参数异常")
+        val sectorSize = 1 shl sectorShift
+        val miniSectorSize = 1 shl miniShift
+
+        val firstDirSec = i32le(raw, 0x30)
+        val miniCutoff = u32le(raw, 0x38).let { if (it <= 0L) 4096L else it }
+        val firstMiniFatSec = i32le(raw, 0x3C)
+        val numMiniFatSecs = u32le(raw, 0x40).toInt().coerceAtLeast(0)
+        val firstDifatSec = i32le(raw, 0x44)
+        val numDifatSecs = u32le(raw, 0x48).toInt().coerceAtLeast(0)
+
+        fun secSlice(secId: Int): ByteArray? {
+            if (secId < 0) return null
+            val offL = (secId.toLong() + 1L) * sectorSize.toLong()
+            if (offL < 0L || offL >= raw.size.toLong()) return null
+            val off = offL.toInt()
+            val end = minOf(raw.size, off + sectorSize)
+            return raw.copyOfRange(off, end)
+        }
+
+        val difat = ArrayList<Int>()
+        for (pos in 0x4C until 0x200 step 4) {
+            val sid = i32le(raw, pos)
+            if (sid >= 0) difat.add(sid)
+        }
+        var curDifat = firstDifatSec
+        var steps = 0
+        val perDifat = (sectorSize / 4) - 1
+        while (curDifat >= 0 && steps < minOf(numDifatSecs + 4, 4096)) {
+            val blk = secSlice(curDifat) ?: break
+            if (blk.size < sectorSize) break
+            for (idx in 0 until perDifat) {
+                val sid = i32le(blk, idx * 4)
+                if (sid >= 0) difat.add(sid)
+            }
+            curDifat = i32le(blk, perDifat * 4)
+            steps++
+        }
+
+        val fatList = ArrayList<Int>()
+        for (fSid in difat) {
+            val blk = secSlice(fSid) ?: continue
+            val cnt = blk.size / 4
+            for (idx in 0 until cnt) fatList.add(i32le(blk, idx * 4))
+            if (fatList.size.toLong() * 4L > MAX_OFFICE_RAW_BYTES * 2L) break
+        }
+
+        fun readChain(startSec: Int, maxLen: Int): ByteArray {
+            if (startSec < 0 || maxLen <= 0) return ByteArray(0)
+            val out = ByteArrayOutputStream(minOf(maxLen, 65536))
+            var cur = startSec
+            val seen = HashSet<Int>()
+            while (cur >= 0 && seen.add(cur) && out.size() < maxLen) {
+                val chunk = secSlice(cur) ?: break
+                val take = minOf(chunk.size, maxLen - out.size())
+                out.write(chunk, 0, take)
+                cur = if (cur < fatList.size) fatList[cur] else -2
+            }
+            return out.toByteArray()
+        }
+
+        val dirBytes = readChain(firstDirSec, 8 * 1024 * 1024)
+        data class DirEnt(val name: String, val objType: Int, val startSec: Int, val size: Int)
+        val entries = ArrayList<DirEnt>()
+        var dOff = 0
+        while (dOff + 128 <= dirBytes.size) {
+            val nameCb = u16le(dirBytes, dOff + 0x40)
+            val objType = dirBytes[dOff + 0x42].toInt() and 0xFF
+            if (objType != 0 && nameCb >= 2) {
+                val rawNameLen = minOf(64, nameCb - 2)
+                val name = String(dirBytes, dOff, rawNameLen, StandardCharsets.UTF_16LE).trimEnd('\u0000')
+                val startSec = i32le(dirBytes, dOff + 0x74)
+                val szLong = if (sectorSize == 4096) {
+                    ByteBuffer.wrap(dirBytes, dOff + 0x78, 8).order(ByteOrder.LITTLE_ENDIAN).long
+                } else {
+                    u32le(dirBytes, dOff + 0x78)
+                }
+                val capped = szLong.coerceIn(0L, MAX_OFFICE_RAW_BYTES.toLong()).toInt()
+                entries.add(DirEnt(name, objType, startSec, capped))
+            }
+            dOff += 128
+        }
+
+        val rootEnt = entries.firstOrNull { it.objType == 5 && it.startSec >= 0 && it.size > 0 }
+        val miniStream = if (rootEnt != null) readChain(rootEnt.startSec, rootEnt.size) else ByteArray(0)
+
+        val miniFat = ArrayList<Int>()
+        if (firstMiniFatSec >= 0 && numMiniFatSecs > 0) {
+            val mfBytes = readChain(firstMiniFatSec, maxOf(sectorSize, numMiniFatSecs * sectorSize))
+            for (idx in 0 until (mfBytes.size / 4)) miniFat.add(i32le(mfBytes, idx * 4))
+        }
+
+        fun readMiniChain(startMsec: Int, size: Int): ByteArray {
+            if (startMsec < 0 || size <= 0 || miniStream.isEmpty()) return ByteArray(0)
+            val out = ByteArrayOutputStream(size)
+            var cur = startMsec
+            val seen = HashSet<Int>()
+            while (cur >= 0 && seen.add(cur) && out.size() < size) {
+                val off = cur * miniSectorSize
+                if (off < 0 || off >= miniStream.size) break
+                val take = minOf(miniSectorSize, miniStream.size - off, size - out.size())
+                out.write(miniStream, off, take)
+                cur = if (cur < miniFat.size) miniFat[cur] else -2
+            }
+            return out.toByteArray()
+        }
+
+        val wanted = setOf("worddocument", "1table", "0table")
+        val streams = HashMap<String, ByteArray>()
+        for (ent in entries) {
+            val low = ent.name.lowercase()
+            if (ent.objType == 2 && low in wanted && ent.size > 0) {
+                streams[low] = if (ent.size.toLong() < miniCutoff && miniStream.isNotEmpty()) {
+                    readMiniChain(ent.startSec, ent.size)
+                } else {
+                    readChain(ent.startSec, ent.size)
+                }
+            }
+        }
+        return streams
+    }
+
+    private fun parseMsDocOle2(rawBytes: ByteArray): ParsedOfficeDocument {
+        val streams = extractOle2Streams(rawBytes)
+        val wordDoc = streams["worddocument"] ?: throw IllegalArgumentException("未找到 WordDocument 正文流")
+        if (wordDoc.size < 68) throw IllegalArgumentException("WordDocument 结构不完整")
+
+        val nFib = u16le(wordDoc, 0x02)
+        val flags = u16le(wordDoc, 0x0A)
+        val tblKey = if ((flags and 0x0200) != 0) "1table" else "0table"
+        val tblStream = streams[tblKey] ?: streams["1table"] ?: streams["0table"]
+        val winCs = runCatching { Charset.forName("windows-1252") }.getOrDefault(StandardCharsets.ISO_8859_1)
+
+        var extractedText: String? = null
+
+        if (tblStream != null && wordDoc.size >= 156) {
+            runCatching {
+                var pos = 32
+                val csw = u16le(wordDoc, pos)
+                pos += 2 + csw * 2
+                val cslw = u16le(wordDoc, pos)
+                val lwStart = pos + 2
+                val ccpText = i32le(wordDoc, lwStart + 12)
+                pos = lwStart + cslw * 4
+                val cbFcLcb = u16le(wordDoc, pos)
+                val fcLcbStart = pos + 2
+
+                if (cbFcLcb > 33 && fcLcbStart + 34 * 8 <= wordDoc.size && ccpText > 0) {
+                    val fcClx = u32le(wordDoc, fcLcbStart + 33 * 8).toInt()
+                    val lcbClx = u32le(wordDoc, fcLcbStart + 33 * 8 + 4).toInt()
+                    if (fcClx >= 0 && lcbClx > 0 && fcClx + lcbClx <= tblStream.size) {
+                        val clx = tblStream.copyOfRange(fcClx, fcClx + lcbClx)
+                        var p = 0
+                        while (p < clx.size && (clx[p].toInt() and 0xFF) == 0x01) {
+                            if (p + 3 > clx.size) break
+                            val cbGrpprl = u16le(clx, p + 1)
+                            p += 3 + cbGrpprl
+                        }
+                        if (p + 5 <= clx.size && (clx[p].toInt() and 0xFF) == 0x02) {
+                            val lcbPcd = u32le(clx, p + 1).toInt()
+                            if (lcbPcd >= 16 && p + 5 + lcbPcd <= clx.size && (lcbPcd - 4) % 12 == 0) {
+                                val plc = clx.copyOfRange(p + 5, p + 5 + lcbPcd)
+                                val nPieces = (lcbPcd - 4) / 12
+                                val pcdBase = (nPieces + 1) * 4
+                                val sb = StringBuilder()
+                                for (idx in 0 until nPieces) {
+                                    val cp0 = u32le(plc, idx * 4).toInt()
+                                    var cp1 = u32le(plc, (idx + 1) * 4).toInt()
+                                    if (cp0 >= ccpText) break
+                                    if (cp1 > ccpText) cp1 = ccpText
+                                    val charCnt = cp1 - cp0
+                                    if (charCnt <= 0) continue
+                                    val fcRaw = u32le(plc, pcdBase + idx * 8 + 2)
+                                    val isComp = (fcRaw and 0x40000000L) != 0L
+                                    val fcVal = (fcRaw and 0x3FFFFFFFL).toInt()
+                                    if (isComp) {
+                                        val bOff = fcVal / 2
+                                        if (bOff >= 0 && bOff < wordDoc.size) {
+                                            val end = minOf(wordDoc.size, bOff + charCnt)
+                                            sb.append(String(wordDoc, bOff, end - bOff, winCs))
+                                        }
+                                    } else {
+                                        val bOff = fcVal
+                                        if (bOff >= 0 && bOff < wordDoc.size) {
+                                            val end = minOf(wordDoc.size, bOff + charCnt * 2)
+                                            sb.append(String(wordDoc, bOff, end - bOff, StandardCharsets.UTF_16LE))
+                                        }
+                                    }
+                                }
+                                extractedText = sb.toString()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (extractedText == null) {
+            val fcMin = u32le(wordDoc, 0x18).toInt()
+            val fcMac = u32le(wordDoc, 0x1C).toInt()
+            val rawSlice = if (fcMin in 1 until fcMac && fcMac <= wordDoc.size) {
+                wordDoc.copyOfRange(fcMin, fcMac)
+            } else {
+                wordDoc.copyOfRange(minOf(512, wordDoc.size), wordDoc.size)
+            }
+            extractedText = if (nFib >= 0x00C1 && rawSlice.size >= 2 && rawSlice[1].toInt() == 0) {
+                String(rawSlice, StandardCharsets.UTF_16LE)
+            } else {
+                val gbCs = runCatching { Charset.forName("GB18030") }.getOrDefault(StandardCharsets.UTF_8)
+                String(rawSlice, gbCs)
+            }
+        }
+        return wordRawTextToDocResult(extractedText.orEmpty(), fmt = "doc")
+    }
+
+    private fun parseHtmlDoc(rawBytes: ByteArray): ParsedOfficeDocument {
+        var htmlStr = decodeTextAuto(rawBytes)
+        Regex("<" + """body[^>]*>([\s\S]*?)</""" + "body>", RegexOption.IGNORE_CASE).find(htmlStr)?.let {
+            htmlStr = it.groupValues[1]
+        }
+        htmlStr = htmlStr.replace(Regex("<(" + "script" + """|style|head|xml)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE), "")
+        htmlStr = htmlStr.replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
+        htmlStr = htmlStr.replace(Regex("""</(p|div|h1|h2|h3|h4|li|tr)>""", RegexOption.IGNORE_CASE), "\r")
+        htmlStr = htmlStr.replace(Regex("""</(td|th)>""", RegexOption.IGNORE_CASE), "\t")
+        htmlStr = htmlStr.replace(Regex("""<[^>]+>"""), "")
+        htmlStr = htmlStr
+            .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+        return wordRawTextToDocResult(htmlStr, fmt = "doc")
+    }
+
+    private fun parseDocLegacy(rawBytes: ByteArray): ParsedOfficeDocument {
+        if (rawBytes.isEmpty()) {
+            return ParsedOfficeDocument(docKind = "doc", format = "doc", editable = true)
+        }
+        if (rawBytes.size >= 4 &&
+            rawBytes[0] == 0x50.toByte() && rawBytes[1] == 0x4B.toByte() &&
+            rawBytes[2] == 0x03.toByte() && rawBytes[3] == 0x04.toByte()
+        ) {
+            return parseDocx(rawBytes)
+        }
+        if (rawBytes.size >= 8 && (0 until 8).all { rawBytes[it] == OLE2_MAGIC[it] }) {
+            return parseMsDocOle2(rawBytes)
+        }
+        var sOff = 0
+        while (sOff < rawBytes.size && (rawBytes[sOff].toInt() and 0xFF) <= 0x20) sOff++
+        val headAscii = String(rawBytes, sOff, minOf(rawBytes.size - sOff, 2048), StandardCharsets.ISO_8859_1)
+        val headLow = headAscii.lowercase()
+        if (headLow.startsWith("{\\rtf")) {
+            return parseRtf(rawBytes)
+        }
+        if (headAscii.startsWith("<" + "?xml") || ("<" + "w:worddocument") in headLow || ("<" + "pkg:package") in headLow) {
+            val trimmed = rawBytes.copyOfRange(sOff, rawBytes.size)
+            val dom = parseXmlSafe(trimmed)
+            return parseWordXmlRoot(dom.documentElement, fmt = "doc")
+        }
+        if (("<" + "html") in headLow || ("<" + "!doctype html") in headLow || headLow.startsWith("mime-version:")) {
+            return parseHtmlDoc(rawBytes)
+        }
+        val txt = decodeTextAuto(rawBytes).replace("\r\n", "\n").replace('\r', '\n')
+        val blks = txt.split('\n').map { OfficeDocBlock(type = "p", text = it) }
+        return ParsedOfficeDocument(docKind = "doc", format = "doc", editable = true, blocks = blks, editableText = txt)
     }
 
     fun buildDocxBytes(editableText: String): ByteArray {
@@ -456,11 +1033,11 @@ object OfficeCodec {
         if (bodyParts.isEmpty()) bodyParts.add("<w:p/>")
 
         val files = linkedMapOf(
-            "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="$DOCX_MIME.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>""",
-            "_rels/.rels" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/officeDocument" Target="word/document.xml"/></Relationships>""",
-            "word/_rels/document.xml.rels" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/styles" Target="styles.xml"/></Relationships>""",
-            "word/styles.xml" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="$W_NS"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>""",
-            "word/document.xml" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="$W_NS"><w:body>${bodyParts.joinToString("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>""",
+            "[Content_Types].xml" to """$XML_DECL<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="$DOCX_MIME.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>""",
+            "_rels/.rels" to """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/officeDocument" Target="word/document.xml"/></Relationships>""",
+            "word/_rels/document.xml.rels" to """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/styles" Target="styles.xml"/></Relationships>""",
+            "word/styles.xml" to """$XML_DECL<w:styles xmlns:w="$W_NS"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>""",
+            "word/document.xml" to """$XML_DECL<w:document xmlns:w="$W_NS"><w:body>${bodyParts.joinToString("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>""",
         )
         return zipStringEntries(files)
     }
@@ -666,7 +1243,7 @@ object OfficeCodec {
                 if (cellsXml.isEmpty()) null else """<row r="$rNum">$cellsXml</row>"""
             }.joinToString("")
 
-            files["xl/worksheets/sheet$idx.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="$XL_NS"><sheetData>$rowXml</sheetData></worksheet>"""
+            files["xl/worksheets/sheet$idx.xml"] = """$XML_DECL<worksheet xmlns="$XL_NS"><sheetData>$rowXml</sheetData></worksheet>"""
         }
 
         val styleRid = "rId${cleanSheets.size + 1}"
@@ -674,11 +1251,11 @@ object OfficeCodec {
         overrides.add("""<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>""")
 
         val allFiles = LinkedHashMap<String, String>()
-        allFiles["[Content_Types].xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="$XLSX_MIME.main+xml"/>${overrides.joinToString("")}</Types>"""
-        allFiles["_rels/.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/officeDocument" Target="xl/workbook.xml"/></Relationships>"""
-        allFiles["xl/workbook.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="$XL_NS" xmlns:r="$REL_DOC_NS"><sheets>${wbSheets.joinToString("")}</sheets></workbook>"""
-        allFiles["xl/_rels/workbook.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS">${wbRels.joinToString("")}</Relationships>"""
-        allFiles["xl/styles.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="$XL_NS"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"""
+        allFiles["[Content_Types].xml"] = """$XML_DECL<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="$XLSX_MIME.main+xml"/>${overrides.joinToString("")}</Types>"""
+        allFiles["_rels/.rels"] = """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/officeDocument" Target="xl/workbook.xml"/></Relationships>"""
+        allFiles["xl/workbook.xml"] = """$XML_DECL<workbook xmlns="$XL_NS" xmlns:r="$REL_DOC_NS"><sheets>${wbSheets.joinToString("")}</sheets></workbook>"""
+        allFiles["xl/_rels/workbook.xml.rels"] = """$XML_DECL<Relationships xmlns="$REL_PKG_NS">${wbRels.joinToString("")}</Relationships>"""
+        allFiles["xl/styles.xml"] = """$XML_DECL<styleSheet xmlns="$XL_NS"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"""
         allFiles.putAll(files)
         return zipStringEntries(allFiles)
     }
@@ -757,7 +1334,7 @@ object OfficeCodec {
         )
         val sldIds = ArrayList<String>()
         val slideFiles = LinkedHashMap<String, String>()
-        val slideRelXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"""
+        val slideRelXml = """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"""
 
         cleanSlides.forEachIndexed { idx0, sld ->
             val idx = idx0 + 1
@@ -770,20 +1347,20 @@ object OfficeCodec {
             val bodyPs = bodyLines.joinToString("") { ln ->
                 """<a:p><a:r><a:rPr lang="zh-CN" sz="2000" dirty="0"/><a:t>${xmlEscape(ln)}</a:t></a:r></a:p>"""
             }
-            slideFiles["ppt/slides/slide$idx.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="838200" y="548640"/><a:ext cx="10515600" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="3200" b="1" dirty="0"/><a:t>${xmlEscape(sld.title)}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Content 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="838200" y="1920240"/><a:ext cx="10515600" cy="4343400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>$bodyPs</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"""
+            slideFiles["ppt/slides/slide$idx.xml"] = """$XML_DECL<p:sld xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="838200" y="548640"/><a:ext cx="10515600" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="3200" b="1" dirty="0"/><a:t>${xmlEscape(sld.title)}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Content 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="838200" y="1920240"/><a:ext cx="10515600" cy="4343400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>$bodyPs</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"""
             slideFiles["ppt/slides/_rels/slide$idx.xml.rels"] = slideRelXml
         }
 
         val allFiles = LinkedHashMap<String, String>()
-        allFiles["[Content_Types].xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${overrides.joinToString("")}</Types>"""
-        allFiles["_rels/.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/officeDocument" Target="ppt/presentation.xml"/></Relationships>"""
-        allFiles["ppt/presentation.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>${sldIds.joinToString("")}</p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>"""
-        allFiles["ppt/_rels/presentation.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS">${presRels.joinToString("")}</Relationships>"""
-        allFiles["ppt/slideMasters/slideMaster1.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>"""
-        allFiles["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="$REL_DOC_NS/theme" Target="../theme/theme1.xml"/></Relationships>"""
-        allFiles["ppt/slideLayouts/slideLayout1.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS" type="titleAndObj" preserve="1"><p:cSld name="Title and Content"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"""
-        allFiles["ppt/slideLayouts/_rels/slideLayout1.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"""
-        allFiles["ppt/theme/theme1.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="$A_NS" name="RunNote"><a:themeElements><a:clrScheme name="RunNote"><a:dk1><a:srgbClr val="232B27"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="3D4B44"/></a:dk2><a:lt2><a:srgbClr val="F4F2EC"/></a:lt2><a:accent1><a:srgbClr val="4B8B78"/></a:accent1><a:accent2><a:srgbClr val="3B7DD8"/></a:accent2><a:accent3><a:srgbClr val="E08A2E"/></a:accent3><a:accent4><a:srgbClr val="D94B4B"/></a:accent4><a:accent5><a:srgbClr val="7B61FF"/></a:accent5><a:accent6><a:srgbClr val="2A9D8F"/></a:accent6><a:hlink><a:srgbClr val="3B7DD8"/></a:hlink><a:folHlink><a:srgbClr val="6C757D"/></a:folHlink></a:clrScheme><a:fontScheme name="RunNote"><a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="RunNote"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"""
+        allFiles["[Content_Types].xml"] = """$XML_DECL<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${overrides.joinToString("")}</Types>"""
+        allFiles["_rels/.rels"] = """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/officeDocument" Target="ppt/presentation.xml"/></Relationships>"""
+        allFiles["ppt/presentation.xml"] = """$XML_DECL<p:presentation xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>${sldIds.joinToString("")}</p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>"""
+        allFiles["ppt/_rels/presentation.xml.rels"] = """$XML_DECL<Relationships xmlns="$REL_PKG_NS">${presRels.joinToString("")}</Relationships>"""
+        allFiles["ppt/slideMasters/slideMaster1.xml"] = """$XML_DECL<p:sldMaster xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>"""
+        allFiles["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="$REL_DOC_NS/theme" Target="../theme/theme1.xml"/></Relationships>"""
+        allFiles["ppt/slideLayouts/slideLayout1.xml"] = """$XML_DECL<p:sldLayout xmlns:a="$A_NS" xmlns:r="$REL_DOC_NS" xmlns:p="$P_NS" type="titleAndObj" preserve="1"><p:cSld name="Title and Content"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"""
+        allFiles["ppt/slideLayouts/_rels/slideLayout1.xml.rels"] = """$XML_DECL<Relationships xmlns="$REL_PKG_NS"><Relationship Id="rId1" Type="$REL_DOC_NS/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"""
+        allFiles["ppt/theme/theme1.xml"] = """$XML_DECL<a:theme xmlns:a="$A_NS" name="RunNote"><a:themeElements><a:clrScheme name="RunNote"><a:dk1><a:srgbClr val="232B27"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="3D4B44"/></a:dk2><a:lt2><a:srgbClr val="F4F2EC"/></a:lt2><a:accent1><a:srgbClr val="4B8B78"/></a:accent1><a:accent2><a:srgbClr val="3B7DD8"/></a:accent2><a:accent3><a:srgbClr val="E08A2E"/></a:accent3><a:accent4><a:srgbClr val="D94B4B"/></a:accent4><a:accent5><a:srgbClr val="7B61FF"/></a:accent5><a:accent6><a:srgbClr val="2A9D8F"/></a:accent6><a:hlink><a:srgbClr val="3B7DD8"/></a:hlink><a:folHlink><a:srgbClr val="6C757D"/></a:folHlink></a:clrScheme><a:fontScheme name="RunNote"><a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="RunNote"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"""
         allFiles.putAll(slideFiles)
         return zipStringEntries(allFiles)
     }
@@ -808,6 +1385,8 @@ object OfficeCodec {
         val kind = classifyDocKind(fileName, normMime)
         val base = when {
             ext == ".docx" -> parseDocx(rawBytes)
+            ext == ".doc" -> parseDocLegacy(rawBytes)
+            ext == ".rtf" -> parseRtf(rawBytes)
             ext == ".xlsx" -> parseXlsx(rawBytes)
             ext == ".csv" -> parseDelimited(rawBytes, ',', fileName.substringBeforeLast('.').ifEmpty { "Sheet1" })
             ext == ".tsv" -> parseDelimited(rawBytes, '\t', fileName.substringBeforeLast('.').ifEmpty { "Sheet1" })

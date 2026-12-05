@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.ui.editors
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -32,10 +33,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -97,13 +104,26 @@ private fun DocKindBadge(kind: String) {
         "pdf" -> colors.danger.copy(alpha = 0.15f) to colors.danger
         else -> Color(0xFF3B7DD8).copy(alpha = 0.16f) to Color(0xFF3B7DD8)
     }
-    Box(
+    val iconVec = when (kind) {
+        "sheet" -> Icons.Rounded.TableChart
+        "ppt" -> Icons.Rounded.Slideshow
+        "pdf" -> Icons.Rounded.PictureAsPdf
+        else -> Icons.Rounded.Description
+    }
+    Row(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
             .padding(horizontal = 9.dp, vertical = 5.dp),
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        Icon(
+            imageVector = iconVec,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(13.dp),
+        )
         Text(
             text = docKindLabel(kind),
             style = MaterialTheme.typography.labelSmall,
@@ -147,11 +167,13 @@ private fun launchExternalDocIntent(
         Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     } else {
         Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
+            clipData = ClipData.newRawUri("", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

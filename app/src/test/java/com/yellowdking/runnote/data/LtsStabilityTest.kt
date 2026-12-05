@@ -781,4 +781,146 @@ class LtsStabilityTest {
         assertTrue("data-doc-id=\"doc-001\"" in html)
         assertTrue("doc://doc-001" in htmlToMarkdown(html))
     }
+
+    private fun buildSyntheticOle2MsDoc(asciiPart: String, unicodePart: String): ByteArray {
+        val cp0 = 0
+        val cp1 = asciiPart.length
+        val cp2 = cp1 + unicodePart.length
+
+        val wordStream = ByteArray(4608)
+        fun putU16(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        fun putI32(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            buf[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+
+        putU16(wordStream, 0x00, 0xA5EC)
+        putU16(wordStream, 0x02, 0x00C1)
+        putU16(wordStream, 0x0A, 0x0200)
+        putU16(wordStream, 0x20, 14)
+        putU16(wordStream, 0x3E, 22)
+        putI32(wordStream, 0x4C, cp2)
+        putU16(wordStream, 0x98, 93)
+
+        val bAscii = asciiPart.toByteArray(Charsets.ISO_8859_1)
+        System.arraycopy(bAscii, 0, wordStream, 2048, bAscii.size)
+        val bUni = unicodePart.toByteArray(Charsets.UTF_16LE)
+        System.arraycopy(bUni, 0, wordStream, 2560, bUni.size)
+
+        val plc = ByteArray(12 + 16)
+        putI32(plc, 0, cp0)
+        putI32(plc, 4, cp1)
+        putI32(plc, 8, cp2)
+        putI32(plc, 12 + 2, (2048 * 2) or 0x40000000)
+        putI32(plc, 20 + 2, 2560)
+
+        val clx = ByteArray(5 + plc.size)
+        clx[0] = 0x02
+        putI32(clx, 1, plc.size)
+        System.arraycopy(plc, 0, clx, 5, plc.size)
+
+        val tblStream = ByteArray(64 + clx.size)
+        System.arraycopy(clx, 0, tblStream, 64, clx.size)
+        putI32(wordStream, 0x1A2, 64)
+        putI32(wordStream, 0x1A6, clx.size)
+
+        val secSize = 512
+        val miniStream = tblStream.copyOf(secSize)
+        val nMini = (tblStream.size + 63) / 64
+        val miniFat = ByteArray(secSize) { 0xFF.toByte() }
+        for (m in 0 until nMini) {
+            putI32(miniFat, m * 4, if (m + 1 < nMini) m + 1 else -2)
+        }
+
+        val fat = ByteArray(secSize) { 0xFF.toByte() }
+        putI32(fat, 0 * 4, -3)
+        putI32(fat, 1 * 4, -2)
+        putI32(fat, 2 * 4, -2)
+        putI32(fat, 3 * 4, -2)
+        for (s in 4..12) {
+            putI32(fat, s * 4, if (s < 12) s + 1 else -2)
+        }
+
+        fun dirEntry(name: String, objType: Int, startSec: Int, size: Int): ByteArray {
+            val ent = ByteArray(128)
+            val nb = "$name\u0000".toByteArray(Charsets.UTF_16LE)
+            System.arraycopy(nb, 0, ent, 0, nb.size)
+            putU16(ent, 0x40, nb.size)
+            ent[0x42] = objType.toByte()
+            ent[0x43] = 1
+            putI32(ent, 0x44, -1)
+            putI32(ent, 0x48, -1)
+            putI32(ent, 0x4C, if (objType == 5) 1 else -1)
+            putI32(ent, 0x74, startSec)
+            putI32(ent, 0x78, size)
+            return ent
+        }
+
+        val dirSec = dirEntry("Root Entry", 5, 3, miniStream.size) +
+            dirEntry("WordDocument", 2, 4, wordStream.size) +
+            dirEntry("1Table", 2, 0, tblStream.size) +
+            ByteArray(128)
+
+        val hdr = ByteArray(secSize)
+        val magic = byteArrayOf(0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte(), 0x1A, 0xE1.toByte())
+        System.arraycopy(magic, 0, hdr, 0, 8)
+        putU16(hdr, 0x18, 0x003E)
+        putU16(hdr, 0x1A, 0x0003)
+        putU16(hdr, 0x1C, 0xFFFE)
+        putU16(hdr, 0x1E, 9)
+        putU16(hdr, 0x20, 6)
+        putI32(hdr, 0x2C, 1)
+        putI32(hdr, 0x30, 1)
+        putI32(hdr, 0x38, 4096)
+        putI32(hdr, 0x3C, 2)
+        putI32(hdr, 0x40, 1)
+        putI32(hdr, 0x44, -2)
+        putI32(hdr, 0x48, 0)
+        for (k in 0 until 109) {
+            putI32(hdr, 0x4C + k * 4, if (k == 0) 0 else -1)
+        }
+        return hdr + fat + dirSec + miniFat + miniStream + wordStream
+    }
+
+    @Test
+    fun v341LegacyDocOle2RtfXmlHtmlAndUpgradeRoundTrip() {
+        val oleDoc = buildSyntheticOle2MsDoc(
+            "Quarterly Summary\r",
+            "核心进展：\u0013 HYPERLINK \"https://example.com\" \u0014项目主页\u0015\r端\u0007状态\u0007\u0007安卓\u0007已支持\u0007\u0007末尾结论\r",
+        )
+        val parsed = OfficeCodec.parseBytes(oleDoc, "旧版报告.doc", OfficeCodec.DOC_LEGACY_MIME)
+        assertTrue(parsed.editable)
+        assertEquals("doc", parsed.docKind)
+        assertTrue(!parsed.externalOnly)
+        assertTrue("Quarterly Summary" in parsed.editableText)
+        assertTrue("核心进展：项目主页" in parsed.editableText)
+        assertTrue("HYPERLINK" !in parsed.editableText)
+        assertTrue("末尾结论" in parsed.editableText)
+        val tbl = parsed.blocks.first { it.type == "table" }
+        assertEquals(listOf(listOf("端", "状态"), listOf("安卓", "已支持")), tbl.rows)
+
+        val (upgraded, outMime, outName) = OfficeCodec.buildEditedBytes(
+            docKind = "doc",
+            fileName = "旧版报告.doc",
+            mime = OfficeCodec.DOC_LEGACY_MIME,
+            editableText = parsed.editableText + "\n\n补充说明",
+        )
+        assertEquals(OfficeCodec.DOCX_MIME, outMime)
+        assertEquals("旧版报告.docx", outName)
+        assertTrue("补充说明" in OfficeCodec.parseBytes(upgraded, outName, outMime).editableText)
+
+        val rtfBytes = (
+            "{\\rtf1\\ansi\\ansicpg936{\\fonttbl{\\f0 SimSun;}}" +
+                "\\pard \\'d6\\'d0\\'ce\\'c4\\u27979?\\u35797?\\par Next line\\par}"
+            ).toByteArray(Charsets.ISO_8859_1)
+        val parsedRtf = OfficeCodec.parseBytes(rtfBytes, "通知.doc", OfficeCodec.DOC_LEGACY_MIME)
+        assertTrue(parsedRtf.editable)
+        assertTrue("中文测试" in parsedRtf.editableText)
+        assertTrue("SimSun" !in parsedRtf.editableText)
+    }
 }
