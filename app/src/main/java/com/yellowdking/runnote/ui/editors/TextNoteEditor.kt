@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,9 +47,13 @@ import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.HorizontalRule
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -109,14 +114,22 @@ import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.PdfPreviewSession
 import com.yellowdking.runnote.data.ReplacedAssetResult
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VoiceClient
+import com.yellowdking.runnote.data.VoiceClipData
+import com.yellowdking.runnote.data.VoiceConfig
+import com.yellowdking.runnote.data.VoiceSegment
 import com.yellowdking.runnote.data.countVisibleBodyChars
+import com.yellowdking.runnote.data.encodeVoiceNoteContent
 import com.yellowdking.runnote.data.htmlToMarkdown
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseNoteBodyBlocks
+import com.yellowdking.runnote.data.parseTextVoiceClips
 import com.yellowdking.runnote.data.serializeNoteBodyBlocks
 import com.yellowdking.runnote.data.stripLegacyDiagramFooterMarkdown
+import com.yellowdking.runnote.data.utcNowIso
+import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -133,6 +146,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
+import java.util.UUID
 
 private const val MAX_TEXT_HISTORY = 50
 private const val TEXT_UNDO_COALESCE_MS = 800L
@@ -144,6 +158,7 @@ private data class TextUndoEntry(
     val selection: TextRange,
     val embeds: List<TextEmbedItem>,
     val diagrams: List<LinkedDiagramEmbed>,
+    val voiceClips: List<VoiceClipData> = emptyList(),
     val focusedBlockIndex: Int = -1,
 )
 
@@ -157,6 +172,10 @@ private sealed interface EditableNoteSegment {
         val widthPercent: Int = 100,
         val wrapMode: String = "none",
     ) : EditableNoteSegment
+    data class Voice(
+        override val uid: Long,
+        val voiceId: String,
+    ) : EditableNoteSegment
 }
 
 private var nextEditableSegmentUid: Long = 1L
@@ -165,10 +184,15 @@ private fun allocateSegmentUid(): Long = nextEditableSegmentUid++
 private fun buildEditableSegments(
     markdown: String,
     embeds: List<TextEmbedItem>,
+    voiceClips: List<VoiceClipData> = emptyList(),
     targetBlockIndex: Int = -1,
     targetSelection: TextRange? = null,
 ): List<EditableNoteSegment> {
-    val parsed = parseNoteBodyBlocks(markdown, embeds.map { it.assetId })
+    val parsed = parseNoteBodyBlocks(
+        markdown = markdown,
+        knownAssetIds = embeds.map { it.assetId },
+        knownVoiceIds = voiceClips.map { it.id },
+    )
     return parsed.mapIndexed { idx, block ->
         when (block) {
             is NoteBodyBlock.Text -> {
@@ -189,6 +213,10 @@ private fun buildEditableSegments(
                 block.widthPercent,
                 block.wrapMode,
             )
+            is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(
+                allocateSegmentUid(),
+                block.voiceId,
+            )
         }
     }
 }
@@ -197,6 +225,7 @@ private fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBody
     when (it) {
         is EditableNoteSegment.Text -> NoteBodyBlock.Text(it.field.text)
         is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt, it.widthPercent, it.wrapMode)
+        is EditableNoteSegment.Voice -> NoteBodyBlock.Voice(it.voiceId)
     }
 }
 
@@ -206,6 +235,7 @@ fun TextNoteEditor(
     note: Note,
     notebooks: List<Notebook>,
     ocrConfig: OcrConfig,
+    voiceConfig: VoiceConfig = VoiceConfig(),
     vault: VaultManager,
     onBack: () -> Unit,
     onShare: () -> Unit,
@@ -231,10 +261,12 @@ fun TextNoteEditor(
     }
 
     val initialEmbeds = remember(note.id) { parseAllEmbeds(note.content, initialBody) }
+    val initialVoiceClips = remember(note.id) { parseTextVoiceClips(note.content) }
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var embeds by remember(note.id) { mutableStateOf(initialEmbeds) }
-    var editSegments by remember(note.id) { mutableStateOf(buildEditableSegments(initialBody, initialEmbeds)) }
+    var voiceClips by remember(note.id) { mutableStateOf(initialVoiceClips) }
+    var editSegments by remember(note.id) { mutableStateOf(buildEditableSegments(initialBody, initialEmbeds, initialVoiceClips)) }
     var focusedSegUid by remember(note.id) {
         mutableLongStateOf(editSegments.lastOrNull { it is EditableNoteSegment.Text }?.uid ?: -1L)
     }
@@ -266,10 +298,11 @@ fun TextNoteEditor(
     fun replaceSegmentsFromMarkdown(
         markdown: String,
         nextEmbeds: List<TextEmbedItem> = embeds,
+        nextVoiceClips: List<VoiceClipData> = voiceClips,
         targetBlockIndex: Int = -1,
         targetSelection: TextRange? = null,
     ) {
-        val rebuilt = buildEditableSegments(markdown, nextEmbeds, targetBlockIndex, targetSelection)
+        val rebuilt = buildEditableSegments(markdown, nextEmbeds, nextVoiceClips, targetBlockIndex, targetSelection)
         editSegments = rebuilt
         val focusTarget = if (targetBlockIndex in rebuilt.indices && rebuilt[targetBlockIndex] is EditableNoteSegment.Text) {
             rebuilt[targetBlockIndex].uid
@@ -288,6 +321,10 @@ fun TextNoteEditor(
     var cropRequest by remember { mutableStateOf<PerspectiveCropRequest?>(null) }
     var activePdfSession by remember { mutableStateOf<PdfPreviewSession?>(null) }
     var showTableDialog by remember { mutableStateOf(false) }
+    var showVoiceMenu by remember { mutableStateOf(false) }
+    var showVoicePickerSheet by remember { mutableStateOf(false) }
+    var showTranslateSheet by remember { mutableStateOf(false) }
+    var autoRecordClipId by remember { mutableStateOf<String?>(null) }
     var pendingCameraFilePath by rememberSaveable(note.id) { mutableStateOf<String?>(null) }
     var pendingCameraIsRectify by rememberSaveable(note.id) { mutableStateOf(false) }
 
@@ -303,7 +340,8 @@ fun TextNoteEditor(
             top.title == entry.title &&
             top.body == entry.body &&
             top.embeds == entry.embeds &&
-            top.diagrams == entry.diagrams
+            top.diagrams == entry.diagrams &&
+            top.voiceClips == entry.voiceClips
         ) return
         undoStack.add(entry)
         if (undoStack.size > MAX_TEXT_HISTORY) {
@@ -330,11 +368,12 @@ fun TextNoteEditor(
         prevBody: String = serializedMarkdown,
         prevEmbeds: List<TextEmbedItem> = embeds,
         prevDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
+        prevVoiceClips: List<VoiceClipData> = voiceClips,
         prevSelection: TextRange = activeSelection(),
         prevBlockIdx: Int = activeTextIndex(),
     ) {
         flushPendingUndoCheckpoint()
-        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams, prevBlockIdx))
+        pushUndoEntry(TextUndoEntry(prevTitle, prevBody, prevSelection, prevEmbeds, prevDiagrams, prevVoiceClips, prevBlockIdx))
     }
 
     fun recordTypingUndo(
@@ -347,7 +386,7 @@ fun TextNoteEditor(
     ) {
         val now = SystemClock.elapsedRealtime()
         if (pendingUndoCheckpoint == null) {
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, prevBlockIdx)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, voiceClips, prevBlockIdx)
             lastTypingEditMs = now
             redoStack.clear()
             return
@@ -361,7 +400,7 @@ fun TextNoteEditor(
             nextText.count { it == '\n' } != prevBody.count { it == '\n' }
         if (now - lastTypingEditMs >= TEXT_UNDO_COALESCE_MS || lenDiff > 12 || hasNewline) {
             flushPendingUndoCheckpoint()
-            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, prevBlockIdx)
+            pendingUndoCheckpoint = TextUndoEntry(prevTitle, prevBody, prevSelection, embeds, linkedDiagrams, voiceClips, prevBlockIdx)
         }
         lastTypingEditMs = now
         redoStack.clear()
@@ -372,6 +411,7 @@ fun TextNoteEditor(
         newBody: String = serializedMarkdown,
         newEmbeds: List<TextEmbedItem> = embeds,
         newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
+        newVoiceClips: List<VoiceClipData> = voiceClips,
         base: Note = currentMetaNote,
     ): Note {
         val inlineIds = MD_INLINE_IMAGE_REGEX.findAll(newBody).map { it.groupValues[2].lowercase() }.toSet()
@@ -400,6 +440,13 @@ fun TextNoteEditor(
                     })
                 }
             })
+            if (newVoiceClips.isNotEmpty()) {
+                put("voiceClips", buildJsonArray {
+                    for (vc in newVoiceClips) {
+                        add(encodeVoiceNoteContent(vc, includeClipMeta = true))
+                    }
+                })
+            }
         }
         return base.copy(title = newTitle, content = newContent)
     }
@@ -409,6 +456,7 @@ fun TextNoteEditor(
         newBody: String = serializedMarkdown,
         newEmbeds: List<TextEmbedItem> = embeds,
         newDiagrams: List<LinkedDiagramEmbed> = linkedDiagrams,
+        newVoiceClips: List<VoiceClipData> = voiceClips,
         base: Note = currentMetaNote,
     ) {
         val updated = buildUpdatedNote(
@@ -416,6 +464,7 @@ fun TextNoteEditor(
             newBody = newBody,
             newEmbeds = newEmbeds,
             newDiagrams = newDiagrams,
+            newVoiceClips = newVoiceClips,
             base = base,
         )
         currentMetaNote = updated
@@ -437,6 +486,7 @@ fun TextNoteEditor(
     val latestBody by rememberUpdatedState(serializedMarkdown)
     val latestEmbeds by rememberUpdatedState(embeds)
     val latestDiagrams by rememberUpdatedState(linkedDiagrams)
+    val latestVoiceClips by rememberUpdatedState(voiceClips)
     val latestMeta by rememberUpdatedState(currentMetaNote)
 
     fun flushPendingIfDirty() {
@@ -446,6 +496,7 @@ fun TextNoteEditor(
                 newBody = latestBody,
                 newEmbeds = latestEmbeds,
                 newDiagrams = latestDiagrams,
+                newVoiceClips = latestVoiceClips,
                 base = latestMeta,
             )
             currentMetaNote = updated
@@ -504,6 +555,10 @@ fun TextNoteEditor(
                         b.alt,
                         b.widthPercent,
                         b.wrapMode,
+                    )
+                    is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(
+                        allocateSegmentUid(),
+                        b.voiceId,
                     )
                 }
             }
@@ -735,6 +790,116 @@ fun TextNoteEditor(
         bodyRevision++
         val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
         commitSave(newBody = nextMd, newEmbeds = nextEmbeds)
+    }
+
+    fun insertVoiceClipAtCursor(clip: VoiceClipData, autoStart: Boolean = false) {
+        val prevMd = serializedMarkdown
+        val idx = activeTextIndex()
+        val prevSel = activeSelection()
+        pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, idx)
+
+        val nextVoice = voiceClips.filterNot { it.id == clip.id } + clip
+        voiceClips = nextVoice
+        if (autoStart) autoRecordClipId = clip.id
+
+        val mutable = editSegments.toMutableList()
+        val targetSeg = mutable.getOrNull(idx) as? EditableNoteSegment.Text
+        val afterUid = allocateSegmentUid()
+        if (targetSeg != null) {
+            val raw = targetSeg.field.text
+            val splitPos = targetSeg.field.selection.max.coerceIn(0, raw.length)
+            var before = raw.substring(0, splitPos)
+            if (before.endsWith("\n")) before = before.dropLast(1)
+            var after = raw.substring(splitPos)
+            if (after.startsWith("\n")) after = after.substring(1)
+            mutable[idx] = EditableNoteSegment.Text(targetSeg.uid, TextFieldValue(before, TextRange(before.length)))
+            mutable.add(idx + 1, EditableNoteSegment.Voice(allocateSegmentUid(), clip.id))
+            mutable.add(idx + 2, EditableNoteSegment.Text(afterUid, TextFieldValue(after, TextRange(0))))
+        } else {
+            mutable.add(EditableNoteSegment.Voice(allocateSegmentUid(), clip.id))
+            mutable.add(EditableNoteSegment.Text(afterUid, TextFieldValue("", TextRange.Zero)))
+        }
+        editSegments = mutable
+        focusedSegUid = afterUid
+        pendingFocusUid = afterUid
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd, newVoiceClips = nextVoice)
+    }
+
+    fun removeVoiceSegmentAt(segIndex: Int) {
+        val vSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Voice ?: return
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+
+        val mutable = editSegments.toMutableList()
+        mutable.removeAt(segIndex)
+        if (segIndex - 1 in mutable.indices && segIndex in mutable.indices) {
+            val prevText = mutable[segIndex - 1] as? EditableNoteSegment.Text
+            val nextText = mutable[segIndex] as? EditableNoteSegment.Text
+            if (prevText != null && nextText != null) {
+                val mergedStr = when {
+                    prevText.field.text.isEmpty() -> nextText.field.text
+                    nextText.field.text.isEmpty() -> prevText.field.text
+                    else -> "${prevText.field.text}\n${nextText.field.text}"
+                }
+                val cursor = prevText.field.text.length.coerceIn(0, mergedStr.length)
+                mutable[segIndex - 1] = EditableNoteSegment.Text(prevText.uid, TextFieldValue(mergedStr, TextRange(cursor)))
+                mutable.removeAt(segIndex)
+                focusedSegUid = prevText.uid
+            }
+        }
+        if (mutable.none { it is EditableNoteSegment.Text }) {
+            val fallbackUid = allocateSegmentUid()
+            mutable.add(EditableNoteSegment.Text(fallbackUid, TextFieldValue("")))
+            focusedSegUid = fallbackUid
+        }
+        val stillUsed = mutable.any { it is EditableNoteSegment.Voice && it.voiceId == vSeg.voiceId }
+        val nextVoice = if (stillUsed) voiceClips else voiceClips.filterNot { it.id == vSeg.voiceId }
+        voiceClips = nextVoice
+        editSegments = mutable
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd, newVoiceClips = nextVoice)
+    }
+
+    val inlineAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rawMime = context.contentResolver.getType(uri)?.trim()?.lowercase().orEmpty()
+                    val cleanMime = if (rawMime.startsWith("audio/")) rawMime else "audio/mp4"
+                    val bytes = context.contentResolver.openInputStream(uri)?.use {
+                        readStreamBounded(it, VoiceClient.MAX_AUDIO_UPLOAD_BYTES)
+                    } ?: error("音频文件过大（单段上限 50MB）")
+                    if (bytes.isEmpty()) error("音频文件为空")
+                    val ext = ParcelCodec.mimeToExt(cleanMime).takeIf { it != ".bin" } ?: ".m4a"
+                    val tmpDir = File(context.cacheDir, "shared_media").apply { mkdirs() }
+                    val tmp = File(tmpDir, "probe_${System.nanoTime()}$ext")
+                    val durMs = try {
+                        tmp.writeBytes(bytes)
+                        probeAudioDurationMs(tmp)
+                    } finally {
+                        runCatching { tmp.delete() }
+                    }
+                    val (aid, savedMime) = vault.saveAsset(bytes, cleanMime)
+                    val clipId = "vc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                    VoiceClipData(
+                        id = clipId,
+                        title = "语音片段",
+                        segments = listOf(VoiceSegment(assetId = aid, mime = savedMime, durationMs = durMs.coerceAtLeast(1000L), createdAt = utcNowIso())),
+                        durationMs = durMs.coerceAtLeast(1000L),
+                    )
+                }
+            }
+            loaded.onSuccess { newClip ->
+                insertVoiceClipAtCursor(newClip, autoStart = false)
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "导入音频失败")
+            }
+        }
     }
 
     fun runOcrPayloads(
@@ -1086,6 +1251,7 @@ fun TextNoteEditor(
                                                 selection = activeSelection(),
                                                 embeds = embeds,
                                                 diagrams = linkedDiagrams,
+                                                voiceClips = voiceClips,
                                                 focusedBlockIndex = activeTextIndex(),
                                             )
                                         )
@@ -1093,7 +1259,8 @@ fun TextNoteEditor(
                                         title = prev.title
                                         embeds = prev.embeds
                                         linkedDiagrams = prev.diagrams
-                                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.focusedBlockIndex, prev.selection)
+                                        voiceClips = prev.voiceClips
+                                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.voiceClips, prev.focusedBlockIndex, prev.selection)
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -1119,6 +1286,7 @@ fun TextNoteEditor(
                                                 selection = activeSelection(),
                                                 embeds = embeds,
                                                 diagrams = linkedDiagrams,
+                                                voiceClips = voiceClips,
                                                 focusedBlockIndex = activeTextIndex(),
                                             )
                                         )
@@ -1126,7 +1294,8 @@ fun TextNoteEditor(
                                         title = next.title
                                         embeds = next.embeds
                                         linkedDiagrams = next.diagrams
-                                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.focusedBlockIndex, next.selection)
+                                        voiceClips = next.voiceClips
+                                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.voiceClips, next.focusedBlockIndex, next.selection)
                                         hasDirtyChanges = true
                                         saveStatus = "未保存"
                                     }
@@ -1153,6 +1322,7 @@ fun TextNoteEditor(
                             FormatIconButton(Icons.Rounded.Code, "代码") { wrapSelection("`", "`", "代码") }
                             FormatLabelButton("代码块") { wrapSelection("\n```\n", "\n```\n", "代码") }
                             FormatLabelButton("表格") { showTableDialog = true }
+                            FormatLabelButton("翻译") { showTranslateSheet = true }
                             FormatIconButton(Icons.Rounded.HorizontalRule, "分割线") { insertBlockAtCursor("---") }
                         }
                     }
@@ -1164,7 +1334,12 @@ fun TextNoteEditor(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
                             TextButton(onClick = { requestCameraAndCapture() }) {
                                 Icon(
                                     imageVector = Icons.Rounded.CameraAlt,
@@ -1184,6 +1359,49 @@ fun TextNoteEditor(
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text("相册", color = colors.textPrimary)
+                            }
+                            Box {
+                                TextButton(onClick = { showVoiceMenu = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("语音", color = colors.textPrimary)
+                                }
+                                DropdownMenu(
+                                    expanded = showVoiceMenu,
+                                    onDismissRequest = { showVoiceMenu = false },
+                                    containerColor = colors.bgSurface,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("立即录音", color = colors.textPrimary) },
+                                        onClick = {
+                                            showVoiceMenu = false
+                                            val clipId = "vc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                                            insertVoiceClipAtCursor(
+                                                VoiceClipData(id = clipId, title = "语音片段"),
+                                                autoStart = true,
+                                            )
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("插入语音笔记", color = colors.textPrimary) },
+                                        onClick = {
+                                            showVoiceMenu = false
+                                            showVoicePickerSheet = true
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("导入音频", color = colors.textPrimary) },
+                                        onClick = {
+                                            showVoiceMenu = false
+                                            inlineAudioPicker.launch("audio/*")
+                                        },
+                                    )
+                                }
                             }
                             TextButton(
                                 onClick = {
@@ -1211,6 +1429,16 @@ fun TextNoteEditor(
                                 }
                                 Spacer(Modifier.width(4.dp))
                                 Text("识图", color = colors.textPrimary)
+                            }
+                            TextButton(onClick = { showTranslateSheet = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Translate,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("翻译", color = colors.textPrimary)
                             }
                         }
 
@@ -1456,6 +1684,32 @@ fun TextNoteEditor(
                                         onMoveDown = { moveImageSegment(curIdx, 1) },
                                     )
                                 }
+                                is EditableNoteSegment.Voice -> {
+                                    val vClip = voiceClips.firstOrNull { it.id == seg.voiceId }
+                                        ?: VoiceClipData(id = seg.voiceId, title = "语音片段")
+                                    VoiceClipCard(
+                                        clip = vClip,
+                                        voiceConfig = voiceConfig,
+                                        vault = vault,
+                                        compact = true,
+                                        readOnly = false,
+                                        autoStartRecord = (autoRecordClipId == seg.voiceId),
+                                        onRemoveClip = { removeVoiceSegmentAt(curIdx) },
+                                        onUpdateClip = { updatedClip, immediate ->
+                                            if (autoRecordClipId == seg.voiceId) autoRecordClipId = null
+                                            val nextClips = voiceClips.filterNot { it.id == seg.voiceId } + updatedClip.copy(id = seg.voiceId)
+                                            voiceClips = nextClips
+                                            bodyRevision++
+                                            if (immediate) {
+                                                commitSave(newVoiceClips = nextClips)
+                                            } else {
+                                                hasDirtyChanges = true
+                                                saveStatus = "未保存"
+                                            }
+                                        },
+                                        onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                    )
+                                }
                             }
                         }
                         segIdx++
@@ -1495,6 +1749,7 @@ fun TextNoteEditor(
                                 }
                             }
                         },
+                        voiceClips = voiceClips,
                         modifier = Modifier.fillMaxWidth(),
                     )
 
@@ -1636,6 +1891,7 @@ fun TextNoteEditor(
         OcrDualModeResultSheet(
             session = activeSession,
             ocrConfig = ocrConfig,
+            voiceConfig = voiceConfig,
             primaryActionLabel = "插入正文",
             onDismiss = { ocrSession = null },
             onCopy = { copied ->
@@ -1712,6 +1968,59 @@ fun TextNoteEditor(
             onConfirm = { tableMd ->
                 showTableDialog = false
                 insertBlockAtCursor(tableMd)
+            },
+        )
+    }
+
+    if (showVoicePickerSheet) {
+        VoiceNotePickerSheet(
+            vault = vault,
+            onDismiss = { showVoicePickerSheet = false },
+            onPickVoiceClip = { pickedClip ->
+                showVoicePickerSheet = false
+                insertVoiceClipAtCursor(pickedClip, autoStart = false)
+            },
+        )
+    }
+
+    if (showTranslateSheet) {
+        val activeIdx = activeTextIndex()
+        val activeSeg = editSegments.getOrNull(activeIdx) as? EditableNoteSegment.Text
+        val selMin = activeSeg?.let { it.field.selection.min.coerceIn(0, it.field.text.length) } ?: 0
+        val selMax = activeSeg?.let { it.field.selection.max.coerceIn(0, it.field.text.length) } ?: 0
+        val hasTextSelection = activeSeg != null && selMax > selMin
+        val initialTranslateSrc = if (hasTextSelection && activeSeg != null) {
+            activeSeg.field.text.substring(selMin, selMax)
+        } else {
+            editSegments.filterIsInstance<EditableNoteSegment.Text>().joinToString("\n") { it.field.text }.trim()
+        }
+        TranslateTextSheet(
+            initialText = initialTranslateSrc,
+            voiceConfig = voiceConfig,
+            primaryActionLabel = "插入下方",
+            secondaryActionLabel = if (hasTextSelection) "替换选中" else null,
+            onDismiss = { showTranslateSheet = false },
+            onPrimaryAction = { translated ->
+                showTranslateSheet = false
+                if (translated.isNotBlank()) {
+                    insertBlockAtCursor(translated)
+                }
+            },
+            onSecondaryAction = if (hasTextSelection && activeSeg != null) {
+                { translated ->
+                    showTranslateSheet = false
+                    if (translated.isNotBlank()) {
+                        val txt = activeSeg.field.text
+                        val replaced = txt.substring(0, selMin) + translated + txt.substring(selMax)
+                        updateSegmentText(
+                            activeIdx,
+                            TextFieldValue(replaced, TextRange(selMin, selMin + translated.length)),
+                            discreteAction = true,
+                        )
+                    }
+                }
+            } else {
+                null
             },
         )
     }
