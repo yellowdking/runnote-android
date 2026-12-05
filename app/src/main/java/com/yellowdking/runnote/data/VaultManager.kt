@@ -55,7 +55,7 @@ class VaultManager internal constructor(
         kdfIterations: Int = VaultCrypto.DEFAULT_PBKDF2_ITERATIONS,
         historyMinIntervalMs: Long = 120_000L,
         historyMaxPerNote: Int = 30,
-        appVersion: String = "3.3.1",
+        appVersion: String = "3.4.0",
     ) : this(
         dataDir = dataDir,
         kdfIterations = kdfIterations,
@@ -1327,6 +1327,17 @@ class VaultManager internal constructor(
                         val smime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
                         if (!smime.isNullOrEmpty()) return@withLock smime
                     }
+                }
+            }
+        }
+        val docAtts = note?.content?.get("docAttachments") as? JsonArray
+        if (docAtts != null) {
+            for (el in docAtts) {
+                val obj = el as? JsonObject ?: continue
+                val did = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                if (did == aid) {
+                    val dmime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!dmime.isNullOrEmpty()) return@withLock dmime
                 }
             }
         }
