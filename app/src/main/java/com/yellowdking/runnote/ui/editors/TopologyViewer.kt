@@ -813,7 +813,7 @@ fun TopologyViewer(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding()
+                    .bottomEditorSafePadding()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Surface(

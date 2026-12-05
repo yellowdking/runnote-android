@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -356,9 +357,7 @@ private fun PerspectiveCropOverlayContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .windowInsetsPadding(
-                                WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                            ),
+                            .bottomEditorSafePadding(),
                     ) {
                         // Aspect Preset Strip: 自动 | 16:9 | 4:3 | A4
                         Row(
@@ -413,6 +412,7 @@ private fun PerspectiveCropOverlayContent(
                             Row(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .systemGestureExclusion()
                                     .horizontalScroll(rememberScrollState()),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
