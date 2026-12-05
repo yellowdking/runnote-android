@@ -277,7 +277,7 @@ internal fun HistoryPreviewModal(
 }
 
 @Composable
-private fun HistoryTextPreviewPane(
+internal fun HistoryTextPreviewPane(
     note: Note,
     vault: VaultManager,
 ) {
@@ -354,7 +354,7 @@ private fun HistoryTextPreviewPane(
 }
 
 @Composable
-private fun HistorySketchPreviewPane(note: Note) {
+internal fun HistorySketchPreviewPane(note: Note) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current.density
     val textMeasurer = rememberTextMeasurer()
@@ -546,7 +546,7 @@ private fun HistorySketchPreviewPane(note: Note) {
 }
 
 @Composable
-private fun HistoryMindMapPreviewPane(note: Note) {
+internal fun HistoryMindMapPreviewPane(note: Note) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current.density
     val textMeasurer = rememberTextMeasurer()
@@ -702,7 +702,7 @@ private fun HistoryMindMapPreviewPane(note: Note) {
 }
 
 @Composable
-private fun HistoryTopologyPreviewPane(note: Note) {
+internal fun HistoryTopologyPreviewPane(note: Note) {
     val density = LocalDensity.current.density
     var showGrid by remember(note.content) {
         mutableStateOf(note.content["showGrid"]?.jsonPrimitive?.booleanOrNull ?: true)
