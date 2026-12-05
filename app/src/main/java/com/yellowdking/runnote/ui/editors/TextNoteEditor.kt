@@ -118,6 +118,7 @@ import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.VoiceSegment
+import com.yellowdking.runnote.data.convertVideoUriToGifBytes
 import com.yellowdking.runnote.data.countVisibleBodyChars
 import com.yellowdking.runnote.data.encodeVoiceNoteContent
 import com.yellowdking.runnote.data.htmlToMarkdown
@@ -998,7 +999,7 @@ fun TextNoteEditor(
         }
     }
 
-    fun insertImageBytesAndAutoIndex(bytes: ByteArray, mime: String) {
+    fun insertImageBytesAndAutoIndex(bytes: ByteArray, mime: String, notifyMessage: String? = null) {
         scope.launch {
             val saved = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1008,8 +1009,11 @@ fun TextNoteEditor(
             }
             saved.onSuccess { item ->
                 insertImageSegmentAtCursor(item)
+                if (!notifyMessage.isNullOrBlank()) {
+                    snackbarHostState.showSnackbar(notifyMessage)
+                }
 
-                if (ocrConfig.autoIndex && ocrConfig.configured) {
+                if (!item.mime.equals("image/gif", ignoreCase = true) && ocrConfig.autoIndex && ocrConfig.configured) {
                     bgScope.launch(Dispatchers.IO) {
                         runCatching {
                             val res = OcrClient.enqueueAutoIndex(
@@ -1031,13 +1035,35 @@ fun TextNoteEditor(
     }
 
     val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent(),
+        contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
+            val rawMime = context.contentResolver.getType(uri)?.trim()?.lowercase().orEmpty()
+            val pathLc = uri.toString().substringBefore('?').lowercase()
+            val isVideo = rawMime.startsWith("video/") ||
+                pathLc.endsWith(".mp4") ||
+                pathLc.endsWith(".mov") ||
+                pathLc.endsWith(".webm") ||
+                pathLc.endsWith(".m4v") ||
+                pathLc.endsWith(".mkv") ||
+                pathLc.endsWith(".avi")
+            if (isVideo) {
+                saveStatus = "正在转换动图…"
+                val gifRes = withContext(Dispatchers.Default) {
+                    runCatching { convertVideoUriToGifBytes(context, uri) }
+                }
+                gifRes.onSuccess { gifBytes ->
+                    insertImageBytesAndAutoIndex(gifBytes, "image/gif", notifyMessage = "已插入动图")
+                }.onFailure { err ->
+                    saveStatus = if (hasDirtyChanges) "未保存" else "已保存"
+                    snackbarHostState.showSnackbar(err.message ?: "动图转换失败")
+                }
+                return@launch
+            }
             val readRes = withContext(Dispatchers.IO) {
                 runCatching {
-                    val mime = context.contentResolver.getType(uri) ?: "image/png"
+                    val mime = rawMime.ifBlank { "image/png" }
                     val bytes = context.contentResolver.openInputStream(uri)?.use {
                         readStreamBounded(it, OcrClient.MAX_RAW_UPLOAD_BYTES)
                     } ?: error("文件体积过大")
@@ -1350,7 +1376,7 @@ fun TextNoteEditor(
                                 Spacer(Modifier.width(4.dp))
                                 Text("拍照", color = colors.textPrimary)
                             }
-                            TextButton(onClick = { imagePicker.launch("image/*") }) {
+                            TextButton(onClick = { imagePicker.launch(arrayOf("image/*", "video/*")) }) {
                                 Icon(
                                     imageVector = Icons.Rounded.AddPhotoAlternate,
                                     contentDescription = null,
