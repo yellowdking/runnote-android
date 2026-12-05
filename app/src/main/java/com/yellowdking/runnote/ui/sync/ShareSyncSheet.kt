@@ -112,8 +112,12 @@ fun ShareSyncSheet(
     var selectedMode by remember { mutableStateOf(RelayMode.BUILTIN) }
     var deviceLabel by remember { mutableStateOf(RelayConfig.DEFAULT_DEVICE_LABEL) }
     var customUriInput by remember { mutableStateOf("") }
-    var pingStatusText by remember { mutableStateOf("官方默认中继") }
+    var pingStatusText by remember { mutableStateOf("官方中继") }
     var pingOk by remember { mutableStateOf<Boolean?>(null) }
+    var builtinTapCount by remember { mutableIntStateOf(0) }
+    var builtinLastTapMs by remember { mutableLongStateOf(0L) }
+    var showCnRelayDialog by remember { mutableStateOf(false) }
+    var cnRelayPassDraft by remember { mutableStateOf("") }
 
     var devices by remember { mutableStateOf<List<PairedDevice>>(emptyList()) }
     var inbox by remember { mutableStateOf<List<InboxItem>>(emptyList()) }
@@ -175,10 +179,11 @@ fun ShareSyncSheet(
         selectedMode = st.mode
         deviceLabel = st.deviceLabel
         if (!preservePing || pingOk == null) {
-            pingStatusText = if (st.mode == RelayMode.CUSTOM) {
-                if (st.customUriSet) "自定义中继" else "自定义中继（未配置）"
-            } else {
-                "官方默认中继"
+            pingStatusText = when {
+                st.mode == RelayMode.CUSTOM && st.customUriSet -> "自定义中继"
+                st.mode == RelayMode.CUSTOM -> "未配置自定义中继"
+                st.mode == RelayMode.BUILTIN_CN -> "真·官方中继"
+                else -> "官方中继"
             }
         }
         devices = syncEngine.listDevices()
@@ -204,7 +209,8 @@ fun ShareSyncSheet(
             }
             pingOk = res.ok
             pingStatusText = if (res.ok) {
-                "已连通 ${res.latencyMs}ms"
+                val base = "已连通 ${res.latencyMs}ms"
+                if (relayStatus.mode == RelayMode.BUILTIN_CN && selectedMode != RelayMode.CUSTOM) "真·官方中继 · $base" else base
             } else {
                 res.error.ifBlank { "连接失败" }
             }
@@ -365,18 +371,42 @@ fun ShareSyncSheet(
                         options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
                         selectedKey = if (selectedMode == RelayMode.CUSTOM) "custom" else "builtin",
                         onSelect = { key ->
-                            val next = if (key == "custom") RelayMode.CUSTOM else RelayMode.BUILTIN
-                            selectedMode = next
-                            if (next == RelayMode.BUILTIN && relayStatus.mode == RelayMode.CUSTOM) {
-                                scope.launch {
-                                    busy = true
-                                    val res = syncEngine.useDefaultRelay(deviceLabel)
-                                    busy = false
-                                    pingOk = res.ok
-                                    pingStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else "官方默认中继"
-                                    postStatus("已切换为官方默认中继")
-                                    refreshAll(preservePing = true)
+                            if (key == "builtin") {
+                                val now = System.currentTimeMillis()
+                                builtinTapCount = if (now - builtinLastTapMs <= 2500L) builtinTapCount + 1 else 1
+                                builtinLastTapMs = now
+                                if (builtinTapCount >= 7) {
+                                    builtinTapCount = 0
+                                    if (relayStatus.mode == RelayMode.BUILTIN_CN) {
+                                        scope.launch {
+                                            busy = true
+                                            val res = syncEngine.useDefaultRelay(deviceLabel)
+                                            busy = false
+                                            pingOk = res.ok
+                                            pingStatusText = "官方中继"
+                                            postStatus("已切换为官方中继")
+                                            refreshAll(preservePing = true)
+                                        }
+                                    } else {
+                                        cnRelayPassDraft = ""
+                                        showCnRelayDialog = true
+                                    }
+                                    return@PillToggleGroup
                                 }
+                                selectedMode = if (relayStatus.mode == RelayMode.BUILTIN_CN) RelayMode.BUILTIN_CN else RelayMode.BUILTIN
+                                if (relayStatus.mode == RelayMode.CUSTOM) {
+                                    scope.launch {
+                                        busy = true
+                                        val res = syncEngine.useDefaultRelay(deviceLabel)
+                                        busy = false
+                                        pingOk = res.ok
+                                        pingStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else "官方中继"
+                                        postStatus("已切换为官方中继")
+                                        refreshAll(preservePing = true)
+                                    }
+                                }
+                            } else {
+                                selectedMode = RelayMode.CUSTOM
                             }
                         },
                     )
@@ -1134,6 +1164,54 @@ fun ShareSyncSheet(
                 sasRetryHint = ""
                 busy = false
                 postStatus("已取消")
+            },
+        )
+    }
+
+    if (showCnRelayDialog) {
+        AlertDialog(
+            onDismissRequest = { showCnRelayDialog = false },
+            title = { Text("口令验证") },
+            text = {
+                OutlinedTextField(
+                    value = cnRelayPassDraft,
+                    onValueChange = { cnRelayPassDraft = it },
+                    placeholder = { Text("输入验证口令") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(RunNoteRadii.sm),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val pass = cnRelayPassDraft.trim()
+                        showCnRelayDialog = false
+                        scope.launch {
+                            busy = true
+                            val res = syncEngine.useCnBuiltinRelay(pass, deviceLabel)
+                            val st = syncEngine.getRelayStatus()
+                            relayStatus = st
+                            selectedMode = st.mode
+                            busy = false
+                            if (res.ok || st.mode == RelayMode.BUILTIN_CN) {
+                                pingOk = res.ok
+                                pingStatusText = "真·官方中继"
+                                postStatus("已切换为真·官方中继")
+                                refreshAll(preservePing = true)
+                            } else {
+                                postStatus(res.error.ifBlank { "口令错误" }, isErr = true)
+                            }
+                        }
+                    },
+                ) {
+                    Text("确认", color = colors.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCnRelayDialog = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
             },
         )
     }
