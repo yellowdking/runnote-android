@@ -91,7 +91,7 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.1.0", st.appVersion)
+        assertEquals("3.2.0", st.appVersion)
 
         val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
         val polluted = buildJsonObject {
@@ -231,7 +231,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.1.0",
+            appVersion = "3.2.0",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -267,7 +267,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.1.0",
+            appVersion = "3.2.0",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")
@@ -589,5 +589,109 @@ class LtsStabilityTest {
         assertTrue("""data-width="45"""" in html)
         assertTrue("""data-wrap="right"""" in html)
         assertEquals("![image|w=45,wrap=right](asset://$aid)", htmlToMarkdown(html))
+    }
+
+    @Test
+    fun v320VoiceNoteClientAndInlineVoiceBlockRoundTrip() = runBlocking {
+        val expectedVoiceHost = listOf("43", "155", "231", "14").joinToString(".")
+        val (uHost, uPort) = VoiceClient.unsealBuiltinEndpoint()
+        assertEquals(expectedVoiceHost, uHost)
+        assertEquals(18630, uPort)
+        assertFalse(expectedVoiceHost in VoiceClient.redactBuiltinVoice("http://$expectedVoiceHost:18630/v1"))
+
+        val mockServer = MockWebServer()
+        val sessions = HashMap<String, String>()
+        mockServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: "/"
+                val body = request.body.readByteArray()
+                if (path == "/v1/handshake") {
+                    val obj = RunNoteJson.parseToJsonElement(String(body, Charsets.UTF_8)) as kotlinx.serialization.json.JsonObject
+                    val ts = obj["ts"]!!.jsonPrimitive.content.toLong()
+                    val cNonce = obj["client_nonce"]!!.jsonPrimitive.content
+                    val client = obj["client"]!!.jsonPrimitive.content
+                    if (request.getHeader("X-VHP-Proof") != VoiceClient.computeHandshakeProof(ts, cNonce, client)) {
+                        return MockResponse().setResponseCode(401)
+                    }
+                    val sNonce = "00112233445566778899aabbccddeeff"
+                    val tkt = "tkt-${cNonce.take(8)}"
+                    sessions[tkt] = VoiceClient.deriveSessionKey(cNonce, sNonce)
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody("""{"ticket":"$tkt","server_nonce":"$sNonce","expires_in":600,"server_time":${System.currentTimeMillis() / 1000}}""")
+                }
+                val tkt = request.getHeader("X-VHP-Ticket").orEmpty()
+                val skey = sessions[tkt] ?: return MockResponse().setResponseCode(401)
+                val ts = request.getHeader("X-VHP-Timestamp")?.toLongOrNull() ?: 0L
+                val nonce = request.getHeader("X-VHP-Nonce").orEmpty()
+                val expectedSig = VoiceClient.signRequest(skey, ts, nonce, request.method ?: "GET", path, body)
+                if (request.getHeader("X-VHP-Signature") != expectedSig) {
+                    return MockResponse().setResponseCode(401)
+                }
+                return when {
+                    path == "/v1/capabilities" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"asr_langs":["zh"],"translate_langs":["zh","en","ja","ko"]}""")
+                    path.startsWith("/v1/transcribe") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"text":"普通话长会议识别结果","segments":[{"start":0.0,"end":3.6,"text":"普通话长会议识别结果"}],"duration_sec":3.6}""")
+                    path == "/v1/translate" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"text":"Translated Output","source_lang":"zh","target_lang":"en"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        mockServer.start()
+        try {
+            VoiceClient.clearSessionCache()
+            val cfg = VoiceConfig(host = mockServer.hostName, port = mockServer.port, mode = "custom")
+            val pingRes = VoiceClient.ping(cfg)
+            assertTrue(pingRes.ok)
+            val asrRes = VoiceClient.transcribeBytes(byteArrayOf(1, 2, 3, 4), "audio/mp4", cfg)
+            assertTrue(asrRes.ok)
+            assertEquals("普通话长会议识别结果", asrRes.text)
+            assertEquals(3600L, asrRes.segments.single().endMs)
+            val trRes = VoiceClient.translateText("你好", "en", "auto", cfg)
+            assertTrue(trRes.ok)
+            assertEquals("Translated Output", trRes.text)
+        } finally {
+            mockServer.shutdown()
+        }
+
+        val voiceMd = "前文\n![语音](voice://vc-99)\n后文"
+        val parsedBlocks = parseNoteBodyBlocks(voiceMd)
+        assertEquals(3, parsedBlocks.size)
+        assertEquals("vc-99", (parsedBlocks[1] as NoteBodyBlock.Voice).voiceId)
+        assertEquals(voiceMd, serializeNoteBodyBlocks(parsedBlocks))
+        val voiceHtml = markdownToHtml(voiceMd)
+        assertTrue("""data-voice-id="vc-99"""" in voiceHtml)
+        assertEquals("前文\n\n![语音](voice://vc-99)\n\n后文", htmlToMarkdown(voiceHtml))
+
+        val audioAid = "d".repeat(64)
+        assertEquals(".m4a", ParcelCodec.mimeToExt("audio/mp4"))
+        assertEquals("audio/mp4", ParcelCodec.extToMime("chunk_0.m4a"))
+        val voiceNote = Note(
+            id = "voice-note-1",
+            type = "voice",
+            title = "季度复盘会议",
+            content = encodeVoiceNoteContent(
+                VoiceClipData(
+                    id = "voice",
+                    title = "季度复盘会议",
+                    segments = listOf(VoiceSegment(assetId = audioAid, mime = "audio/mp4", durationMs = 600_000L)),
+                    durationMs = 600_000L,
+                    transcript = "确定下一阶段目标",
+                    annotations = listOf(VoiceAnnotation(id = "ann-1", timestampMs = 42_000L, text = "关键决策点")),
+                )
+            ),
+        )
+        assertEquals(listOf(audioAid), ParcelCodec.collectNoteAssetIds(voiceNote))
+        val (searchTxt, _) = extractSearchAndExcerpt(voiceNote)
+        assertTrue("关键决策点" in searchTxt)
+        assertTrue("确定下一阶段目标" in searchTxt)
+        val exportedMd = exportNoteAsMarkdown(voiceNote)
+        assertTrue("[00:42]" in exportedMd)
     }
 }
