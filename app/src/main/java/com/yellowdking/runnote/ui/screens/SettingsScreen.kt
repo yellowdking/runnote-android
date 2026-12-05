@@ -130,7 +130,7 @@ fun SettingsScreen(
     var ocrPort by remember { mutableStateOf(config.ocr.port.toString()) }
     var ocrAutoIndex by remember { mutableStateOf(config.ocr.autoIndex) }
     var ocrStatusText by remember {
-        mutableStateOf(if (config.ocr.mode == "custom") "自定义识别服务" else "官方默认识别")
+        mutableStateOf(if (config.ocr.mode == "custom") "自定义中继" else "官方中继")
     }
     var ocrPingOk by remember { mutableStateOf<Boolean?>(null) }
     var ocrBusy by remember { mutableStateOf(false) }
@@ -139,9 +139,13 @@ fun SettingsScreen(
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
     var customRelayUri by remember { mutableStateOf("") }
     var deviceLabel by remember { mutableStateOf(RelayConfig.DEFAULT_DEVICE_LABEL) }
-    var relayStatusText by remember { mutableStateOf("官方默认中继") }
+    var relayStatusText by remember { mutableStateOf("官方中继") }
     var relayPingOk by remember { mutableStateOf<Boolean?>(null) }
     var relayBusy by remember { mutableStateOf(false) }
+    var relayBuiltinTapCount by remember { mutableStateOf(0) }
+    var relayBuiltinLastTapMs by remember { mutableStateOf(0L) }
+    var showCnRelayDialog by remember { mutableStateOf(false) }
+    var cnRelayPassDraft by remember { mutableStateOf("") }
 
     var backupBusy by remember { mutableStateOf(false) }
     val isAnyBackupOrPasswordBusy = backupBusy || restoreBusy || passwordBusy
@@ -171,9 +175,10 @@ fun SettingsScreen(
         relayMode = st.mode
         deviceLabel = st.deviceLabel
         relayStatusText = when {
-            st.mode == RelayMode.CUSTOM && st.customUriSet -> "自定义中继（已配置）"
-            st.mode == RelayMode.CUSTOM -> "自定义中继"
-            else -> "官方默认中继"
+            st.mode == RelayMode.CUSTOM && st.customUriSet -> "自定义中继"
+            st.mode == RelayMode.CUSTOM -> "未配置自定义中继"
+            st.mode == RelayMode.BUILTIN_CN -> "真·官方中继"
+            else -> "官方中继"
         }
 
         if (config.ocr.configured) {
@@ -433,7 +438,7 @@ fun SettingsScreen(
             // OCR
             SettingsSection("文字识别") {
                 PillToggleGroup(
-                    options = listOf("builtin" to "官方默认", "custom" to "自定义服务"),
+                    options = listOf("builtin" to "官方中继", "custom" to "自定义中继"),
                     selectedKey = ocrMode,
                     onSelect = { nextMode ->
                         if (ocrBusy) return@PillToggleGroup
@@ -460,7 +465,7 @@ fun SettingsScreen(
                                     onConfigUpdated(updated)
                                     val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
                                     ocrPingOk = res.ok
-                                    ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方默认识别" }
+                                    ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方中继" }
                                 }.onFailure { err ->
                                     ocrPingOk = false
                                     ocrStatusText = err.message ?: "切换失败"
@@ -726,23 +731,52 @@ fun SettingsScreen(
                     selectedKey = if (relayMode == RelayMode.CUSTOM) "custom" else "builtin",
                     onSelect = { key ->
                         if (relayBusy) return@PillToggleGroup
-                        val next = if (key == "custom") RelayMode.CUSTOM else RelayMode.BUILTIN
-                        relayMode = next
-                        if (next == RelayMode.BUILTIN) {
-                            opScope.launch {
-                                relayBusy = true
-                                relayPingOk = null
-                                relayStatusText = "切换中..."
-                                val res = syncEngine.useDefaultRelay(deviceLabel)
-                                relayStatus = syncEngine.getRelayStatus()
-                                relayBusy = false
-                                relayPingOk = res.ok
-                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方默认中继" }
-                                showToast(if (res.ok) "已切换为官方默认中继" else relayStatusText)
+                        if (key == "builtin") {
+                            val now = System.currentTimeMillis()
+                            relayBuiltinTapCount = if (now - relayBuiltinLastTapMs <= 2500L) relayBuiltinTapCount + 1 else 1
+                            relayBuiltinLastTapMs = now
+                            if (relayBuiltinTapCount >= 7) {
+                                relayBuiltinTapCount = 0
+                                if (relayStatus.mode == RelayMode.BUILTIN_CN) {
+                                    opScope.launch {
+                                        relayBusy = true
+                                        relayPingOk = null
+                                        val res = syncEngine.useDefaultRelay(deviceLabel)
+                                        relayStatus = syncEngine.getRelayStatus()
+                                        relayMode = relayStatus.mode
+                                        relayBusy = false
+                                        relayPingOk = res.ok
+                                        relayStatusText = if (res.ok) "官方中继" else res.error.ifBlank { "官方中继" }
+                                        showToast(if (res.ok) "已切换为官方中继" else relayStatusText)
+                                    }
+                                } else {
+                                    cnRelayPassDraft = ""
+                                    showCnRelayDialog = true
+                                }
+                                return@PillToggleGroup
+                            }
+                            if (relayStatus.mode == RelayMode.CUSTOM) {
+                                relayMode = RelayMode.BUILTIN
+                                opScope.launch {
+                                    relayBusy = true
+                                    relayPingOk = null
+                                    relayStatusText = "切换中..."
+                                    val res = syncEngine.useDefaultRelay(deviceLabel)
+                                    relayStatus = syncEngine.getRelayStatus()
+                                    relayMode = relayStatus.mode
+                                    relayBusy = false
+                                    relayPingOk = res.ok
+                                    relayStatusText = if (res.ok) "官方中继" else res.error.ifBlank { "官方中继" }
+                                    showToast(if (res.ok) "已切换为官方中继" else relayStatusText)
+                                }
+                            } else {
+                                relayMode = relayStatus.mode
+                                relayStatusText = if (relayStatus.mode == RelayMode.BUILTIN_CN) "真·官方中继" else "官方中继"
                             }
                         } else {
+                            relayMode = RelayMode.CUSTOM
                             relayPingOk = null
-                            relayStatusText = if (relayStatus.customUriSet) "自定义中继（已配置）" else "自定义中继"
+                            relayStatusText = if (relayStatus.customUriSet) "自定义中继" else "未配置自定义中继"
                         }
                     },
                 )
@@ -776,12 +810,62 @@ fun SettingsScreen(
                                 }
                                 relayBusy = false
                                 relayPingOk = res.ok
-                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                                relayStatusText = if (res.ok) {
+                                    val base = "已连通 ${res.latencyMs}ms"
+                                    if (relayMode == RelayMode.BUILTIN_CN) "真·官方中继 · $base" else base
+                                } else {
+                                    res.error.ifBlank { "连接失败" }
+                                }
                             }
                         },
                     ) {
                         Text("测试", color = colors.accent)
                     }
+                }
+                if (showCnRelayDialog) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { showCnRelayDialog = false },
+                        title = { Text("口令验证") },
+                        text = {
+                            OutlinedTextField(
+                                value = cnRelayPassDraft,
+                                onValueChange = { cnRelayPassDraft = it },
+                                placeholder = { Text("输入验证口令") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(RunNoteRadii.sm),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val pass = cnRelayPassDraft.trim()
+                                    showCnRelayDialog = false
+                                    opScope.launch {
+                                        relayBusy = true
+                                        val res = syncEngine.useCnBuiltinRelay(pass, deviceLabel)
+                                        relayStatus = syncEngine.getRelayStatus()
+                                        relayMode = relayStatus.mode
+                                        relayBusy = false
+                                        if (res.ok || relayStatus.mode == RelayMode.BUILTIN_CN) {
+                                            relayPingOk = res.ok
+                                            relayStatusText = "真·官方中继"
+                                            showToast("已切换为真·官方中继")
+                                        } else {
+                                            showToast(res.error.ifBlank { "口令错误" })
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("确认", color = colors.accent)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showCnRelayDialog = false }) {
+                                Text("取消", color = colors.textSecondary)
+                            }
+                        },
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.sync.ParcelCodec
+import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.sync.VaultKeyStore
@@ -41,6 +42,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -89,7 +91,7 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.0.2", st.appVersion)
+        assertEquals("3.1.0", st.appVersion)
 
         val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
         val polluted = buildJsonObject {
@@ -229,7 +231,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.0.2",
+            appVersion = "3.1.0",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -265,7 +267,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.0.2",
+            appVersion = "3.1.0",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")
@@ -562,5 +564,30 @@ class LtsStabilityTest {
         assertTrue("Expected topRight near (0.84, 0.14), got ${detected.topRight}", kotlin.math.hypot(detected.topRight.x - expTR.x, detected.topRight.y - expTR.y) < 0.06)
         assertTrue("Expected bottomRight near (0.88, 0.82), got ${detected.bottomRight}", kotlin.math.hypot(detected.bottomRight.x - expBR.x, detected.bottomRight.y - expBR.y) < 0.06)
         assertTrue("Expected bottomLeft near (0.14, 0.86), got ${detected.bottomLeft}", kotlin.math.hypot(detected.bottomLeft.x - expBL.x, detected.bottomLeft.y - expBL.y) < 0.06)
+    }
+
+    @Test
+    fun v310RelaySwitchAndImageWrapRoundTrip() {
+        val cnHost = listOf("62", "234", "66", "51").joinToString(".")
+        val cnCode = charArrayOf('1', '0', '0', '1', 'x', 'x', 'b', 'o', 'x').concatToString()
+        val cnUri = RelayConfig.unsealCnBuiltinRelayUri()
+        val defUri = RelayConfig.unsealBuiltinRelayUri()
+        assertTrue(cnUri.startsWith("synctool://relay?v=1&u=https%3A%2F%2F$cnHost%3A36125"))
+        assertNotEquals(defUri, cnUri)
+        assertTrue(RelayConfig.verifyCnRelayPasscode(cnCode))
+        assertFalse(RelayConfig.verifyCnRelayPasscode("wrong"))
+
+        val aid = "b".repeat(64)
+        val wrappedMd = "第一段\n![图片|w=45,wrap=left](asset://$aid)\n环绕文字"
+        val blocks = parseNoteBodyBlocks(wrappedMd)
+        val imgBlk = blocks.filterIsInstance<NoteBodyBlock.Image>().single()
+        assertEquals(45, imgBlk.widthPercent)
+        assertEquals("left", imgBlk.wrapMode)
+        assertEquals(wrappedMd, serializeNoteBodyBlocks(blocks))
+
+        val html = markdownToHtml("![图片|w=45,wrap=right](asset://$aid)")
+        assertTrue("""data-width="45"""" in html)
+        assertTrue("""data-wrap="right"""" in html)
+        assertEquals("![image|w=45,wrap=right](asset://$aid)", htmlToMarkdown(html))
     }
 }
