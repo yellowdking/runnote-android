@@ -66,13 +66,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
+import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.ParsedOcrEndpoint
+import com.yellowdking.runnote.data.ParsedVoiceEndpoint
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
+import com.yellowdking.runnote.data.VoiceClient
+import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayPingResult
@@ -135,6 +139,17 @@ fun SettingsScreen(
     var ocrPingOk by remember { mutableStateOf<Boolean?>(null) }
     var ocrBusy by remember { mutableStateOf(false) }
 
+    var voiceMode by remember {
+        mutableStateOf(if (config.voice.mode == "custom") "custom" else "builtin")
+    }
+    var voiceHost by remember { mutableStateOf(config.voice.host) }
+    var voicePort by remember { mutableStateOf(config.voice.port.toString()) }
+    var voiceStatusText by remember {
+        mutableStateOf(if (config.voice.mode == "custom") "自定义中继" else "官方中继")
+    }
+    var voicePingOk by remember { mutableStateOf<Boolean?>(null) }
+    var voiceBusy by remember { mutableStateOf(false) }
+
     var relayStatus by remember { mutableStateOf(RelayStatus()) }
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
     var customRelayUri by remember { mutableStateOf("") }
@@ -169,6 +184,23 @@ fun SettingsScreen(
         }
     }
 
+    fun validateVoiceInputs(): Result<ParsedVoiceEndpoint> {
+        val rawHost = voiceHost.trim()
+        val rawPort = voicePort.trim()
+        val explicitPort = when {
+            rawPort.isEmpty() -> if ("://" in rawHost || Regex(":\\d+$").containsMatchIn(rawHost)) 0 else DEFAULT_VOICE_PORT
+            else -> rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: return Result.failure(IllegalArgumentException("端口须为 1–65535"))
+        }
+        return runCatching {
+            val parsed = VoiceClient.parseVoiceEndpoint(rawHost, explicitPort)
+            if (parsed.host.isBlank()) throw IllegalArgumentException("请填写 IP 或域名")
+            parsed
+        }.recoverCatching { err ->
+            throw IllegalArgumentException(err.message ?: "服务地址无效")
+        }
+    }
+
     LaunchedEffect(Unit) {
         val st = syncEngine.getRelayStatus()
         relayStatus = st
@@ -186,6 +218,13 @@ fun SettingsScreen(
             ocrPingOk = res.ok
             if (res.ok) {
                 ocrStatusText = "已连通 ${res.latencyMs}ms"
+            }
+        }
+        if (config.voice.configured) {
+            val vRes = withContext(Dispatchers.IO) { VoiceClient.ping(config.voice) }
+            voicePingOk = vRes.ok
+            if (vRes.ok) {
+                voiceStatusText = "已连通 ${vRes.latencyMs}ms"
             }
         }
     }
@@ -724,6 +763,223 @@ fun SettingsScreen(
                 }
             }
 
+            // Voice & Translation
+            SettingsSection("语音与翻译") {
+                PillToggleGroup(
+                    options = listOf("builtin" to "官方中继", "custom" to "自定义中继"),
+                    selectedKey = voiceMode,
+                    onSelect = { nextMode ->
+                        if (voiceBusy) return@PillToggleGroup
+                        voiceMode = nextMode
+                        if (nextMode == "builtin") {
+                            voiceBusy = true
+                            voicePingOk = null
+                            voiceStatusText = "测试中..."
+                            val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
+                            val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
+                            opScope.launch {
+                                val saveRes = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.saveVoiceConfig(
+                                            host = preservedHost,
+                                            port = preservedPort,
+                                            mode = "builtin",
+                                        )
+                                        vault.getConfig()
+                                    }
+                                }
+                                saveRes.onSuccess { updated ->
+                                    onConfigUpdated(updated)
+                                    val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
+                                    voicePingOk = res.ok
+                                    voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方中继" }
+                                }.onFailure { err ->
+                                    voicePingOk = false
+                                    voiceStatusText = err.message ?: "切换失败"
+                                }
+                                voiceBusy = false
+                            }
+                        } else {
+                            val parsedExisting = if (voiceHost.trim().isNotBlank()) {
+                                validateVoiceInputs().getOrNull()
+                            } else {
+                                null
+                            }
+                            if (parsedExisting != null) {
+                                voiceHost = parsedExisting.host
+                                voicePort = parsedExisting.port.toString()
+                                voiceBusy = true
+                                voicePingOk = null
+                                voiceStatusText = "测试中..."
+                                opScope.launch {
+                                    val saveRes = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            vault.saveVoiceConfig(
+                                                host = parsedExisting.host,
+                                                port = parsedExisting.port,
+                                                mode = "custom",
+                                            )
+                                            vault.getConfig()
+                                        }
+                                    }
+                                    saveRes.onSuccess { updated ->
+                                        onConfigUpdated(updated)
+                                        val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
+                                        voicePingOk = res.ok
+                                        voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "自定义中继" }
+                                    }.onFailure {
+                                        voicePingOk = null
+                                        voiceStatusText = "自定义中继"
+                                    }
+                                    voiceBusy = false
+                                }
+                            } else {
+                                voicePingOk = null
+                                voiceStatusText = "自定义中继"
+                            }
+                        }
+                    },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StatusDot(ok = voicePingOk)
+                        Text(voiceStatusText, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    }
+                    TextButton(
+                        enabled = !voiceBusy,
+                        onClick = {
+                            opScope.launch {
+                                voiceBusy = true
+                                voicePingOk = null
+                                voiceStatusText = "测试中..."
+                                val parsedCustom = if (voiceMode == "custom") {
+                                    val parsed = validateVoiceInputs().getOrElse { err ->
+                                        voiceBusy = false
+                                        voicePingOk = false
+                                        voiceStatusText = err.message ?: "地址无效"
+                                        showToast(voiceStatusText)
+                                        return@launch
+                                    }
+                                    voiceHost = parsed.host
+                                    voicePort = parsed.port.toString()
+                                    parsed
+                                } else {
+                                    null
+                                }
+                                val targetCfg = if (parsedCustom != null) {
+                                    VoiceConfig(host = parsedCustom.host, port = parsedCustom.port, mode = "custom")
+                                } else {
+                                    VoiceConfig(host = config.voice.host, port = config.voice.port, mode = "builtin")
+                                }
+                                val res = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg) }
+                                if (res.ok && parsedCustom != null) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            vault.saveVoiceConfig(
+                                                host = parsedCustom.host,
+                                                port = parsedCustom.port,
+                                                mode = "custom",
+                                            )
+                                            vault.getConfig()
+                                        }
+                                    }.onSuccess { updated -> onConfigUpdated(updated) }
+                                }
+                                voiceBusy = false
+                                voicePingOk = res.ok
+                                voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                            }
+                        },
+                    ) {
+                        Text("测试", color = colors.accent)
+                    }
+                }
+                if (voiceMode == "custom") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = voiceHost,
+                            onValueChange = { voiceHost = it },
+                            enabled = !voiceBusy,
+                            placeholder = { Text("IP 或域名") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            modifier = Modifier.weight(2f),
+                        )
+                        OutlinedTextField(
+                            value = voicePort,
+                            onValueChange = { voicePort = it },
+                            enabled = !voiceBusy,
+                            placeholder = { Text("18630") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Button(
+                        enabled = !voiceBusy && voiceHost.isNotBlank(),
+                        onClick = {
+                            opScope.launch {
+                                val parsed = validateVoiceInputs().getOrElse { err ->
+                                    val msg = err.message ?: "服务地址无效"
+                                    voicePingOk = false
+                                    voiceStatusText = msg
+                                    showToast(msg)
+                                    return@launch
+                                }
+                                voiceHost = parsed.host
+                                voicePort = parsed.port.toString()
+                                voiceBusy = true
+                                voicePingOk = null
+                                val saveRes = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.saveVoiceConfig(
+                                            host = parsed.host,
+                                            port = parsed.port,
+                                            mode = "custom",
+                                        )
+                                        vault.getConfig()
+                                    }
+                                }
+                                val updated = saveRes.getOrElse { err ->
+                                    voiceBusy = false
+                                    val msg = err.message ?: "服务地址无效"
+                                    voicePingOk = false
+                                    voiceStatusText = msg
+                                    showToast(msg)
+                                    return@launch
+                                }
+                                onConfigUpdated(updated)
+                                val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
+                                voiceBusy = false
+                                voicePingOk = res.ok
+                                voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "已保存" }
+                                showToast("已保存")
+                            }
+                        },
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("保存")
+                    }
+                    VoiceDeployGuideCard(
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(VoiceClient.VOICE_DEPLOY_CMD))
+                            showToast("已复制命令")
+                        },
+                    )
+                }
+            }
+
             // Relay
             SettingsSection("同步中继") {
                 PillToggleGroup(
@@ -1102,6 +1358,59 @@ private fun OcrDeployGuideCard(
             ) {
                 Text(
                     text = OcrClient.OCR_DEPLOY_CMD,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    ),
+                    color = colors.textPrimary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceDeployGuideCard(
+    onCopy: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgSurface,
+        border = BorderStroke(1.dp, colors.border),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "自建服务",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onCopy) {
+                    Text("复制命令", color = colors.accent)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RunNoteRadii.sm))
+                    .background(colors.bgInset)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(10.dp),
+            ) {
+                Text(
+                    text = VoiceClient.VOICE_DEPLOY_CMD,
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
