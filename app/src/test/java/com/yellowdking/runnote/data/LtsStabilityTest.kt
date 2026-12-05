@@ -91,7 +91,7 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.2.0", st.appVersion)
+        assertEquals("3.3.0", st.appVersion)
 
         val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
         val polluted = buildJsonObject {
@@ -231,7 +231,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.2.0",
+            appVersion = "3.3.0",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -267,7 +267,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.2.0",
+            appVersion = "3.3.0",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")
@@ -693,5 +693,39 @@ class LtsStabilityTest {
         assertTrue("确定下一阶段目标" in searchTxt)
         val exportedMd = exportNoteAsMarkdown(voiceNote)
         assertTrue("[00:42]" in exportedMd)
+    }
+
+    @Test
+    fun v330VideoToGifPlanAndStreamingGif89aRoundTrip() {
+        val planShort = computeAdaptiveGifPlan(width = 1920, height = 1080, durationMs = 5_000L)
+        assertEquals(480, planShort.outWidth)
+        assertEquals(270, planShort.outHeight)
+        assertEquals(50, planShort.frameCount)
+
+        val plan59s = computeAdaptiveGifPlan(width = 1080, height = 1920, durationMs = 59_000L)
+        assertEquals(360, plan59s.outHeight)
+        assertTrue(plan59s.frameCount in 2..240)
+
+        val over60 = runCatching { computeAdaptiveGifPlan(1280, 720, 60_000L) }.exceptionOrNull()
+        assertNotNull(over60)
+        assertTrue(over60!!.message.orEmpty().contains("60"))
+
+        val enc = Gif89aStreamingEncoder(width = 16, height = 12)
+        val frame0 = IntArray(16 * 12) { (0xFF shl 24) or ((it * 13) and 0xFFFFFF) }
+        val frame1 = frame0.copyOf().also { it[0] = 0xFFFF3366.toInt(); it[42] = 0xFF22CC88.toInt() }
+        val frame2 = frame1.copyOf().also { it[100] = 0xFF1188FF.toInt() }
+        enc.addArgbPixels(frame0, delayCs = 10)
+        enc.addArgbPixels(frame1, delayCs = 10)
+        enc.addArgbPixels(frame2, delayCs = 10)
+        val gifBytes = enc.finish()
+
+        assertTrue(isGifBytes(gifBytes))
+        val meta = parseGifMeta(gifBytes)
+        assertTrue(meta.isGif)
+        assertTrue(meta.isAnimated)
+        assertEquals(16, meta.width)
+        assertEquals(12, meta.height)
+        assertEquals(3, meta.frameCount)
+        assertEquals(300, meta.totalDurationMs)
     }
 }
