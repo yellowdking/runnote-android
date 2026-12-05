@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +64,7 @@ fun noteTypeLabel(type: String): String = when (type) {
     "sketch" -> "涂鸦"
     "mindmap" -> "导图"
     "topology" -> "拓扑"
+    "voice" -> "语音"
     else -> "图文"
 }
 
@@ -70,6 +72,7 @@ fun noteTypeIcon(type: String): ImageVector = when (type) {
     "sketch" -> Icons.Rounded.Brush
     "mindmap" -> Icons.Rounded.AccountTree
     "topology" -> Icons.Rounded.Hub
+    "voice" -> Icons.Rounded.GraphicEq
     else -> Icons.Rounded.Description
 }
 
@@ -83,6 +86,7 @@ fun NoteTypeBadge(
         "sketch" -> colors.amber
         "mindmap" -> colors.info
         "topology" -> colors.accent
+        "voice" -> colors.accent
         else -> colors.textSecondary
     }
     Surface(

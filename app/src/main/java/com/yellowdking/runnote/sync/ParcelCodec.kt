@@ -136,6 +136,16 @@ object ParcelCodec {
         "image/gif" to ".gif",
         "image/svg+xml" to ".svg",
         "application/pdf" to ".pdf",
+        "audio/mp4" to ".m4a",
+        "audio/x-m4a" to ".m4a",
+        "audio/m4a" to ".m4a",
+        "audio/aac" to ".aac",
+        "audio/webm" to ".webm",
+        "audio/ogg" to ".ogg",
+        "audio/mpeg" to ".mp3",
+        "audio/mp3" to ".mp3",
+        "audio/wav" to ".wav",
+        "audio/x-wav" to ".wav",
     )
 
     private val EXT_TO_MIME = mapOf(
@@ -146,6 +156,12 @@ object ParcelCodec {
         ".gif" to "image/gif",
         ".svg" to "image/svg+xml",
         ".pdf" to "application/pdf",
+        ".m4a" to "audio/mp4",
+        ".aac" to "audio/aac",
+        ".webm" to "audio/webm",
+        ".ogg" to "audio/ogg",
+        ".mp3" to "audio/mpeg",
+        ".wav" to "audio/wav",
     )
 
     fun mimeToExt(mime: String?): String {

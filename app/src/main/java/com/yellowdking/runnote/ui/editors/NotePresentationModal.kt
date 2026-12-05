@@ -173,6 +173,7 @@ internal fun NotePresentationModal(
                     "sketch" -> HistorySketchPreviewPane(note = note)
                     "mindmap" -> HistoryMindMapPreviewPane(note = note)
                     "topology" -> HistoryTopologyPreviewPane(note = note)
+                    "voice" -> HistoryVoicePreviewPane(note = note, vault = vault)
                     else -> HistoryTextPreviewPane(note = note, vault = vault)
                 }
 
