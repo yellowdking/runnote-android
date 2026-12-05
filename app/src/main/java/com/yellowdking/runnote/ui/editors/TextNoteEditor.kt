@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
@@ -1409,13 +1411,17 @@ fun TextNoteEditor(
             Surface(
                 color = colors.bgSurface,
                 border = BorderStroke(1.dp, colors.borderSubtle),
-                modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bottomEditorSafePadding(),
+                ) {
                     if (editorMode == "edit") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .systemGestureExclusion()
                                 .horizontalScroll(rememberScrollState())
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1516,7 +1522,8 @@ fun TextNoteEditor(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                            .systemGestureExclusion()
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1548,6 +1555,13 @@ fun TextNoteEditor(
                             }
                             Box {
                                 TextButton(onClick = { showDocMenu = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
                                     Text("文档", color = colors.textPrimary)
                                 }
                                 DropdownMenu(
@@ -1563,6 +1577,8 @@ fun TextNoteEditor(
                                                 arrayOf(
                                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                                     "application/msword",
+                                                    "application/rtf",
+                                                    "text/rtf",
                                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                                     "application/vnd.ms-excel",
                                                     "text/csv",

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
@@ -514,11 +515,11 @@ fun SketchCanvasEditor(
             Surface(
                 color = colors.bgSurface,
                 border = BorderStroke(1.dp, colors.borderSubtle),
-                modifier = Modifier.imePadding(),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .bottomEditorSafePadding()
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -534,6 +535,7 @@ fun SketchCanvasEditor(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .systemGestureExclusion()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
