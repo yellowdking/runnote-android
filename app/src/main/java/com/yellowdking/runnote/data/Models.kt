@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.text.Normalizer
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import kotlin.math.roundToInt
 
 const val DEFAULT_OCR_PORT: Int = 18620
 const val SORT_STEP: Double = 1000.0
@@ -726,6 +727,20 @@ fun parseImageAltMeta(rawAlt: String): Triple<String, Int, String> {
     if (!matched) return Triple(s.ifBlank { "图片" }, 100, "none")
     val effW = wVal ?: if (wrapVal == "left" || wrapVal == "right") 45 else 100
     return Triple(base, effW, wrapVal)
+}
+
+fun computeLinearImageResizePercent(
+    startPct: Int,
+    totalDeltaWinPx: Float,
+    frozenFullWidthPx: Float,
+    wrapMode: String = "none",
+): Int {
+    val dir = if (wrapMode == "right") -1f else 1f
+    val safeFull = frozenFullWidthPx.coerceAtLeast(240f)
+    val maxPct = if (wrapMode == "left" || wrapMode == "right") 65 else 100
+    val clampedStart = startPct.coerceIn(20, maxPct)
+    val deltaPct = (((totalDeltaWinPx * dir) / safeFull) * 100f).roundToInt()
+    return (clampedStart + deltaPct).coerceIn(20, maxPct)
 }
 
 fun formatImageAltMeta(baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none"): String {
@@ -1671,4 +1686,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-
