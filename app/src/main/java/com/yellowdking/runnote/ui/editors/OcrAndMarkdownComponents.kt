@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -117,11 +118,14 @@ import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.parseGfmTableCells
+import com.yellowdking.runnote.data.parseGifMeta
 import com.yellowdking.runnote.data.parseImageAltMeta
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -1211,6 +1215,83 @@ internal fun EmbedPickerThumb(
     }
 }
 
+internal data class VaultRenderedAssetState(
+    val bitmap: ImageBitmap? = null,
+    val rawBytes: ByteArray? = null,
+    val mime: String = "image/png",
+    val isAnimatedGif: Boolean = false,
+)
+
+@Suppress("DEPRECATION")
+@Composable
+internal fun rememberVaultAssetState(
+    assetId: String,
+    vault: VaultManager,
+    maxDim: Int,
+): VaultRenderedAssetState {
+    var state by remember(assetId) { mutableStateOf(VaultRenderedAssetState()) }
+
+    LaunchedEffect(assetId) {
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val (bytes, mime) = vault.getAssetBytes(assetId)
+                val gifMeta = parseGifMeta(bytes)
+                val firstBmp = decodeSampledImageBitmap(bytes, maxDim = maxDim)
+                Triple(bytes to mime, gifMeta, firstBmp)
+            }.getOrNull()
+        } ?: return@LaunchedEffect
+
+        val (bytesAndMime, gifMeta, firstBmp) = loaded
+        val (bytes, mime) = bytesAndMime
+        val effMime = if (gifMeta.isGif) "image/gif" else mime
+        state = VaultRenderedAssetState(
+            bitmap = firstBmp,
+            rawBytes = bytes,
+            mime = effMime,
+            isAnimatedGif = gifMeta.isAnimated,
+        )
+        if (!gifMeta.isAnimated) return@LaunchedEffect
+
+        val movie = withContext(Dispatchers.Default) {
+            runCatching { android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        } ?: return@LaunchedEffect
+        val mw = movie.width()
+        val mh = movie.height()
+        if (mw <= 0 || mh <= 0) return@LaunchedEffect
+
+        val animCap = min(maxDim, 840)
+        val scale = min(1f, animCap.toFloat() / max(mw, mh).toFloat())
+        val cw = max(2, (mw * scale).toInt())
+        val ch = max(2, (mh * scale).toInt())
+        val buf0 = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+        val buf1 = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+        val canvas0 = android.graphics.Canvas(buf0)
+        val canvas1 = android.graphics.Canvas(buf1)
+        val durMs = max(if (movie.duration() > 0) movie.duration() else gifMeta.totalDurationMs, 400)
+        val startMs = SystemClock.uptimeMillis()
+        var useSecond = false
+
+        while (isActive) {
+            val relMs = ((SystemClock.uptimeMillis() - startMs) % durMs.toLong()).toInt()
+            val nextBmp = withContext(Dispatchers.Default) {
+                val targetBuf = if (useSecond) buf1 else buf0
+                val targetCanvas = if (useSecond) canvas1 else canvas0
+                targetBuf.eraseColor(android.graphics.Color.TRANSPARENT)
+                targetCanvas.save()
+                targetCanvas.scale(scale, scale)
+                movie.setTime(relMs)
+                movie.draw(targetCanvas, 0f, 0f)
+                targetCanvas.restore()
+                targetBuf.asImageBitmap()
+            }
+            useSecond = !useSecond
+            state = state.copy(bitmap = nextBmp)
+            delay(80L)
+        }
+    }
+    return state
+}
+
 @Composable
 internal fun InlineAssetImageBlock(
     assetId: String,
@@ -1219,16 +1300,8 @@ internal fun InlineAssetImageBlock(
     widthFraction: Float = 1f,
 ) {
     val colors = RunNoteTheme.colors
-    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
-
-    LaunchedEffect(assetId) {
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, _) = vault.getAssetBytes(assetId)
-                decodeSampledImageBitmap(bytes, maxDim = 2048)
-            }.getOrNull()
-        }
-    }
+    val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
+    val bitmap = assetState.bitmap
 
     Surface(
         shape = RoundedCornerShape(RunNoteRadii.card),
@@ -1280,22 +1353,14 @@ internal fun EditorInlineImageCard(
     onMoveDown: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
-    var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+    val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
+    val bitmap = assetState.bitmap
     var cardWidthPx by remember { mutableFloatStateOf(0f) }
     var draggingResize by remember { mutableStateOf(false) }
     var dragAccumPx by remember { mutableFloatStateOf(0f) }
     var dragStartPct by remember { mutableStateOf(widthPercent) }
     val latestWidthPct by rememberUpdatedState(widthPercent)
     val latestOnResize by rememberUpdatedState(onResizeChange)
-
-    LaunchedEffect(assetId) {
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, _) = vault.getAssetBytes(assetId)
-                decodeSampledImageBitmap(bytes, maxDim = 2048)
-            }.getOrNull()
-        }
-    }
 
     val effFraction = if (fillContainerWidth) 1f else (widthPercent.coerceIn(25, 100) / 100f)
 
@@ -1476,19 +1541,21 @@ internal fun EditorInlineImageCard(
                 )
             }
 
-            Surface(
-                shape = RoundedCornerShape(RunNoteRadii.pill),
-                color = colors.bgSurface,
-                border = BorderStroke(1.dp, colors.borderSubtle),
-                modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(enabled = !ocrBusy, onClick = onRectify),
-            ) {
-                Text(
-                    text = "区域矫正",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+            if (!assetState.isAnimatedGif) {
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(enabled = !ocrBusy, onClick = onRectify),
+                ) {
+                    Text(
+                        text = "区域矫正",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
     }
@@ -1797,23 +1864,13 @@ private fun FullscreenImagePreviewBody(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var bitmap by remember(item.assetId) { mutableStateOf<ImageBitmap?>(null) }
-    var rawBytes by remember(item.assetId) { mutableStateOf<ByteArray?>(null) }
-    var rawMime by remember(item.assetId) { mutableStateOf(item.mime) }
+    val assetState = rememberVaultAssetState(assetId = item.assetId, vault = vault, maxDim = 4096)
+    val bitmap = assetState.bitmap
+    val rawBytes = assetState.rawBytes
+    val rawMime = assetState.mime
     var scale by remember(item.assetId) { mutableFloatStateOf(1f) }
     var offset by remember(item.assetId) { mutableStateOf(Offset.Zero) }
     var stageSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-
-    LaunchedEffect(item.assetId) {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val (bytes, mime) = vault.getAssetBytes(item.assetId)
-                rawBytes = bytes
-                rawMime = mime
-                bitmap = decodeSampledImageBitmap(bytes, maxDim = 4096)
-            }
-        }
-    }
 
     Box(
         modifier = Modifier
@@ -1867,7 +1924,7 @@ private fun FullscreenImagePreviewBody(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (onRectify != null && rawBytes != null) {
+                if (onRectify != null && rawBytes != null && !assetState.isAnimatedGif) {
                     TextButton(
                         onClick = {
                             val b = rawBytes ?: return@TextButton
@@ -1891,6 +1948,7 @@ private fun FullscreenImagePreviewBody(
                 IconButton(onClick = {
                     val bytes = rawBytes ?: return@IconButton
                     val ext = when {
+                        rawMime.contains("gif", ignoreCase = true) -> "gif"
                         rawMime.contains("jpeg", ignoreCase = true) || rawMime.contains("jpg", ignoreCase = true) -> "jpg"
                         rawMime.contains("webp", ignoreCase = true) -> "webp"
                         else -> "png"
@@ -1906,7 +1964,11 @@ private fun FullscreenImagePreviewBody(
 
 private fun saveImageToGallery(context: Context, bytes: ByteArray, mime: String, name: String): Boolean {
     return runCatching {
-        val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
+        val ext = when {
+            mime.contains("gif", ignoreCase = true) -> "gif"
+            mime.contains("jpeg", ignoreCase = true) || mime.contains("jpg", ignoreCase = true) -> "jpg"
+            else -> "png"
+        }
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "$name.$ext")
             put(MediaStore.Images.Media.MIME_TYPE, mime)
