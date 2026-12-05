@@ -85,6 +85,7 @@ import com.yellowdking.runnote.data.TopologyLink
 import com.yellowdking.runnote.data.TopologyNode
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.htmlToMarkdown
+import com.yellowdking.runnote.data.parseTextVoiceClips
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -241,6 +242,7 @@ internal fun HistoryPreviewModal(
                     "sketch" -> HistorySketchPreviewPane(note = version.note)
                     "mindmap" -> HistoryMindMapPreviewPane(note = version.note)
                     "topology" -> HistoryTopologyPreviewPane(note = version.note)
+                    "voice" -> HistoryVoicePreviewPane(note = version.note, vault = vault)
                     else -> HistoryTextPreviewPane(note = version.note, vault = vault)
                 }
             }
@@ -298,6 +300,10 @@ internal fun HistoryTextPreviewPane(
         parseAllEmbeds(note.content, resolvedMarkdown)
     }
 
+    val voiceClips = remember(note.content) {
+        parseTextVoiceClips(note.content)
+    }
+
     val extraEmbeds = remember(allEmbeds, resolvedMarkdown) {
         val inlineIds = ASSET_URI_REGEX.findAll(resolvedMarkdown)
             .map { it.groupValues[1].lowercase() }
@@ -327,6 +333,7 @@ internal fun HistoryTextPreviewPane(
                 onPreviewAsset = { aid -> previewAssetId = aid },
                 onToggleTodoLine = {},
                 readOnly = true,
+                voiceClips = voiceClips,
             )
 
             extraEmbeds.forEach { embed ->
