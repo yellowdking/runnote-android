@@ -90,7 +90,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -116,6 +118,7 @@ import com.yellowdking.runnote.data.Point2D
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
+import com.yellowdking.runnote.data.computeLinearImageResizePercent
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.parseGfmTableCells
 import com.yellowdking.runnote.data.parseGifMeta
@@ -979,7 +982,7 @@ internal fun MarkdownPreviewView(
                         !PREVIEW_INLINE_IMAGE_REGEX.containsMatchIn(nextRaw) &&
                         !(idx + 2 < lines.size && isGfmTableSeparator(lines[idx + 2]))
                     ) {
-                        val imgFrac = (imgW.coerceIn(25, 65)) / 100f
+                        val imgFrac = (imgW.coerceIn(20, 65)) / 100f
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1026,7 +1029,7 @@ internal fun MarkdownPreviewView(
                             assetId = assetId,
                             vault = vault,
                             onClick = { onPreviewAsset(assetId) },
-                            widthFraction = (imgW.coerceIn(25, 100)) / 100f,
+                            widthFraction = (imgW.coerceIn(20, 100)) / 100f,
                         )
                     }
                 }
@@ -1308,8 +1311,8 @@ internal fun InlineAssetImageBlock(
         color = colors.bgInset,
         border = BorderStroke(1.dp, colors.borderSubtle),
         modifier = Modifier
-            .fillMaxWidth(widthFraction.coerceIn(0.25f, 1f))
-            .heightIn(min = 96.dp, max = 340.dp)
+            .fillMaxWidth(widthFraction.coerceIn(0.20f, 1f))
+            .heightIn(min = 72.dp, max = 680.dp)
             .clip(RoundedCornerShape(RunNoteRadii.card))
             .clickable(onClick = onClick),
     ) {
@@ -1356,13 +1359,15 @@ internal fun EditorInlineImageCard(
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
     var cardWidthPx by remember { mutableFloatStateOf(0f) }
+    var handleWinX by remember { mutableFloatStateOf(0f) }
     var draggingResize by remember { mutableStateOf(false) }
-    var dragAccumPx by remember { mutableFloatStateOf(0f) }
+    var dragStartPointerWinX by remember { mutableFloatStateOf(0f) }
+    var dragStartFullWidthPx by remember { mutableFloatStateOf(960f) }
     var dragStartPct by remember { mutableStateOf(widthPercent) }
     val latestWidthPct by rememberUpdatedState(widthPercent)
     val latestOnResize by rememberUpdatedState(onResizeChange)
 
-    val effFraction = if (fillContainerWidth) 1f else (widthPercent.coerceIn(25, 100) / 100f)
+    val effFraction = if (fillContainerWidth) 1f else (widthPercent.coerceIn(20, 100) / 100f)
 
     Column(
         modifier = Modifier.fillMaxWidth(effFraction),
@@ -1381,7 +1386,7 @@ internal fun EditorInlineImageCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 104.dp, max = 320.dp),
+                    .heightIn(min = 72.dp, max = 680.dp),
             ) {
                 if (bitmap != null) {
                     Image(
@@ -1437,33 +1442,42 @@ internal fun EditorInlineImageCard(
                 }
 
                 if (onResizeChange != null) {
+                    val handleAlign = if (wrapMode == "right") Alignment.BottomStart else Alignment.BottomEnd
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
+                            .align(handleAlign)
                             .padding(6.dp)
-                            .size(24.dp)
+                            .size(26.dp)
+                            .onGloballyPositioned { coords ->
+                                handleWinX = coords.positionInWindow().x
+                            }
                             .clip(RoundedCornerShape(6.dp))
                             .background(colors.accent.copy(alpha = 0.9f))
                             .pointerInput(wrapMode) {
                                 detectHorizontalDragGestures(
-                                    onDragStart = {
+                                    onDragStart = { startOffset ->
+                                        val isWrapped = wrapMode == "left" || wrapMode == "right"
+                                        val effectiveStart = latestWidthPct.coerceIn(20, if (isWrapped) 65 else 100)
                                         draggingResize = true
-                                        dragAccumPx = 0f
-                                        dragStartPct = latestWidthPct
+                                        dragStartPct = effectiveStart
+                                        dragStartPointerWinX = handleWinX + startOffset.x
+                                        dragStartFullWidthPx = if (cardWidthPx > 40f) {
+                                            (cardWidthPx / (effectiveStart / 100f)).coerceAtLeast(280f)
+                                        } else {
+                                            960f
+                                        }
                                     },
                                     onDragEnd = { draggingResize = false },
                                     onDragCancel = { draggingResize = false },
-                                    onHorizontalDrag = { change, dragAmount ->
+                                    onHorizontalDrag = { change, _ ->
                                         change.consume()
-                                        val dir = if (wrapMode == "right") -1f else 1f
-                                        dragAccumPx += dragAmount * dir
-                                        val fullRef = if (cardWidthPx > 40f) {
-                                            cardWidthPx / (dragStartPct.coerceAtLeast(25) / 100f)
-                                        } else {
-                                            800f
-                                        }
-                                        val deltaPct = ((dragAccumPx / fullRef) * 100f).toInt()
-                                        val nextPct = (dragStartPct + deltaPct).coerceIn(25, 100)
+                                        val totalDeltaWinX = (handleWinX + change.position.x) - dragStartPointerWinX
+                                        val nextPct = computeLinearImageResizePercent(
+                                            startPct = dragStartPct,
+                                            totalDeltaWinPx = totalDeltaWinX,
+                                            frozenFullWidthPx = dragStartFullWidthPx,
+                                            wrapMode = wrapMode,
+                                        )
                                         latestOnResize?.invoke(nextPct)
                                     },
                                 )
