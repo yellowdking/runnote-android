@@ -107,6 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.MultiZoneRecognizeResult
 import com.yellowdking.runnote.data.NormalizedQuad
@@ -641,6 +642,7 @@ internal fun OcrDualModeResultSheet(
 
 private val PREVIEW_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
 private val PREVIEW_INLINE_VOICE_REGEX = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_INLINE_DOC_REGEX = Regex("""!\[([^\]]*)\]\(doc://([A-Za-z0-9_-]+)\)""")
 private val PREVIEW_ORDERED_LIST_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
 private val PREVIEW_HR_LINE_REGEX = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
 private val PREVIEW_HEADING_BREAK_REGEX = Regex("""^#{1,3}\s+.*$""")
@@ -754,6 +756,8 @@ internal fun MarkdownPreviewView(
     modifier: Modifier = Modifier,
     readOnly: Boolean = false,
     voiceClips: List<VoiceClipData> = emptyList(),
+    docAttachments: List<DocAttachmentData> = emptyList(),
+    onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     if (markdown.isBlank()) {
@@ -843,10 +847,14 @@ internal fun MarkdownPreviewView(
             } else {
                 val lineIdx = idx
                 val voiceMatches = PREVIEW_INLINE_VOICE_REGEX.findAll(trimmed).toList()
+                val docMatches = PREVIEW_INLINE_DOC_REGEX.findAll(trimmed).toList()
                 val imgMatches = PREVIEW_INLINE_IMAGE_REGEX.findAll(trimmed).toList()
-                val textWithoutImages = if (imgMatches.isNotEmpty() || voiceMatches.isNotEmpty()) {
-                    PREVIEW_INLINE_VOICE_REGEX.replace(
-                        PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, ""),
+                val textWithoutImages = if (imgMatches.isNotEmpty() || voiceMatches.isNotEmpty() || docMatches.isNotEmpty()) {
+                    PREVIEW_INLINE_DOC_REGEX.replace(
+                        PREVIEW_INLINE_VOICE_REGEX.replace(
+                            PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, ""),
+                            "",
+                        ),
                         "",
                     ).trim()
                 } else {
@@ -1045,6 +1053,18 @@ internal fun MarkdownPreviewView(
                             readOnly = true,
                             onUpdateClip = { _, _ -> },
                             onMessage = {},
+                        )
+                    }
+                }
+                for (dm in docMatches) {
+                    val did = dm.groupValues[2]
+                    val targetDoc = docAttachments.firstOrNull { it.id == did }
+                    if (targetDoc != null) {
+                        InlineDocAttachmentCard(
+                            doc = targetDoc,
+                            vault = vault,
+                            readOnly = readOnly || onUpdateDoc == null,
+                            onUpdateDoc = onUpdateDoc,
                         )
                     }
                 }
@@ -2003,7 +2023,7 @@ private fun shareBytesAsFile(context: Context, bytes: ByteArray, mime: String, f
         val file = File(dir, fileName)
         file.writeBytes(bytes)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
+        val intent = Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
