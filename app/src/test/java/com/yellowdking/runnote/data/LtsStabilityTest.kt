@@ -91,7 +91,7 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.3.1", st.appVersion)
+        assertEquals("3.4.0", st.appVersion)
 
         val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
         val polluted = buildJsonObject {
@@ -231,7 +231,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.3.1",
+            appVersion = "3.4.0",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -267,7 +267,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.3.1",
+            appVersion = "3.4.0",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")
@@ -740,5 +740,45 @@ class LtsStabilityTest {
         // Right-wrapped image grows when dragged left (-dx) and shrinks when dragged right (+dx)
         assertEquals(55, computeLinearImageResizePercent(startPct = 45, totalDeltaWinPx = -100f, frozenFullWidthPx = 1000f, wrapMode = "right"))
         assertEquals(35, computeLinearImageResizePercent(startPct = 45, totalDeltaWinPx = 100f, frozenFullWidthPx = 1000f, wrapMode = "right"))
+    }
+
+    @Test
+    fun v340OfficeCodecAndInlineDocBlocksRoundTrip() {
+        val docxBytes = OfficeCodec.buildDocxBytes("# 季度纪要\n\n重点工作说明\n\n| 项目 | 状态 |\n| --- | --- |\n| 润记 | 已完成 |")
+        val parsedDocx = OfficeCodec.parseBytes(docxBytes, "季度纪要.docx", OfficeCodec.DOCX_MIME)
+        assertTrue(parsedDocx.editable)
+        assertEquals("doc", parsedDocx.docKind)
+        assertTrue(parsedDocx.blocks.any { it.type == "h1" && it.text == "季度纪要" })
+        assertTrue(parsedDocx.blocks.any { it.type == "table" && it.rows[1] == listOf("润记", "已完成") })
+
+        val xlsxBytes = OfficeCodec.buildXlsxBytes(
+            listOf(
+                OfficeSheetData("预算", listOf(listOf("科目", "预算额"), listOf("服务器", "2800.5"))),
+                OfficeSheetData("人员", listOf(listOf("姓名", "角色"), listOf("李明", "研发"))),
+            )
+        )
+        val parsedXlsx = OfficeCodec.parseBytes(xlsxBytes, "预算表.xlsx", OfficeCodec.XLSX_MIME)
+        assertEquals("sheet", parsedXlsx.docKind)
+        assertEquals(2, parsedXlsx.sheets.size)
+        assertEquals(listOf("服务器", "2800.5"), parsedXlsx.sheets[0].rows[1])
+
+        val pptxBytes = OfficeCodec.buildPptxBytes(
+            listOf(
+                OfficeSlideData("产品路线图", "第一阶段\n第二阶段"),
+                OfficeSlideData("总结", "多端加密同步"),
+            )
+        )
+        val parsedPptx = OfficeCodec.parseBytes(pptxBytes, "路线图.pptx", OfficeCodec.PPTX_MIME)
+        assertEquals("ppt", parsedPptx.docKind)
+        assertEquals(2, parsedPptx.slides.size)
+        assertEquals("产品路线图", parsedPptx.slides[0].title)
+
+        val docMd = "前文段落\n![文档](doc://doc-001)\n后文段落"
+        val blocks = parseNoteBodyBlocks(docMd)
+        assertEquals("doc-001", (blocks[1] as NoteBodyBlock.Doc).docId)
+        assertEquals(docMd, serializeNoteBodyBlocks(blocks))
+        val html = markdownToHtml(docMd)
+        assertTrue("data-doc-id=\"doc-001\"" in html)
+        assertTrue("doc://doc-001" in htmlToMarkdown(html))
     }
 }

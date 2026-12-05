@@ -146,6 +146,18 @@ object ParcelCodec {
         "audio/mp3" to ".mp3",
         "audio/wav" to ".wav",
         "audio/x-wav" to ".wav",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to ".docx",
+        "application/msword" to ".doc",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to ".xlsx",
+        "application/vnd.ms-excel" to ".xls",
+        "text/csv" to ".csv",
+        "application/csv" to ".csv",
+        "text/tab-separated-values" to ".tsv",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" to ".pptx",
+        "application/vnd.ms-powerpoint" to ".ppt",
+        "text/plain" to ".txt",
+        "text/markdown" to ".md",
+        "application/rtf" to ".rtf",
     )
 
     private val EXT_TO_MIME = mapOf(
@@ -162,6 +174,17 @@ object ParcelCodec {
         ".ogg" to "audio/ogg",
         ".mp3" to "audio/mpeg",
         ".wav" to "audio/wav",
+        ".docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".doc" to "application/msword",
+        ".xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xls" to "application/vnd.ms-excel",
+        ".csv" to "text/csv",
+        ".tsv" to "text/tab-separated-values",
+        ".pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".ppt" to "application/vnd.ms-powerpoint",
+        ".txt" to "text/plain",
+        ".md" to "text/markdown",
+        ".rtf" to "application/rtf",
     )
 
     fun mimeToExt(mime: String?): String {
