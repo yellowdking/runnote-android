@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
@@ -329,6 +330,7 @@ fun NoteListScreen(
             val typeOptions: List<Pair<String?, String>> = listOf(
                 null to "全部",
                 "text" to "图文",
+                "voice" to "语音",
                 "sketch" to "涂鸦",
                 "mindmap" to "导图",
                 "topology" to "拓扑",
@@ -604,6 +606,10 @@ fun NoteListScreen(
                 CreateTypeOption(Icons.Rounded.Description, "图文", colors.accent) {
                     showCreateSheet = false
                     onCreateNote("text")
+                }
+                CreateTypeOption(Icons.Rounded.GraphicEq, "语音", colors.accent) {
+                    showCreateSheet = false
+                    onCreateNote("voice")
                 }
                 CreateTypeOption(Icons.Rounded.Brush, "涂鸦", colors.amber) {
                     showCreateSheet = false
