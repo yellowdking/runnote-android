@@ -689,9 +689,9 @@ fun TextNoteEditor(
         val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
         val resolvedWrap = nextWrap ?: imgSeg.wrapMode
         val resolvedWidth = when {
-            nextWidth != null -> nextWidth.coerceIn(25, 100)
+            nextWidth != null -> nextWidth.coerceIn(20, 100)
             nextWrap != null && nextWrap != "none" && imgSeg.wrapMode == "none" && imgSeg.widthPercent > 65 -> 45
-            else -> imgSeg.widthPercent.coerceIn(25, 100)
+            else -> imgSeg.widthPercent.coerceIn(20, 100)
         }
         if (resolvedWidth == imgSeg.widthPercent && resolvedWrap == imgSeg.wrapMode) return
         val mutable = editSegments.toMutableList()
@@ -1566,7 +1566,7 @@ fun TextNoteEditor(
                             val txtIdx = segIdx + 1
                             val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
                                 ?: TextEmbedItem(seg.assetId, "image/png", "image")
-                            val imgWeight = (seg.widthPercent.coerceIn(28, 62)) / 100f
+                            val imgWeight = (seg.widthPercent.coerceIn(20, 65)) / 100f
                             val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
                             key(seg.uid) {
                                 Row(
