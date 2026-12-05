@@ -116,7 +116,11 @@ class VaultKeyStore(
                     }
                 }
                 localLabel = state.localLabel
-                relayMode = if (state.relayMode == "custom") RelayMode.CUSTOM else RelayMode.BUILTIN
+                relayMode = when (state.relayMode) {
+                    "custom" -> RelayMode.CUSTOM
+                    "builtin_cn" -> RelayMode.BUILTIN_CN
+                    else -> RelayMode.BUILTIN
+                }
                 customRelayUri = state.customRelayUri
                 relays.clear()
                 relays.putAll(state.relays)
@@ -164,7 +168,11 @@ class VaultKeyStore(
         val state = PersistedSyncState(
             masterSeedB64 = masterSeed?.let { Base64.getEncoder().encodeToString(it) },
             localLabel = localLabel,
-            relayMode = if (relayMode == RelayMode.CUSTOM) "custom" else "builtin",
+            relayMode = when (relayMode) {
+                RelayMode.CUSTOM -> "custom"
+                RelayMode.BUILTIN_CN -> "builtin_cn"
+                RelayMode.BUILTIN -> "builtin"
+            },
             customRelayUri = customRelayUri,
             relays = LinkedHashMap(relays),
             devices = LinkedHashMap(devices),
