@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.AlertDialog
@@ -212,6 +213,8 @@ fun EditorTopBar(
     var showMetaSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showPermanentDeleteConfirm by remember { mutableStateOf(false) }
+    var presentingNote by remember { mutableStateOf<Note?>(null) }
+    val topBarScope = rememberCoroutineScope()
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(
@@ -283,6 +286,24 @@ fun EditorTopBar(
                 }
             } else {
                 extraActions?.invoke(this)
+                if (effVault != null) {
+                    IconButton(onClick = {
+                        effOnFlushPending?.invoke()
+                        topBarScope.launch {
+                            effAwaitPendingSave?.invoke()
+                            val fresh = withContext(Dispatchers.IO) {
+                                runCatching { effVault.getNote(note.id) }.getOrNull()
+                            } ?: note
+                            presentingNote = fresh
+                        }
+                    }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Slideshow,
+                            contentDescription = "预览",
+                            tint = colors.textPrimary,
+                        )
+                    }
+                }
                 IconButton(onClick = {
                     onUpdateNoteMeta(note.copy(pinned = !note.pinned))
                 }) {
@@ -436,6 +457,16 @@ fun EditorTopBar(
             },
             onDismiss = { showHistorySheet = false },
         )
+    }
+
+    presentingNote?.let { targetNote ->
+        if (effVault != null) {
+            NotePresentationModal(
+                note = targetNote,
+                vault = effVault,
+                onDismiss = { presentingNote = null },
+            )
+        }
     }
 
     if (showPermanentDeleteConfirm) {
