@@ -113,6 +113,8 @@ import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.PdfZonesConfig
 import com.yellowdking.runnote.data.Point2D
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VoiceClipData
+import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.parseGfmTableCells
 import com.yellowdking.runnote.data.parseImageAltMeta
@@ -273,6 +275,7 @@ fun decodeSampledImageBitmap(bytes: ByteArray, maxDim: Int): ImageBitmap? {
 internal fun OcrDualModeResultSheet(
     session: OcrSheetSession,
     ocrConfig: OcrConfig,
+    voiceConfig: VoiceConfig = VoiceConfig(),
     primaryActionLabel: String,
     onDismiss: () -> Unit,
     onCopy: (String) -> Unit,
@@ -282,6 +285,7 @@ internal fun OcrDualModeResultSheet(
 ) {
     val colors = RunNoteTheme.colors
     val scope = rememberCoroutineScope()
+    var showTranslateSheet by remember(session.sessionId) { mutableStateOf(false) }
 
     val zoneOptions = remember(session.sessionId) {
         val mz = session.multiZones
@@ -457,6 +461,25 @@ internal fun OcrDualModeResultSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (editableText.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            color = colors.bgInset,
+                            border = BorderStroke(1.dp, colors.border),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                .clickable(enabled = !switchingBusy) {
+                                    showTranslateSheet = true
+                                },
+                        ) {
+                            Text(
+                                text = "翻译",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                     if (onRectifySingleImage != null && singleImagePayload != null && session.multiZones == null) {
                         Surface(
                             shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -589,9 +612,28 @@ internal fun OcrDualModeResultSheet(
             }
         }
     }
+
+    if (showTranslateSheet) {
+        TranslateTextSheet(
+            initialText = editableText,
+            voiceConfig = voiceConfig,
+            primaryActionLabel = "替换结果",
+            secondaryActionLabel = "追加下方",
+            onDismiss = { showTranslateSheet = false },
+            onPrimaryAction = { translated ->
+                editableText = translated
+                showTranslateSheet = false
+            },
+            onSecondaryAction = { translated ->
+                editableText = if (editableText.isBlank()) translated else "${editableText.trimEnd()}\n\n$translated"
+                showTranslateSheet = false
+            },
+        )
+    }
 }
 
 private val PREVIEW_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_INLINE_VOICE_REGEX = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]+)\)""")
 private val PREVIEW_ORDERED_LIST_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
 private val PREVIEW_HR_LINE_REGEX = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
 private val PREVIEW_HEADING_BREAK_REGEX = Regex("""^#{1,3}\s+.*$""")
@@ -704,6 +746,7 @@ internal fun MarkdownPreviewView(
     onToggleTodoLine: (Int) -> Unit,
     modifier: Modifier = Modifier,
     readOnly: Boolean = false,
+    voiceClips: List<VoiceClipData> = emptyList(),
 ) {
     val colors = RunNoteTheme.colors
     if (markdown.isBlank()) {
@@ -792,9 +835,13 @@ internal fun MarkdownPreviewView(
                 idx++
             } else {
                 val lineIdx = idx
+                val voiceMatches = PREVIEW_INLINE_VOICE_REGEX.findAll(trimmed).toList()
                 val imgMatches = PREVIEW_INLINE_IMAGE_REGEX.findAll(trimmed).toList()
-                val textWithoutImages = if (imgMatches.isNotEmpty()) {
-                    PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, "").trim()
+                val textWithoutImages = if (imgMatches.isNotEmpty() || voiceMatches.isNotEmpty()) {
+                    PREVIEW_INLINE_VOICE_REGEX.replace(
+                        PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, ""),
+                        "",
+                    ).trim()
                 } else {
                     trimmed
                 }
@@ -976,6 +1023,21 @@ internal fun MarkdownPreviewView(
                             vault = vault,
                             onClick = { onPreviewAsset(assetId) },
                             widthFraction = (imgW.coerceIn(25, 100)) / 100f,
+                        )
+                    }
+                }
+                for (vm in voiceMatches) {
+                    val vid = vm.groupValues[2]
+                    val targetClip = voiceClips.firstOrNull { it.id == vid }
+                    if (targetClip != null) {
+                        VoiceClipCard(
+                            clip = targetClip,
+                            voiceConfig = VoiceConfig(),
+                            vault = vault,
+                            compact = true,
+                            readOnly = true,
+                            onUpdateClip = { _, _ -> },
+                            onMessage = {},
                         )
                     }
                 }
