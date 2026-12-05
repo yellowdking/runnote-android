@@ -52,6 +52,7 @@ import com.yellowdking.runnote.ui.editors.ProvideEditorChromeHost
 import com.yellowdking.runnote.ui.editors.SketchCanvasEditor
 import com.yellowdking.runnote.ui.editors.TextNoteEditor
 import com.yellowdking.runnote.ui.editors.TopologyViewer
+import com.yellowdking.runnote.ui.editors.VoiceNoteEditor
 import com.yellowdking.runnote.ui.screens.AuthScreen
 import com.yellowdking.runnote.ui.screens.NoteListScreen
 import com.yellowdking.runnote.ui.screens.SettingsScreen
@@ -1120,6 +1121,7 @@ private fun RunNoteApp(
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
                                 ocrConfig = config.ocr,
+                                voiceConfig = config.voice,
                                 vault = vault,
                                 onCreateTextNote = { newTitle, mdBody ->
                                     scope.launch {
@@ -1165,10 +1167,21 @@ private fun RunNoteApp(
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
                             )
+                            "voice" -> VoiceNoteEditor(
+                                note = activeNote,
+                                notebooks = config.notebooks,
+                                voiceConfig = config.voice,
+                                vault = vault,
+                                onBack = onBackToList,
+                                onShare = onShareActive,
+                                onSaveNote = onSaveNote,
+                                onDeleteNote = onDeleteActive,
+                            )
                             else -> TextNoteEditor(
                                 note = activeNote,
                                 notebooks = config.notebooks,
                                 ocrConfig = config.ocr,
+                                voiceConfig = config.voice,
                                 vault = vault,
                                 backgroundScope = scope,
                                 onBack = onBackToList,
