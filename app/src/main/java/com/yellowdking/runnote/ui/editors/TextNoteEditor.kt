@@ -150,7 +150,13 @@ private data class TextUndoEntry(
 private sealed interface EditableNoteSegment {
     val uid: Long
     data class Text(override val uid: Long, val field: TextFieldValue) : EditableNoteSegment
-    data class Image(override val uid: Long, val assetId: String, val alt: String = "图片") : EditableNoteSegment
+    data class Image(
+        override val uid: Long,
+        val assetId: String,
+        val alt: String = "图片",
+        val widthPercent: Int = 100,
+        val wrapMode: String = "none",
+    ) : EditableNoteSegment
 }
 
 private var nextEditableSegmentUid: Long = 1L
@@ -176,7 +182,13 @@ private fun buildEditableSegments(
                 }
                 EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(block.text, sel))
             }
-            is NoteBodyBlock.Image -> EditableNoteSegment.Image(allocateSegmentUid(), block.assetId, block.alt)
+            is NoteBodyBlock.Image -> EditableNoteSegment.Image(
+                allocateSegmentUid(),
+                block.assetId,
+                block.alt,
+                block.widthPercent,
+                block.wrapMode,
+            )
         }
     }
 }
@@ -184,7 +196,7 @@ private fun buildEditableSegments(
 private fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBodyBlock> = segments.map {
     when (it) {
         is EditableNoteSegment.Text -> NoteBodyBlock.Text(it.field.text)
-        is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt)
+        is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt, it.widthPercent, it.wrapMode)
     }
 }
 
@@ -275,6 +287,7 @@ fun TextNoteEditor(
     var previewImageItem by remember { mutableStateOf<TextEmbedItem?>(null) }
     var cropRequest by remember { mutableStateOf<PerspectiveCropRequest?>(null) }
     var activePdfSession by remember { mutableStateOf<PdfPreviewSession?>(null) }
+    var showTableDialog by remember { mutableStateOf(false) }
     var pendingCameraFilePath by rememberSaveable(note.id) { mutableStateOf<String?>(null) }
     var pendingCameraIsRectify by rememberSaveable(note.id) { mutableStateOf(false) }
 
@@ -485,7 +498,13 @@ fun TextNoteEditor(
             val expandedSegs = expanded.map { b ->
                 when (b) {
                     is NoteBodyBlock.Text -> EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(b.text, TextRange(b.text.length)))
-                    is NoteBodyBlock.Image -> EditableNoteSegment.Image(allocateSegmentUid(), b.assetId, b.alt)
+                    is NoteBodyBlock.Image -> EditableNoteSegment.Image(
+                        allocateSegmentUid(),
+                        b.assetId,
+                        b.alt,
+                        b.widthPercent,
+                        b.wrapMode,
+                    )
                 }
             }
             updatedList.removeAt(segIndex)
@@ -608,6 +627,70 @@ fun TextNoteEditor(
         bodyRevision++
         val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
         commitSave(newBody = nextMd, newEmbeds = nextEmbeds)
+    }
+
+    fun updateImageSegmentLayout(segIndex: Int, nextWidth: Int? = null, nextWrap: String? = null) {
+        val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
+        val resolvedWrap = nextWrap ?: imgSeg.wrapMode
+        val resolvedWidth = when {
+            nextWidth != null -> nextWidth.coerceIn(25, 100)
+            nextWrap != null && nextWrap != "none" && imgSeg.wrapMode == "none" && imgSeg.widthPercent > 65 -> 45
+            else -> imgSeg.widthPercent.coerceIn(25, 100)
+        }
+        if (resolvedWidth == imgSeg.widthPercent && resolvedWrap == imgSeg.wrapMode) return
+        val mutable = editSegments.toMutableList()
+        mutable[segIndex] = imgSeg.copy(widthPercent = resolvedWidth, wrapMode = resolvedWrap)
+        editSegments = mutable
+        bodyRevision++
+        hasDirtyChanges = true
+        saveStatus = "未保存"
+    }
+
+    fun moveImageSegment(segIndex: Int, direction: Int) {
+        val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, activeSelection(), activeTextIndex())
+        val mutable = editSegments.toMutableList()
+        if (direction < 0 && segIndex - 1 in mutable.indices) {
+            val prev = mutable[segIndex - 1]
+            if (prev is EditableNoteSegment.Text && prev.field.text.isNotEmpty()) {
+                val lines = prev.field.text.split('\n')
+                val movedLine = lines.last()
+                val remain = lines.dropLast(1).joinToString("\n")
+                mutable[segIndex - 1] = prev.copy(field = TextFieldValue(remain, TextRange(remain.length)))
+                val nextSeg = mutable.getOrNull(segIndex + 1) as? EditableNoteSegment.Text
+                if (nextSeg != null) {
+                    val joined = if (nextSeg.field.text.isEmpty()) movedLine else "$movedLine\n${nextSeg.field.text}"
+                    mutable[segIndex + 1] = nextSeg.copy(field = TextFieldValue(joined, TextRange(0)))
+                } else {
+                    mutable.add(segIndex + 1, EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(movedLine)))
+                }
+            } else if (segIndex - 2 in mutable.indices) {
+                val prev2 = mutable.removeAt(segIndex)
+                mutable.add(segIndex - 2, prev2)
+            }
+        } else if (direction > 0 && segIndex + 1 in mutable.indices) {
+            val next = mutable[segIndex + 1]
+            if (next is EditableNoteSegment.Text && next.field.text.isNotEmpty()) {
+                val lines = next.field.text.split('\n')
+                val movedLine = lines.first()
+                val remain = lines.drop(1).joinToString("\n")
+                mutable[segIndex + 1] = next.copy(field = TextFieldValue(remain, TextRange(0)))
+                val prevSeg = mutable.getOrNull(segIndex - 1) as? EditableNoteSegment.Text
+                if (prevSeg != null) {
+                    val joined = if (prevSeg.field.text.isEmpty()) movedLine else "${prevSeg.field.text}\n$movedLine"
+                    mutable[segIndex - 1] = prevSeg.copy(field = TextFieldValue(joined, TextRange(joined.length)))
+                } else {
+                    mutable.add(segIndex, EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(movedLine)))
+                }
+            } else if (segIndex + 2 < mutable.size) {
+                val movedImg = mutable.removeAt(segIndex)
+                mutable.add((segIndex + 2).coerceAtMost(mutable.size), movedImg)
+            }
+        }
+        editSegments = mutable
+        bodyRevision++
+        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
+        commitSave(newBody = nextMd)
     }
 
     fun removeImageSegmentAt(segIndex: Int) {
@@ -1069,6 +1152,7 @@ fun TextNoteEditor(
                             FormatIconButton(Icons.Rounded.FormatQuote, "引用") { applyLinePrefix("> ") }
                             FormatIconButton(Icons.Rounded.Code, "代码") { wrapSelection("`", "`", "代码") }
                             FormatLabelButton("代码块") { wrapSelection("\n```\n", "\n```\n", "代码") }
+                            FormatLabelButton("表格") { showTableDialog = true }
                             FormatIconButton(Icons.Rounded.HorizontalRule, "分割线") { insertBlockAtCursor("---") }
                         }
                     }
@@ -1211,11 +1295,97 @@ fun TextNoteEditor(
                     val hasAnyImageSeg = editSegments.any { it is EditableNoteSegment.Image }
                     val allTextEmpty = editSegments.all { it !is EditableNoteSegment.Text || it.field.text.isEmpty() }
 
-                    for ((segIdx, seg) in editSegments.withIndex()) {
+                    var segIdx = 0
+                    while (segIdx < editSegments.size) {
+                        val seg = editSegments[segIdx]
+                        val nextWrappedText = if (
+                            seg is EditableNoteSegment.Image &&
+                            (seg.wrapMode == "left" || seg.wrapMode == "right")
+                        ) {
+                            editSegments.getOrNull(segIdx + 1) as? EditableNoteSegment.Text
+                        } else {
+                            null
+                        }
+
+                        if (seg is EditableNoteSegment.Image && nextWrappedText != null) {
+                            val imgIdx = segIdx
+                            val txtIdx = segIdx + 1
+                            val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
+                                ?: TextEmbedItem(seg.assetId, "image/png", "image")
+                            val imgWeight = (seg.widthPercent.coerceIn(28, 62)) / 100f
+                            val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
+                            key(seg.uid) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    @Composable
+                                    fun WrappedImgBox(mod: Modifier) {
+                                        Column(modifier = mod) {
+                                            EditorInlineImageCard(
+                                                assetId = seg.assetId,
+                                                vault = vault,
+                                                ocrBusy = ocrBusyId == seg.assetId,
+                                                widthPercent = seg.widthPercent,
+                                                wrapMode = seg.wrapMode,
+                                                fillContainerWidth = true,
+                                                canMoveUp = imgIdx > 0,
+                                                canMoveDown = txtIdx < editSegments.lastIndex || nextWrappedText.field.text.isNotEmpty(),
+                                                onPreview = { previewImageItem = item },
+                                                onOcr = { runOcrForAssets(listOf(seg.assetId)) },
+                                                onRectify = { openCropForAsset(seg.assetId) },
+                                                onRemove = { removeImageSegmentAt(imgIdx) },
+                                                onResizeChange = { w -> updateImageSegmentLayout(imgIdx, nextWidth = w) },
+                                                onWrapChange = { wr -> updateImageSegmentLayout(imgIdx, nextWrap = wr) },
+                                                onMoveUp = { moveImageSegment(imgIdx, -1) },
+                                                onMoveDown = { moveImageSegment(imgIdx, 1) },
+                                            )
+                                        }
+                                    }
+
+                                    @Composable
+                                    fun WrappedTxtBox(mod: Modifier) {
+                                        BasicTextField(
+                                            value = nextWrappedText.field,
+                                            onValueChange = { nextVal -> updateSegmentText(txtIdx, nextVal) },
+                                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                                color = colors.textPrimary,
+                                                lineHeight = 24.sp,
+                                            ),
+                                            cursorBrush = SolidColor(colors.accent),
+                                            decorationBox = { inner ->
+                                                if (nextWrappedText.field.text.isEmpty()) {
+                                                    Text("输入环绕文字…", style = MaterialTheme.typography.bodyLarge, color = colors.textMuted)
+                                                }
+                                                inner()
+                                            },
+                                            modifier = mod
+                                                .heightIn(min = 120.dp)
+                                                .onFocusChanged { fs ->
+                                                    if (fs.isFocused) focusedSegUid = nextWrappedText.uid
+                                                },
+                                        )
+                                    }
+
+                                    if (seg.wrapMode == "left") {
+                                        WrappedImgBox(Modifier.weight(imgWeight))
+                                        WrappedTxtBox(Modifier.weight(txtWeight))
+                                    } else {
+                                        WrappedTxtBox(Modifier.weight(txtWeight))
+                                        WrappedImgBox(Modifier.weight(imgWeight))
+                                    }
+                                }
+                            }
+                            segIdx += 2
+                            continue
+                        }
+
+                        val curIdx = segIdx
                         key(seg.uid) {
                             when (seg) {
                                 is EditableNoteSegment.Text -> {
-                                    val isLastSeg = segIdx == editSegments.lastIndex
+                                    val isLastSeg = curIdx == editSegments.lastIndex
                                     val focusReq = remember { FocusRequester() }
                                     LaunchedEffect(pendingFocusUid) {
                                         if (pendingFocusUid == seg.uid) {
@@ -1235,7 +1405,7 @@ fun TextNoteEditor(
                                     }
                                     BasicTextField(
                                         value = seg.field,
-                                        onValueChange = { nextVal -> updateSegmentText(segIdx, nextVal) },
+                                        onValueChange = { nextVal -> updateSegmentText(curIdx, nextVal) },
                                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                                             color = colors.textPrimary,
                                             lineHeight = 24.sp,
@@ -1266,18 +1436,29 @@ fun TextNoteEditor(
                                 is EditableNoteSegment.Image -> {
                                     val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
                                         ?: TextEmbedItem(seg.assetId, "image/png", "image")
+                                    val canUp = curIdx > 0 && ((editSegments.getOrNull(curIdx - 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true || curIdx >= 2)
+                                    val canDown = curIdx < editSegments.lastIndex && ((editSegments.getOrNull(curIdx + 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true || curIdx + 2 < editSegments.size)
                                     EditorInlineImageCard(
                                         assetId = seg.assetId,
                                         vault = vault,
                                         ocrBusy = ocrBusyId == seg.assetId,
+                                        widthPercent = seg.widthPercent,
+                                        wrapMode = seg.wrapMode,
+                                        canMoveUp = canUp,
+                                        canMoveDown = canDown,
                                         onPreview = { previewImageItem = item },
                                         onOcr = { runOcrForAssets(listOf(seg.assetId)) },
                                         onRectify = { openCropForAsset(seg.assetId) },
-                                        onRemove = { removeImageSegmentAt(segIdx) },
+                                        onRemove = { removeImageSegmentAt(curIdx) },
+                                        onResizeChange = { w -> updateImageSegmentLayout(curIdx, nextWidth = w) },
+                                        onWrapChange = { wr -> updateImageSegmentLayout(curIdx, nextWrap = wr) },
+                                        onMoveUp = { moveImageSegment(curIdx, -1) },
+                                        onMoveDown = { moveImageSegment(curIdx, 1) },
                                     )
                                 }
                             }
                         }
+                        segIdx++
                     }
                 } else {
                     val inlineReferencedIds = remember(serializedMarkdown) {
@@ -1521,6 +1702,16 @@ fun TextNoteEditor(
                     }
                     scope.launch { snackbarHostState.showSnackbar("已插入正文") }
                 }
+            },
+        )
+    }
+
+    if (showTableDialog) {
+        InteractiveTableEditorDialog(
+            onDismiss = { showTableDialog = false },
+            onConfirm = { tableMd ->
+                showTableDialog = false
+                insertBlockAtCursor(tableMd)
             },
         )
     }
