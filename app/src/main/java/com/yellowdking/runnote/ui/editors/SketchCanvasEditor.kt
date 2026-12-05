@@ -104,6 +104,7 @@ import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
+import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.SketchStroke
@@ -156,6 +157,7 @@ fun SketchCanvasEditor(
     onSaveNote: (Note) -> Unit,
     onDeleteNote: () -> Unit,
     ocrConfig: OcrConfig = OcrConfig(),
+    voiceConfig: VoiceConfig = VoiceConfig(),
     vault: VaultManager? = null,
     onCreateTextNote: ((String, String) -> Unit)? = null,
 ) {
@@ -1127,6 +1129,7 @@ fun SketchCanvasEditor(
         OcrDualModeResultSheet(
             session = activeSession,
             ocrConfig = ocrConfig,
+            voiceConfig = voiceConfig,
             primaryActionLabel = if (onCreateTextNote != null) "新建笔记" else "确定",
             onDismiss = { ocrSession = null },
             onCopy = { copied ->
