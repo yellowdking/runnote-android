@@ -91,7 +91,7 @@ class LtsStabilityTest {
     fun v300DefaultVersionAndExportCachePurge() {
         val vm = VaultManager(File(tmpDir.root, "vault_v300"), kdfIterations = 2_000)
         val st = vm.initVault("local")
-        assertEquals("3.3.0", st.appVersion)
+        assertEquals("3.3.1", st.appVersion)
 
         val aid = "7bbe294136a0c06097d5a518d976c9db29170617f0ea7643f10a56d2286017bb"
         val polluted = buildJsonObject {
@@ -231,7 +231,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.3.0",
+            appVersion = "3.3.1",
             migrationSealer = sealer,
         )
         vm1.initVault("local")
@@ -267,7 +267,7 @@ class LtsStabilityTest {
             kdfIterations = 2_000,
             historyMinIntervalMs = 0L,
             historyMaxPerNote = 30,
-            appVersion = "3.3.0",
+            appVersion = "3.3.1",
             migrationSealer = sealer,
         )
         val unlocked = vm2.unlock("Secret#300")
@@ -727,5 +727,18 @@ class LtsStabilityTest {
         assertEquals(12, meta.height)
         assertEquals(3, meta.frameCount)
         assertEquals(300, meta.totalDurationMs)
+    }
+
+    @Test
+    fun v331LinearImageResizeNoFeedbackCollapse() {
+        // Dragging 100px left on a frozen 1000px-wide sheet reduces 100% -> 90% strictly 1:1 linearly,
+        // never collapsing to minimum width even across repeated recomposition frames.
+        assertEquals(90, computeLinearImageResizePercent(startPct = 100, totalDeltaWinPx = -100f, frozenFullWidthPx = 1000f))
+        assertEquals(70, computeLinearImageResizePercent(startPct = 100, totalDeltaWinPx = -300f, frozenFullWidthPx = 1000f))
+        assertEquals(45, computeLinearImageResizePercent(startPct = 100, totalDeltaWinPx = -550f, frozenFullWidthPx = 1000f))
+        assertEquals(20, computeLinearImageResizePercent(startPct = 100, totalDeltaWinPx = -950f, frozenFullWidthPx = 1000f))
+        // Right-wrapped image grows when dragged left (-dx) and shrinks when dragged right (+dx)
+        assertEquals(55, computeLinearImageResizePercent(startPct = 45, totalDeltaWinPx = -100f, frozenFullWidthPx = 1000f, wrapMode = "right"))
+        assertEquals(35, computeLinearImageResizePercent(startPct = 45, totalDeltaWinPx = 100f, frozenFullWidthPx = 1000f, wrapMode = "right"))
     }
 }
