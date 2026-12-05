@@ -494,6 +494,8 @@ private val MD_ASSET_IMG_REGEX = Regex("^!\\[([^\\]]*)\\]\\(asset://([a-fA-F0-9]
 private val MD_INLINE_ASSET_IMG_REGEX = Regex("!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", RegexOption.IGNORE_CASE)
 private val MD_VOICE_BLOCK_REGEX = Regex("^!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-9_-]{1,96})\\)$")
 private val MD_INLINE_VOICE_REGEX = Regex("!\\[[^\\]]*\\]\\(voice://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
+private val MD_DOC_BLOCK_REGEX = Regex("^!\\[([^\\]]*)\\]\\(doc://([A-Za-z0-9_-]{1,96})\\)$")
+private val MD_INLINE_DOC_REGEX = Regex("!\\[[^\\]]*\\]\\(doc://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
 private val MD_LINKED_DIAGRAM_FOOTER_REGEX = Regex(
     "(?:^|\\n+)(?:---\\s*\\n+)?##\\s*关联图示\\s*\\n+(?:-\\s*\\[[^\\]]*\\]\\(runnote://note/[^)]*\\)(?:\\s*\\([^)]*\\))?\\s*\\n*)+",
     RegexOption.MULTILINE,
@@ -901,6 +903,15 @@ fun markdownToHtml(mdText: String): String {
             continue
         }
 
+        val docMatch = MD_DOC_BLOCK_REGEX.matchEntire(stripped)
+        if (docMatch != null) {
+            closeList()
+            val did = escapeHtml(docMatch.groupValues[2].trim())
+            out.add("""<div class="rn-doc-block" contenteditable="false" data-doc-id="$did"></div>""")
+            idx++
+            continue
+        }
+
         val imgMatch = MD_ASSET_IMG_REGEX.matchEntire(stripped)
         if (imgMatch != null) {
             closeList()
@@ -1037,6 +1048,9 @@ fun htmlToMarkdown(htmlText: String): String {
     s = Regex("""<div[^>]*data-voice-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s) { m -> "\n![语音](voice://${m.groupValues[1].trim()})\n" }
 
+    s = Regex("""<div[^>]*data-doc-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .replace(s) { m -> "\n![文档](doc://${m.groupValues[1].trim()})\n" }
+
     val figWidthRegex = Regex("""data-width=["'](\d+)["']""", RegexOption.IGNORE_CASE)
     val figWrapRegex = Regex("""data-wrap=["'](none|left|right)["']""", RegexOption.IGNORE_CASE)
     val figAltRegex = Regex("""<img[^>]*\balt=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
@@ -1099,14 +1113,21 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
             val htmlStr = sanitized["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val mdStr = sanitized["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val rawPlain = stripHtml(htmlStr).ifBlank { stripHtml(markdownToHtml(mdStr)) }
-            val plain = MD_INLINE_VOICE_REGEX.replace(
-                MD_INLINE_ASSET_IMG_REGEX.replace(rawPlain, " "),
+            val plain = MD_INLINE_DOC_REGEX.replace(
+                MD_INLINE_VOICE_REGEX.replace(
+                    MD_INLINE_ASSET_IMG_REGEX.replace(rawPlain, " "),
+                    " ",
+                ),
                 " ",
             ).replace(WS_REGEX, " ").trim()
             if (plain.isNotEmpty()) parts.add(plain)
             val diagrams = parseLinkedDiagramEmbeds(sanitized)
             diagrams.forEach { emb ->
                 if (emb.title.isNotBlank()) parts.add(emb.title)
+            }
+            val docAttachments = parseTextDocAttachments(sanitized)
+            docAttachments.forEach { doc ->
+                if (doc.fileName.isNotBlank()) parts.add(doc.fileName)
             }
             val voiceClips = parseTextVoiceClips(sanitized)
             voiceClips.forEach { vc ->
@@ -1122,6 +1143,7 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
                 .count()
             excerpt = when {
                 plain.isNotEmpty() -> plain.take(96)
+                docAttachments.isNotEmpty() -> "[文档 · ${docAttachments.size}]"
                 voiceClips.isNotEmpty() -> {
                     val firstTx = voiceClips.firstNotNullOfOrNull { it.transcript.takeIf { t -> t.isNotBlank() } }
                     firstTx?.take(96) ?: "[语音 · ${voiceClips.size}段]"
@@ -1540,7 +1562,7 @@ fun buildSeedNotes(): List<Note> {
     )
 }
 
-private val INLINE_MEDIA_MD_BLOCK_REGEX = Regex("""!\[([^\]]*)\]\((asset|voice)://([A-Za-z0-9_-]+)\)""")
+private val INLINE_MEDIA_MD_BLOCK_REGEX = Regex("""!\[([^\]]*)\]\((asset|voice|doc)://([A-Za-z0-9_-]+)\)""")
 
 sealed interface NoteBodyBlock {
     data class Text(val text: String) : NoteBodyBlock
@@ -1551,22 +1573,25 @@ sealed interface NoteBodyBlock {
         val wrapMode: String = "none",
     ) : NoteBodyBlock
     data class Voice(val voiceId: String) : NoteBodyBlock
+    data class Doc(val docId: String) : NoteBodyBlock
 }
 
 /**
- * Splits note Markdown into alternating [NoteBodyBlock.Text], [NoteBodyBlock.Image], and [NoteBodyBlock.Voice] blocks
- * so editors render inline visual media cards with zero raw `![图片](asset://...)` / `![语音](voice://...)` syntax exposed,
+ * Splits note Markdown into alternating [NoteBodyBlock.Text], [NoteBodyBlock.Image], [NoteBodyBlock.Voice], and [NoteBodyBlock.Doc] blocks
+ * so editors render inline visual media cards with zero raw `![图片](asset://...)` / `![语音](voice://...)` / `![文档](doc://...)` syntax exposed,
  * while guaranteeing a [NoteBodyBlock.Text] slot before, between, and after every media block.
  */
 fun parseNoteBodyBlocks(
     markdown: String,
     knownAssetIds: List<String> = emptyList(),
     knownVoiceIds: List<String> = emptyList(),
+    knownDocIds: List<String> = emptyList(),
 ): List<NoteBodyBlock> {
     val norm = markdown.replace("\r\n", "\n").replace('\r', '\n')
     val matches = INLINE_MEDIA_MD_BLOCK_REGEX.findAll(norm).toList()
     val referencedIds = HashSet<String>(matches.size)
     val referencedVoiceIds = HashSet<String>(matches.size)
+    val referencedDocIds = HashSet<String>(matches.size)
     val out = ArrayList<NoteBodyBlock>(matches.size * 2 + 3)
 
     if (matches.isEmpty()) {
@@ -1578,7 +1603,11 @@ fun parseNoteBodyBlocks(
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-        if (extras.isEmpty() && voiceExtras.isEmpty()) {
+        val docExtras = knownDocIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (extras.isEmpty() && voiceExtras.isEmpty() && docExtras.isEmpty()) {
             out.add(NoteBodyBlock.Text(norm))
             return out
         }
@@ -1590,6 +1619,10 @@ fun parseNoteBodyBlocks(
         }
         for (vid in voiceExtras) {
             out.add(NoteBodyBlock.Voice(voiceId = vid))
+            out.add(NoteBodyBlock.Text(""))
+        }
+        for (did in docExtras) {
+            out.add(NoteBodyBlock.Doc(docId = did))
             out.add(NoteBodyBlock.Text(""))
         }
         return out
@@ -1607,15 +1640,23 @@ fun parseNoteBodyBlocks(
         out.add(NoteBodyBlock.Text(rawSlice))
 
         val scheme = m.groupValues[2].lowercase()
-        if (scheme == "voice") {
-            val vid = m.groupValues[3].trim()
-            referencedVoiceIds.add(vid)
-            out.add(NoteBodyBlock.Voice(voiceId = vid))
-        } else {
-            val (baseAlt, imgW, imgWrap) = parseImageAltMeta(m.groupValues[1])
-            val aid = m.groupValues[3].trim().lowercase()
-            referencedIds.add(aid)
-            out.add(NoteBodyBlock.Image(assetId = aid, alt = baseAlt, widthPercent = imgW, wrapMode = imgWrap))
+        when (scheme) {
+            "voice" -> {
+                val vid = m.groupValues[3].trim()
+                referencedVoiceIds.add(vid)
+                out.add(NoteBodyBlock.Voice(voiceId = vid))
+            }
+            "doc" -> {
+                val did = m.groupValues[3].trim()
+                referencedDocIds.add(did)
+                out.add(NoteBodyBlock.Doc(docId = did))
+            }
+            else -> {
+                val (baseAlt, imgW, imgWrap) = parseImageAltMeta(m.groupValues[1])
+                val aid = m.groupValues[3].trim().lowercase()
+                referencedIds.add(aid)
+                out.add(NoteBodyBlock.Image(assetId = aid, alt = baseAlt, widthPercent = imgW, wrapMode = imgWrap))
+            }
         }
         cursor = m.range.last + 1
     }
@@ -1640,12 +1681,19 @@ fun parseNoteBodyBlocks(
             out.add(NoteBodyBlock.Text(""))
         }
     }
+    for (rawDid in knownDocIds) {
+        val did = rawDid.trim()
+        if (did.isNotEmpty() && referencedDocIds.add(did)) {
+            out.add(NoteBodyBlock.Doc(docId = did))
+            out.add(NoteBodyBlock.Text(""))
+        }
+    }
     return out
 }
 
 fun serializeNoteBodyBlocks(blocks: List<NoteBodyBlock>): String {
     if (blocks.isEmpty()) return ""
-    val hasMedia = blocks.any { it is NoteBodyBlock.Image || it is NoteBodyBlock.Voice }
+    val hasMedia = blocks.any { it is NoteBodyBlock.Image || it is NoteBodyBlock.Voice || it is NoteBodyBlock.Doc }
     if (!hasMedia) {
         return blocks.filterIsInstance<NoteBodyBlock.Text>().joinToString("\n") { it.text }
     }
@@ -1670,6 +1718,12 @@ fun serializeNoteBodyBlocks(blocks: List<NoteBodyBlock>): String {
                     parts.add("![语音](voice://$cleanVid)")
                 }
             }
+            is NoteBodyBlock.Doc -> {
+                val cleanDid = b.docId.trim()
+                if (cleanDid.isNotEmpty()) {
+                    parts.add("![文档](doc://$cleanDid)")
+                }
+            }
         }
     }
     return parts.joinToString("\n")
@@ -1686,3 +1740,4 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
+
