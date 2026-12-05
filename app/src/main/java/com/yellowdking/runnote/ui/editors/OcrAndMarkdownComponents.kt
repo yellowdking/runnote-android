@@ -16,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -114,6 +115,7 @@ import com.yellowdking.runnote.data.Point2D
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.parseGfmTableCells
+import com.yellowdking.runnote.data.parseImageAltMeta
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -912,13 +914,68 @@ internal fun MarkdownPreviewView(
                     }
                 }
 
+                if (textWithoutImages.isEmpty() && imgMatches.size == 1 && idx + 1 < lines.size) {
+                    val onlyMatch = imgMatches[0]
+                    val (_, imgW, imgWrap) = parseImageAltMeta(onlyMatch.groupValues[1])
+                    val onlyAid = onlyMatch.groupValues[2]
+                    val nextRaw = lines[idx + 1].trim()
+                    if (
+                        onlyAid.isNotBlank() &&
+                        (imgWrap == "left" || imgWrap == "right") &&
+                        nextRaw.isNotEmpty() &&
+                        !nextRaw.startsWith("```") &&
+                        !PREVIEW_HR_LINE_REGEX.matches(nextRaw) &&
+                        !PREVIEW_INLINE_IMAGE_REGEX.containsMatchIn(nextRaw) &&
+                        !(idx + 2 < lines.size && isGfmTableSeparator(lines[idx + 2]))
+                    ) {
+                        val imgFrac = (imgW.coerceIn(25, 65)) / 100f
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            if (imgWrap == "left") {
+                                InlineAssetImageBlock(
+                                    assetId = onlyAid,
+                                    vault = vault,
+                                    onClick = { onPreviewAsset(onlyAid) },
+                                    widthFraction = imgFrac,
+                                )
+                                Text(
+                                    text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Text(
+                                    text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                InlineAssetImageBlock(
+                                    assetId = onlyAid,
+                                    vault = vault,
+                                    onClick = { onPreviewAsset(onlyAid) },
+                                    widthFraction = imgFrac,
+                                )
+                            }
+                        }
+                        idx += 2
+                        continue
+                    }
+                }
+
                 for (match in imgMatches) {
+                    val (_, imgW, _) = parseImageAltMeta(match.groupValues[1])
                     val assetId = match.groupValues[2]
                     if (assetId.isNotBlank()) {
                         InlineAssetImageBlock(
                             assetId = assetId,
                             vault = vault,
                             onClick = { onPreviewAsset(assetId) },
+                            widthFraction = (imgW.coerceIn(25, 100)) / 100f,
                         )
                     }
                 }
@@ -1097,6 +1154,7 @@ internal fun InlineAssetImageBlock(
     assetId: String,
     vault: VaultManager,
     onClick: () -> Unit,
+    widthFraction: Float = 1f,
 ) {
     val colors = RunNoteTheme.colors
     var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
@@ -1115,8 +1173,8 @@ internal fun InlineAssetImageBlock(
         color = colors.bgInset,
         border = BorderStroke(1.dp, colors.borderSubtle),
         modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 120.dp, max = 340.dp)
+            .fillMaxWidth(widthFraction.coerceIn(0.25f, 1f))
+            .heightIn(min = 96.dp, max = 340.dp)
             .clip(RoundedCornerShape(RunNoteRadii.card))
             .clickable(onClick = onClick),
     ) {
@@ -1131,7 +1189,7 @@ internal fun InlineAssetImageBlock(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(120.dp),
+                    .height(110.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
@@ -1145,13 +1203,28 @@ internal fun EditorInlineImageCard(
     assetId: String,
     vault: VaultManager,
     ocrBusy: Boolean,
+    widthPercent: Int = 100,
+    wrapMode: String = "none",
+    fillContainerWidth: Boolean = false,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false,
     onPreview: () -> Unit,
     onOcr: () -> Unit,
     onRectify: () -> Unit,
     onRemove: () -> Unit,
+    onResizeChange: ((Int) -> Unit)? = null,
+    onWrapChange: ((String) -> Unit)? = null,
+    onMoveUp: (() -> Unit)? = null,
+    onMoveDown: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
+    var cardWidthPx by remember { mutableFloatStateOf(0f) }
+    var draggingResize by remember { mutableStateOf(false) }
+    var dragAccumPx by remember { mutableFloatStateOf(0f) }
+    var dragStartPct by remember { mutableStateOf(widthPercent) }
+    val latestWidthPct by rememberUpdatedState(widthPercent)
+    val latestOnResize by rememberUpdatedState(onResizeChange)
 
     LaunchedEffect(assetId) {
         bitmap = withContext(Dispatchers.IO) {
@@ -1162,109 +1235,308 @@ internal fun EditorInlineImageCard(
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgInset,
-        border = BorderStroke(1.dp, colors.borderSubtle),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onPreview),
+    val effFraction = if (fillContainerWidth) 1f else (widthPercent.coerceIn(25, 100) / 100f)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(effFraction),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
+        Surface(
+            shape = RoundedCornerShape(RunNoteRadii.card),
+            color = colors.bgInset,
+            border = BorderStroke(if (draggingResize) 1.5.dp else 1.dp, if (draggingResize) colors.accent else colors.borderSubtle),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 128.dp, max = 320.dp),
+                .onSizeChanged { cardWidthPx = it.width.toFloat() }
+                .clip(RoundedCornerShape(RunNoteRadii.card))
+                .clickable(onClick = onPreview),
         ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.Center),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(128.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
-                }
-            }
-
-            IconButton(
-                onClick = onRemove,
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(colors.bgSurface.copy(alpha = 0.88f)),
+                    .fillMaxWidth()
+                    .heightIn(min = 104.dp, max = 320.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "移除图片",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(15.dp),
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    color = colors.bgSurface.copy(alpha = 0.92f),
-                    border = BorderStroke(1.dp, colors.borderSubtle),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(RunNoteRadii.pill))
-                        .clickable(enabled = !ocrBusy, onClick = onOcr),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap!!,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.Center),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DocumentScanner,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(13.dp),
-                        )
+                        Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                    }
+                }
+
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(colors.bgSurface.copy(alpha = 0.88f)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "移除图片",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+
+                if (draggingResize) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.bgSurface.copy(alpha = 0.92f),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
                         Text(
-                            text = if (ocrBusy) "识别中" else "识图",
+                            text = "${widthPercent}%",
                             style = MaterialTheme.typography.labelSmall,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            softWrap = false,
+                            color = colors.accent,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 }
 
+                if (onResizeChange != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.accent.copy(alpha = 0.9f))
+                            .pointerInput(wrapMode) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        draggingResize = true
+                                        dragAccumPx = 0f
+                                        dragStartPct = latestWidthPct
+                                    },
+                                    onDragEnd = { draggingResize = false },
+                                    onDragCancel = { draggingResize = false },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        val dir = if (wrapMode == "right") -1f else 1f
+                                        dragAccumPx += dragAmount * dir
+                                        val fullRef = if (cardWidthPx > 40f) {
+                                            cardWidthPx / (dragStartPct.coerceAtLeast(25) / 100f)
+                                        } else {
+                                            800f
+                                        }
+                                        val deltaPct = ((dragAccumPx / fullRef) * 100f).toInt()
+                                        val nextPct = (dragStartPct + deltaPct).coerceIn(25, 100)
+                                        latestOnResize?.invoke(nextPct)
+                                    },
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("↔", color = colors.onAccent, fontSize = androidx.compose.ui.unit.TextUnit.Unspecified, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (onWrapChange != null) {
+                listOf("none" to "不环绕", "left" to "左环绕", "right" to "右环绕").forEach { (key, lbl) ->
+                    val active = wrapMode == key
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = if (active) colors.accentSoft else colors.bgSurface,
+                        border = BorderStroke(1.dp, if (active) colors.accent else colors.borderSubtle),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(RunNoteRadii.pill))
+                            .clickable { onWrapChange(key) },
+                    ) {
+                        Text(
+                            text = lbl,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) colors.accent else colors.textSecondary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            if (onMoveUp != null && canMoveUp) {
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.pill),
-                    color = colors.bgSurface.copy(alpha = 0.92f),
+                    color = colors.bgSurface,
                     border = BorderStroke(1.dp, colors.borderSubtle),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(RunNoteRadii.pill))
-                        .clickable(enabled = !ocrBusy, onClick = onRectify),
+                    modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(onClick = onMoveUp),
                 ) {
-                    Text(
-                        text = "区域矫正",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
+                    Text("上移", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                }
+            }
+            if (onMoveDown != null && canMoveDown) {
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(onClick = onMoveDown),
+                ) {
+                    Text("下移", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                color = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(enabled = !ocrBusy, onClick = onOcr),
+            ) {
+                Text(
+                    text = if (ocrBusy) "识别中" else "识图",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                color = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(enabled = !ocrBusy, onClick = onRectify),
+            ) {
+                Text(
+                    text = "区域矫正",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InteractiveTableEditorDialog(
+    initialRows: List<List<String>> = listOf(listOf("列 1", "列 2", "列 3"), listOf("", "", ""), listOf("", "", "")),
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var colCount by remember { mutableStateOf(initialRows.firstOrNull()?.size?.coerceIn(1, 8) ?: 3) }
+    var grid by remember {
+        mutableStateOf(
+            initialRows.ifEmpty { listOf(List(colCount) { "列 ${it + 1}" }, List(colCount) { "" }) }
+                .map { row -> List(colCount) { c -> row.getOrElse(c) { "" } } }
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(RunNoteRadii.modal),
+            color = colors.bgSurface,
+            border = BorderStroke(1.dp, colors.borderSubtle),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("表格", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = {
+                            grid = grid + listOf(List(colCount) { "" })
+                        }) { Text("+行", color = colors.accent) }
+                        TextButton(
+                            enabled = grid.size > 2,
+                            onClick = { if (grid.size > 2) grid = grid.dropLast(1) },
+                        ) { Text("−行", color = colors.textSecondary) }
+                        TextButton(
+                            enabled = colCount < 8,
+                            onClick = {
+                                val nextCols = colCount + 1
+                                colCount = nextCols
+                                grid = grid.mapIndexed { r, row -> row + (if (r == 0) "列 $nextCols" else "") }
+                            },
+                        ) { Text("+列", color = colors.accent) }
+                        TextButton(
+                            enabled = colCount > 1,
+                            onClick = {
+                                if (colCount > 1) {
+                                    colCount -= 1
+                                    grid = grid.map { it.dropLast(1) }
+                                }
+                            },
+                        ) { Text("−列", color = colors.textSecondary) }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    grid.forEachIndexed { rIdx, row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEachIndexed { cIdx, cellVal ->
+                                OutlinedTextField(
+                                    value = cellVal,
+                                    onValueChange = { next ->
+                                        grid = grid.mapIndexed { rr, rList ->
+                                            if (rr != rIdx) rList else rList.mapIndexed { cc, v -> if (cc == cIdx) next else v }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    placeholder = { Text(if (rIdx == 0) "表头" else "", color = colors.textMuted) },
+                                    modifier = Modifier.width(108.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("取消", color = colors.textSecondary) }
+                    Button(
+                        onClick = {
+                            val esc = { s: String -> s.replace("\n", " ").trim().replace("|", "\\|") }
+                            val hdr = "| " + grid.first().joinToString(" | ") { esc(it) } + " |"
+                            val sep = "| " + List(colCount) { "---" }.joinToString(" | ") + " |"
+                            val body = grid.drop(1).map { r -> "| " + r.joinToString(" | ") { esc(it) } + " |" }
+                            onConfirm((listOf(hdr, sep) + body).joinToString("\n"))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                    ) {
+                        Text("确认")
+                    }
                 }
             }
         }
