@@ -693,6 +693,46 @@ internal fun parseGfmTableCells(line: String): List<String>? {
     return cells
 }
 
+fun parseImageAltMeta(rawAlt: String): Triple<String, Int, String> {
+    val s = rawAlt.trim()
+    val pipeIdx = s.lastIndexOf('|')
+    if (pipeIdx < 0) return Triple(s.ifBlank { "图片" }, 100, "none")
+    val base = s.substring(0, pipeIdx).trim().ifBlank { "图片" }
+    val meta = s.substring(pipeIdx + 1)
+    var wVal: Int? = null
+    var wrapVal = "none"
+    var matched = false
+    for (part in meta.split(',')) {
+        val tok = part.trim().lowercase()
+        if (tok.startsWith("w=")) {
+            val n = tok.substring(2).toIntOrNull()
+            if (n != null) {
+                wVal = n.coerceIn(20, 100)
+                matched = true
+            }
+        } else if (tok.startsWith("wrap=")) {
+            val wr = tok.substring(5)
+            if (wr == "none" || wr == "left" || wr == "right") {
+                wrapVal = wr
+                matched = true
+            }
+        }
+    }
+    if (!matched) return Triple(s.ifBlank { "图片" }, 100, "none")
+    val effW = wVal ?: if (wrapVal == "left" || wrapVal == "right") 45 else 100
+    return Triple(base, effW, wrapVal)
+}
+
+fun formatImageAltMeta(baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none"): String {
+    val cleanBase = baseAlt.substringBefore('|').replace("]", "").trim().ifBlank { "图片" }
+    val w = widthPercent.coerceIn(20, 100)
+    val wr = if (wrapMode == "left" || wrapMode == "right") wrapMode else "none"
+    val parts = ArrayList<String>(2)
+    if (w != 100) parts.add("w=$w")
+    if (wr != "none") parts.add("wrap=$wr")
+    return if (parts.isEmpty()) cleanBase else "$cleanBase|${parts.joinToString(",")}"
+}
+
 fun markdownToHtml(mdText: String): String {
     val lines = mdText.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     val out = mutableListOf<String>()
@@ -835,10 +875,12 @@ fun markdownToHtml(mdText: String): String {
         val imgMatch = MD_ASSET_IMG_REGEX.matchEntire(stripped)
         if (imgMatch != null) {
             closeList()
-            val altEsc = escapeHtml(imgMatch.groupValues[1])
+            val (baseAlt, imgW, imgWrap) = parseImageAltMeta(imgMatch.groupValues[1])
+            val altEsc = escapeHtml(baseAlt)
             val aid = imgMatch.groupValues[2].lowercase()
+            val wrapAttr = if (imgWrap == "left" || imgWrap == "right") """ data-wrap="$imgWrap"""" else ""
             out.add(
-                """<figure class="rn-image-block" contenteditable="false" data-asset-id="$aid" data-width="100"><img data-asset-id="$aid" alt="$altEsc" /></figure>"""
+                """<figure class="rn-image-block" contenteditable="false" data-asset-id="$aid" data-width="$imgW"$wrapAttr><img data-asset-id="$aid" alt="$altEsc" /></figure>"""
             )
             idx++
             continue
@@ -963,8 +1005,19 @@ fun htmlToMarkdown(htmlText: String): String {
     s = Regex("<li[^>]*>(.*?)</li>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s) { m -> "\n- ${inlineHtmlToMd(m.groupValues[1])}" }
 
+    val figWidthRegex = Regex("""data-width=["'](\d+)["']""", RegexOption.IGNORE_CASE)
+    val figWrapRegex = Regex("""data-wrap=["'](none|left|right)["']""", RegexOption.IGNORE_CASE)
+    val figAltRegex = Regex("""<img[^>]*\balt=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
     s = Regex("""<figure[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*>.*?</figure>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        .replace(s, "\n![image](asset://$1)\n")
+        .replace(s) { m ->
+            val full = m.value
+            val aid = m.groupValues[1].lowercase()
+            val rawAlt = figAltRegex.find(full)?.groupValues?.get(1)?.let { unescapeHtml(it) } ?: "image"
+            val (_, parsedW, parsedWr) = parseImageAltMeta(rawAlt)
+            val w = figWidthRegex.find(full)?.groupValues?.get(1)?.toIntOrNull() ?: parsedW
+            val wr = figWrapRegex.find(full)?.groupValues?.get(1)?.lowercase() ?: parsedWr
+            "\n![${formatImageAltMeta("image", w, wr)}](asset://$aid)\n"
+        }
 
     s = Regex("""<img[^>]*data-asset-id=["']([a-f0-9]{64})["'][^>]*/?>""", RegexOption.IGNORE_CASE)
         .replace(s, "\n![image](asset://$1)\n")
@@ -1405,7 +1458,12 @@ private val INLINE_ASSET_MD_BLOCK_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za
 
 sealed interface NoteBodyBlock {
     data class Text(val text: String) : NoteBodyBlock
-    data class Image(val assetId: String, val alt: String = "图片") : NoteBodyBlock
+    data class Image(
+        val assetId: String,
+        val alt: String = "图片",
+        val widthPercent: Int = 100,
+        val wrapMode: String = "none",
+    ) : NoteBodyBlock
 }
 
 /**
@@ -1451,10 +1509,10 @@ fun parseNoteBodyBlocks(
         }
         out.add(NoteBodyBlock.Text(rawSlice))
 
-        val alt = m.groupValues[1].ifBlank { "图片" }
+        val (baseAlt, imgW, imgWrap) = parseImageAltMeta(m.groupValues[1])
         val aid = m.groupValues[2].trim().lowercase()
         referencedIds.add(aid)
-        out.add(NoteBodyBlock.Image(assetId = aid, alt = alt))
+        out.add(NoteBodyBlock.Image(assetId = aid, alt = baseAlt, widthPercent = imgW, wrapMode = imgWrap))
         cursor = m.range.last + 1
     }
 
@@ -1491,8 +1549,8 @@ fun serializeNoteBodyBlocks(blocks: List<NoteBodyBlock>): String {
             is NoteBodyBlock.Image -> {
                 val cleanAid = b.assetId.trim().lowercase()
                 if (cleanAid.isNotEmpty()) {
-                    val alt = b.alt.ifBlank { "图片" }
-                    parts.add("![$alt](asset://$cleanAid)")
+                    val formattedAlt = formatImageAltMeta(b.alt, b.widthPercent, b.wrapMode)
+                    parts.add("![$formattedAlt](asset://$cleanAid)")
                 }
             }
         }
@@ -1511,4 +1569,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-

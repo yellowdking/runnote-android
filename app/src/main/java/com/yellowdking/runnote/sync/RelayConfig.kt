@@ -10,6 +10,7 @@ import com.yellowdking.synctool.envelope.TlsMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
@@ -18,6 +19,7 @@ import kotlinx.coroutines.withContext
 
 enum class RelayMode {
     BUILTIN,
+    BUILTIN_CN,
     CUSTOM,
 }
 
@@ -66,12 +68,22 @@ object RelayConfig {
     private const val URI_TRIM_CHARS = " \t\r\n'\"`<>.,;)]}"
     private const val PAIR_TRIM_CHARS = " \t\r\n'\"`<> "
 
-    /**
-     * Unseals the built-in official relay URI strictly in memory.
-     * Returns an empty string if unsealing or validation fails.
-     */
-    fun unsealBuiltinRelayUri(): String {
-        val sealedHex = BUILTIN_RELAY_SEALED_HEX.trim()
+    private val BUILTIN_CN_RELAY_DOMAIN: ByteArray =
+        "runnote:builtin-relay-cn:v1".toByteArray(StandardCharsets.UTF_8)
+
+    private const val BUILTIN_CN_RELAY_SEALED_HEX: String =
+        "a0b3d70855f8a936e8f3f5045d81f100c56d3110c9bb284749f5e7d70e6d67a8" +
+            "17689f017a429b8d3ffe94b04beb9d8aade48ab1208b831186d0c32ead4a5f36" +
+            "befa298100922ba79ede42f3caa6521eb74486b12d0cc91a659efabedd2bd317" +
+            "44e1ce81275be6d38de4a68cde30fee5701f71e6001004e34777dc83f02f3277" +
+            "664f48f6ea7a87d003fb55c60e6f54da86314e1040153e6a91e26d9a95ae7b8c" +
+            "c1224b3ce412aa472f3afe89"
+
+    private const val CN_RELAY_PASS_SHA256: String =
+        "3653351a69ff17d6cc59561cc83999e5e727b8d65a900def8baf079d3a64328a"
+
+    private fun unsealRelayWithDomain(sealedHexRaw: String, domain: ByteArray): String {
+        val sealedHex = sealedHexRaw.trim()
         if (sealedHex.isEmpty() || sealedHex.length % 2 != 0) return ""
         return try {
             val raw = hexToBytes(sealedHex)
@@ -88,7 +100,7 @@ object RelayConfig {
             val ctrBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
             while (offset < raw.size) {
                 mac.reset()
-                mac.update(BUILTIN_RELAY_DOMAIN)
+                mac.update(domain)
                 ctrBuf.clear()
                 ctrBuf.putInt(ctr)
                 mac.update(ctrBuf.array())
@@ -106,6 +118,29 @@ object RelayConfig {
             if (!uri.lowercase().startsWith("synctool://relay")) "" else uri
         } catch (_: Exception) {
             ""
+        }
+    }
+
+    /**
+     * Unseals the built-in official relay URI strictly in memory.
+     * Returns an empty string if unsealing or validation fails.
+     */
+    fun unsealBuiltinRelayUri(): String =
+        unsealRelayWithDomain(BUILTIN_RELAY_SEALED_HEX, BUILTIN_RELAY_DOMAIN)
+
+    fun unsealCnBuiltinRelayUri(): String =
+        unsealRelayWithDomain(BUILTIN_CN_RELAY_SEALED_HEX, BUILTIN_CN_RELAY_DOMAIN)
+
+    fun verifyCnRelayPasscode(passcode: String?): Boolean {
+        val cand = passcode?.trim().orEmpty()
+        if (cand.isEmpty()) return false
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("runnote:cn-relay:$cand".toByteArray(StandardCharsets.UTF_8))
+            val expected = hexToBytes(CN_RELAY_PASS_SHA256)
+            MessageDigest.isEqual(digest, expected)
+        } catch (_: Exception) {
+            false
         }
     }
 
