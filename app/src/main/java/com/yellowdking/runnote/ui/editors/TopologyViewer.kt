@@ -727,7 +727,7 @@ fun TopologyViewer(
 
         val gwDev = selected.firstOrNull { it.isGateway } ?: selected.first()
         val gwExistingIdx = nodes.indexOfFirst { it.ip == gwDev.ip }
-        val gwDisplayName = gwDev.hostname.takeIf { it.isNotBlank() && dev.name.startsWith("设备 ") } ?: gwDev.name
+        val gwDisplayName = gwDev.hostname.takeIf { it.isNotBlank() && gwDev.name.startsWith("设备 ") } ?: gwDev.name
         val gwNotes = buildScannedNotes(gwDev)
         var gwNodeId: String
         if (gwExistingIdx >= 0) {
