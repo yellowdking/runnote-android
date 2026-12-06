@@ -315,7 +315,8 @@ class VaultManager internal constructor(
 
         config = if (configFile.isFile) {
             try {
-                VaultCrypto.decryptJson<AppConfig>(configFile.readBytes(), unwrapped, VaultCrypto.KIND_CONFIG, "config")
+                val loaded = VaultCrypto.decryptJson<AppConfig>(configFile.readBytes(), unwrapped, VaultCrypto.KIND_CONFIG, "config")
+                loaded.copy(ocr = loaded.ocr.copy(mode = normalizeOcrMode(loaded.ocr.mode)))
             } catch (_: VaultCorruptionException) {
                 runCatching {
                     val corruptBak = File(dataDir, "${configFile.name}.corrupt.${System.currentTimeMillis()}")
@@ -534,7 +535,8 @@ class VaultManager internal constructor(
 
     fun saveConfig(update: (AppConfig) -> AppConfig): AppConfig = lock.withLock {
         requireUnlocked()
-        config = update(config)
+        val updated = update(config)
+        config = updated.copy(ocr = updated.ocr.copy(mode = normalizeOcrMode(updated.ocr.mode)))
         persistConfig()
         config
     }
@@ -546,8 +548,8 @@ class VaultManager internal constructor(
         mode: String = "builtin",
     ): OcrConfig = lock.withLock {
         requireUnlocked()
-        val cleanMode = if (mode.trim().lowercase() == "custom") "custom" else "builtin"
-        val parsed = if (cleanMode == "builtin") {
+        val cleanMode = normalizeOcrMode(mode)
+        val parsed = if (cleanMode != "custom") {
             try {
                 OcrClient.parseOcrEndpoint(host, port)
             } catch (_: IllegalArgumentException) {
