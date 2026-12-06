@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.sync
 
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.data.IncomingMergeResult
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.RunNoteJson
@@ -247,7 +248,11 @@ object ParcelCodec {
         } else {
             note.content
         }
-        return note.copy(schemaVersion = 2, content = normContent)
+        return note.copy(
+            schemaVersion = 2,
+            content = normContent,
+            noteLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock),
+        )
     }
 
     private const val EAGER_INLINE_BLOB_CAP_BYTES = 256 * 1024
@@ -259,7 +264,8 @@ object ParcelCodec {
         knownAssetIds: Set<String> = emptySet(),
     ): EncodedNoteParcel {
         val note = vault.getNote(noteId)
-        val ocrText = runCatching { vault.getNoteOcrText(noteId) }.getOrDefault("")
+        val isLocked = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null
+        val ocrText = if (isLocked) "" else runCatching { vault.getNoteOcrText(noteId) }.getOrDefault("")
         return encodeNoteParcel(
             note = note,
             ocrText = ocrText,
@@ -352,6 +358,7 @@ object ParcelCodec {
         val contentHash = computeNoteContentHash(exportNote)
         val rev = note.syncMeta.rev.coerceAtLeast(1)
 
+        val isLocked = NotePrivacyLockEngine.normalizeNoteLock(exportNote.noteLock) != null
         val inlineMeta = NoteParcelInlineMeta(
             schemaVersion = 2,
             format = 2,
@@ -371,7 +378,7 @@ object ParcelCodec {
             allAssetIds = allValidAssetIds,
             reusedAssetIds = reusedList,
             incremental = reusedList.isNotEmpty(),
-            ocrText = ocrText.take(4000),
+            ocrText = if (isLocked) "" else ocrText.take(4000),
             ocrAssetIds = note.syncMeta.ocrAssetIds,
         )
 
