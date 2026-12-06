@@ -1169,5 +1169,46 @@ class LtsStabilityTest {
         val (ocrHost, ocrPort) = cnOcr.effectiveEndpoint()
         assertTrue(ocrHost.isNotBlank())
         assertEquals(OcrClient.BUILTIN_OCR_PORT, ocrPort)
+
+        // v3.4.4 Voice & Translation default-disabled ("builtin") & "builtin_cn" unlock
+        val mockSrv = MockWebServer()
+        mockSrv.start()
+        try {
+            val defaultVoice = VoiceConfig(host = mockSrv.hostName, port = mockSrv.port, mode = "builtin")
+            assertFalse(defaultVoice.configured)
+            assertEquals("" to DEFAULT_VOICE_PORT, defaultVoice.effectiveEndpoint())
+            val voicePing = VoiceClient.ping(defaultVoice)
+            assertFalse(voicePing.ok)
+            assertEquals("连接失败", voicePing.error)
+            val voiceAsr = VoiceClient.transcribeBytes(byteArrayOf(1, 2, 3, 4), "audio/mp4", defaultVoice)
+            assertFalse(voiceAsr.ok)
+            assertEquals("连接失败", voiceAsr.error)
+            val voiceTr = VoiceClient.translateText("测试文本", "en", "auto", defaultVoice)
+            assertFalse(voiceTr.ok)
+            assertEquals("连接失败", voiceTr.error)
+            assertEquals(0, mockSrv.requestCount)
+        } finally {
+            mockSrv.shutdown()
+        }
+
+        assertTrue(VoiceClient.hasBuiltinVoice())
+        val cnVoice = VoiceConfig(mode = "builtin_cn")
+        assertTrue(cnVoice.configured)
+        val (voiceHost, voicePort) = cnVoice.effectiveEndpoint()
+        assertTrue(voiceHost.isNotBlank())
+        assertEquals(VoiceClient.BUILTIN_VOICE_PORT, voicePort)
+        assertEquals(VoiceClient.unsealBuiltinEndpoint(), cnVoice.effectiveEndpoint())
+
+        val vDir = tmpDir.newFolder("vault_v344_voice")
+        val vm = VaultManager(vDir, kdfIterations = 1_000)
+        vm.initVault("local")
+        assertEquals("builtin", vm.getConfig().voice.mode)
+        assertFalse(vm.getConfig().voice.configured)
+        val savedVoiceCn = vm.saveVoiceConfig("192.168.1.99", 18630, mode = "builtin_cn")
+        assertEquals("builtin_cn", savedVoiceCn.mode)
+        assertTrue(savedVoiceCn.configured)
+        val savedVoiceDef = vm.saveVoiceConfig("", 18630, mode = "builtin")
+        assertEquals("builtin", savedVoiceDef.mode)
+        assertFalse(savedVoiceDef.configured)
     }
 }
