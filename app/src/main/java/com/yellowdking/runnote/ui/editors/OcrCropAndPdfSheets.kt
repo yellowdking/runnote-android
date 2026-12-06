@@ -100,6 +100,7 @@ import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.PdfPreviewSession
 import com.yellowdking.runnote.data.PdfZonesConfig
 import com.yellowdking.runnote.data.Point2D
+import com.yellowdking.runnote.ui.theme.LocalWindowSecure
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import kotlinx.coroutines.CoroutineScope
@@ -124,9 +125,13 @@ private val ZONE_FOOTER_COLOR = Color(0xFFC88A52)
 @Composable
 internal fun ConfigureEdgeToEdgeDialogWindow() {
     val view = LocalView.current
+    val windowSecure = LocalWindowSecure.current
     SideEffect {
         val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (windowSecure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
@@ -1015,8 +1020,10 @@ private fun PdfZoneOcrOverlayContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .windowInsetsPadding(
-                                WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
                             )
+                            .bottomEditorSafePadding()
+                            .systemGestureExclusion()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
