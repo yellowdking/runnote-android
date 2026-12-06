@@ -156,14 +156,34 @@ object NoteBlockRegistry {
                 if (docs.isEmpty()) {
                     InlineBlockExtractResult()
                 } else {
-                    val terms = ArrayList<String>(docs.size * 2)
+                    val terms = ArrayList<String>(docs.size * 3)
+                    var allPdf = true
                     for (doc in docs) {
                         if (doc.fileName.isNotBlank()) terms.add(doc.fileName)
                         if (doc.summary.isNotBlank()) terms.add(doc.summary)
+                        if (doc.isPdf) {
+                            terms.add("PDF")
+                            if (doc.pageCount > 0) {
+                                terms.add("${doc.pageCount}页")
+                            }
+                        } else {
+                            allPdf = false
+                        }
+                    }
+                    val fallback = if (allPdf) {
+                        if (docs.size == 1) {
+                            val d = docs[0]
+                            val pageTag = if (d.pageCount > 0) " · ${d.pageCount}页" else ""
+                            "[PDF$pageTag] ${d.fileName}".trim()
+                        } else {
+                            "[PDF · ${docs.size}]"
+                        }
+                    } else {
+                        "[文档 · ${docs.size}]"
                     }
                     InlineBlockExtractResult(
                         searchTerms = terms,
-                        fallbackExcerpt = "[文档 · ${docs.size}]",
+                        fallbackExcerpt = fallback,
                     )
                 }
             },
