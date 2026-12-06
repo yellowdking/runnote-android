@@ -139,8 +139,11 @@ import com.yellowdking.runnote.data.stripLegacyDiagramFooterMarkdown
 import com.yellowdking.runnote.data.utcNowIso
 import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.ui.components.PillToggleGroup
+import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -266,12 +269,15 @@ fun TextNoteEditor(
     backgroundScope: CoroutineScope? = null,
 ) {
     val colors = RunNoteTheme.colors
+    val host = LocalEditorChromeHost.current
+    val notifyUserActivity = LocalNotifyUserActivity.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val bgScope = backgroundScope ?: scope
     val snackbarHostState = remember { SnackbarHostState() }
+    var isEditorDisposed by remember(note.id) { mutableStateOf(false) }
 
     val initialBody = remember(note.id) {
         val md = note.content["markdown"]?.jsonPrimitive?.contentOrNull
@@ -385,7 +391,9 @@ fun TextNoteEditor(
             pending.title != title ||
             pending.body != serializedMarkdown ||
             pending.embeds != embeds ||
-            pending.diagrams != linkedDiagrams
+            pending.diagrams != linkedDiagrams ||
+            pending.voiceClips != voiceClips ||
+            pending.docAttachments != docAttachments
         ) {
             pushUndoEntry(pending)
         }
@@ -547,7 +555,9 @@ fun TextNoteEditor(
         }
     }
 
-    DisposableEffect(lifecycleOwner, note.id) {
+    DisposableEffect(lifecycleOwner, note.id, host.flushRegistry) {
+        isEditorDisposed = false
+        val unregisterFlush = host.flushRegistry.registerFlush { flushPendingIfDirty() }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 flushPendingIfDirty()
@@ -555,12 +565,15 @@ fun TextNoteEditor(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            unregisterFlush()
             lifecycleOwner.lifecycle.removeObserver(observer)
             flushPendingIfDirty()
+            isEditorDisposed = true
         }
     }
 
     BackHandler {
+        host.flushRegistry.finalizeActiveRecordings()
         flushPendingIfDirty()
         onBack()
     }
@@ -584,6 +597,7 @@ fun TextNoteEditor(
         val prevMd = serializedMarkdown
         val prevSel = currentSeg.field.selection
         val updatedList = editSegments.toMutableList()
+        notifyUserActivity()
 
         if (nextField.composition == null && MD_INLINE_IMAGE_REGEX.containsMatchIn(nextField.text)) {
             val expanded = parseNoteBodyBlocks(nextField.text)
@@ -1214,6 +1228,7 @@ fun TextNoteEditor(
                 gifRes.onSuccess { gifBytes ->
                     insertImageBytesAndAutoIndex(gifBytes, "image/gif", notifyMessage = "已插入动图")
                 }.onFailure { err ->
+                    if (err is CancellationException) throw err
                     saveStatus = if (hasDirtyChanges) "未保存" else "已保存"
                     snackbarHostState.showSnackbar(err.message ?: "动图转换失败")
                 }
@@ -1393,10 +1408,12 @@ fun TextNoteEditor(
                 notebooks = notebooks,
                 saveStatusText = saveStatus,
                 onBack = {
+                    host.flushRegistry.finalizeActiveRecordings()
                     flushPendingIfDirty()
                     onBack()
                 },
                 onShare = {
+                    host.flushRegistry.finalizeActiveRecordings()
                     flushPendingIfDirty()
                     onShare()
                 },
@@ -1404,7 +1421,10 @@ fun TextNoteEditor(
                     commitSave(base = updatedMeta)
                 },
                 onDeleteNote = onDeleteNote,
-                onFlushPending = { flushPendingIfDirty() },
+                onFlushPending = {
+                    host.flushRegistry.finalizeActiveRecordings()
+                    flushPendingIfDirty()
+                },
             )
         },
         bottomBar = {
@@ -1740,6 +1760,7 @@ fun TextNoteEditor(
                     value = title,
                     onValueChange = { next ->
                         if (next != title) {
+                            notifyUserActivity()
                             recordTypingUndo(
                                 prevTitle = title,
                                 prevBody = serializedMarkdown,
@@ -1771,7 +1792,16 @@ fun TextNoteEditor(
                 PillToggleGroup(
                     options = listOf("edit" to "编辑", "preview" to "预览"),
                     selectedKey = editorMode,
-                    onSelect = { editorMode = it },
+                    onSelect = { nextMode ->
+                        if (nextMode != editorMode) {
+                            if (editorMode == "edit") {
+                                autoRecordClipId = null
+                                host.flushRegistry.finalizeActiveRecordings()
+                                flushPendingIfDirty()
+                            }
+                            editorMode = nextMode
+                        }
+                    },
                     modifier = Modifier.width(120.dp),
                 )
             }
@@ -1787,7 +1817,7 @@ fun TextNoteEditor(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (editorMode == "edit") {
-                    val hasAnyImageSeg = editSegments.any { it is EditableNoteSegment.Image }
+                    val hasAnyMediaSeg = editSegments.any { it !is EditableNoteSegment.Text }
                     val allTextEmpty = editSegments.all { it !is EditableNoteSegment.Text || it.field.text.isEmpty() }
 
                     var segIdx = 0
@@ -1889,7 +1919,7 @@ fun TextNoteEditor(
                                         }
                                     }
                                     val minFieldHeight = when {
-                                        !hasAnyImageSeg -> 320.dp
+                                        !hasAnyMediaSeg -> 320.dp
                                         isLastSeg -> 180.dp
                                         else -> 26.dp
                                     }
@@ -1909,7 +1939,7 @@ fun TextNoteEditor(
                                         decorationBox = { inner ->
                                             if (seg.field.text.isEmpty() && isLastSeg && allTextEmpty) {
                                                 Text(
-                                                    text = if (hasAnyImageSeg) "输入内容…" else "开始记录…",
+                                                    text = if (hasAnyMediaSeg) "输入内容…" else "开始记录…",
                                                     style = MaterialTheme.typography.bodyLarge,
                                                     color = colors.textMuted,
                                                 )
@@ -1963,12 +1993,24 @@ fun TextNoteEditor(
                                         autoStartRecord = (autoRecordClipId == seg.voiceId),
                                         onRemoveClip = { removeVoiceSegmentAt(curIdx) },
                                         onUpdateClip = { updatedClip, immediate ->
+                                            notifyUserActivity()
                                             if (autoRecordClipId == seg.voiceId) autoRecordClipId = null
-                                            val nextClips = voiceClips.filterNot { it.id == seg.voiceId } + updatedClip.copy(id = seg.voiceId)
+                                            if (immediate && !isEditorDisposed) {
+                                                pushUndo()
+                                            }
+                                            val nextClips = latestVoiceClips.filterNot { it.id == seg.voiceId } + updatedClip.copy(id = seg.voiceId)
                                             voiceClips = nextClips
                                             bodyRevision++
                                             if (immediate) {
-                                                commitSave(newVoiceClips = nextClips)
+                                                commitSave(
+                                                    newTitle = latestTitle,
+                                                    newBody = latestBody,
+                                                    newEmbeds = latestEmbeds,
+                                                    newDiagrams = latestDiagrams,
+                                                    newVoiceClips = nextClips,
+                                                    newDocAttachments = latestDocAttachments,
+                                                    base = latestMeta,
+                                                )
                                             } else {
                                                 hasDirtyChanges = true
                                                 saveStatus = "未保存"
@@ -1989,6 +2031,8 @@ fun TextNoteEditor(
                                                 if (autoOpenDocId == seg.docId) autoOpenDocId = null
                                             },
                                             onUpdateDoc = { updated ->
+                                                notifyUserActivity()
+                                                pushUndo()
                                                 val nextDocs = docAttachments.filterNot { it.id == seg.docId } + updated.copy(id = seg.docId)
                                                 docAttachments = nextDocs
                                                 bodyRevision++
@@ -2041,6 +2085,8 @@ fun TextNoteEditor(
                         voiceClips = voiceClips,
                         docAttachments = docAttachments,
                         onUpdateDoc = { updated ->
+                            notifyUserActivity()
+                            pushUndo()
                             val nextDocs = docAttachments.filterNot { it.id == updated.id } + updated
                             docAttachments = nextDocs
                             bodyRevision++
@@ -2101,6 +2147,7 @@ fun TextNoteEditor(
             containerColor = colors.bgSurface,
             shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
         ) {
+            SyncDialogWindowSecureFlag()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
