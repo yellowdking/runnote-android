@@ -95,7 +95,10 @@ data class SyncPeerInfo(
     val peerLastHash: String = "",
     val lastSyncedAt: String = "",
     val autoPush: Boolean = false,
+    val syncedAssetIds: List<String> = emptyList(),
 )
+
+typealias PeerSyncRecord = SyncPeerInfo
 
 @Serializable
 data class SyncMeta(
@@ -169,6 +172,8 @@ data class SearchResult(
     val matchSource: String = "content",
 )
 
+typealias SearchResultItem = SearchResult
+
 @Serializable
 data class NoteVersionSummary(
     val versionId: String,
@@ -217,6 +222,13 @@ data class IncomingMergeResult(
 data class RestoreResult(
     val status: VaultStatus,
     val needsUnlock: Boolean,
+)
+
+@Serializable
+data class LocalSnapshotInfo(
+    val id: String,
+    val createdAt: String,
+    val sizeBytes: Long,
 )
 
 // ---- Typed content helpers for mobile editors ----
@@ -380,9 +392,14 @@ fun normalizeSyncMeta(raw: SyncMeta?, note: Note): SyncMeta {
     val cleanPeers = LinkedHashMap<String, SyncPeerInfo>()
     for ((pid, pinfo) in src.peers) {
         if (pid.isBlank()) continue
+        val cleanSyncedAssets = pinfo.syncedAssetIds
+            .map { it.trim().lowercase() }
+            .filter { ASSET_ID_REGEX.matches(it) }
+            .distinct()
         cleanPeers[pid] = pinfo.copy(
             label = pinfo.label.ifBlank { "已配对设备" },
             lastSyncedRev = pinfo.lastSyncedRev.coerceAtLeast(0),
+            syncedAssetIds = cleanSyncedAssets,
         )
     }
     val dedupAssets = src.ocrAssetIds
@@ -1750,4 +1767,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-
