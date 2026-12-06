@@ -23,6 +23,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -790,7 +791,7 @@ class LtsStabilityTest {
         val wordStream = ByteArray(4608)
         fun putU16(buf: ByteArray, off: Int, v: Int) {
             buf[off] = (v and 0xFF).toByte()
-            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8 and 0xFF)).toByte()
         }
         fun putI32(buf: ByteArray, off: Int, v: Int) {
             buf[off] = (v and 0xFF).toByte()
@@ -922,5 +923,229 @@ class LtsStabilityTest {
         assertTrue(parsedRtf.editable)
         assertTrue("中文测试" in parsedRtf.editableText)
         assertTrue("SimSun" !in parsedRtf.editableText)
+    }
+
+    @Test
+    fun v342VaultZeroCopyAndExceptionInvariants() {
+        val dek = VaultCrypto.generateDek()
+        val smallPlain = "hello-zero-copy".toByteArray(Charsets.UTF_8)
+        val smallBlob = VaultCrypto.encryptEnvelope(smallPlain, dek, kind = VaultCrypto.KIND_CONFIG, fileId = "meta-1", compress = false)
+        assertEquals(0, smallBlob[6].toInt() and VaultCrypto.FLAG_COMPRESSED)
+        assertArrayEquals(smallPlain, VaultCrypto.decryptEnvelope(smallBlob, dek, expectedKind = VaultCrypto.KIND_CONFIG, fileId = "meta-1"))
+
+        val largePlain = ("重复段落压缩验证-0123456789\n".repeat(80)).toByteArray(Charsets.UTF_8)
+        val largeBlob = VaultCrypto.encryptEnvelope(largePlain, dek, kind = VaultCrypto.KIND_NOTE, fileId = "note-zc-1", compress = true)
+        assertTrue((largeBlob[6].toInt() and VaultCrypto.FLAG_COMPRESSED) != 0)
+        assertArrayEquals(largePlain, VaultCrypto.decryptEnvelope(largeBlob, dek, expectedKind = VaultCrypto.KIND_NOTE, fileId = "note-zc-1"))
+
+        // Pre-Cipher header validation & AAD/tag tamper -> VaultCorruptionException
+        try {
+            VaultCrypto.decryptEnvelope(ByteArray(20), dek, expectedKind = VaultCrypto.KIND_NOTE, fileId = "note-zc-1")
+            fail("Expected VaultCorruptionException on truncated envelope")
+        } catch (_: VaultCorruptionException) {
+        }
+
+        try {
+            VaultCrypto.decryptEnvelope(largeBlob, dek, expectedKind = VaultCrypto.KIND_ASSET, fileId = "note-zc-1")
+            fail("Expected VaultCorruptionException on kind mismatch")
+        } catch (_: VaultCorruptionException) {
+        }
+
+        try {
+            VaultCrypto.decryptEnvelope(largeBlob, dek, expectedKind = VaultCrypto.KIND_NOTE, fileId = "wrong-id")
+            fail("Expected VaultCorruptionException on AAD mismatch")
+        } catch (_: VaultCorruptionException) {
+        }
+
+        val tamperedTag = largeBlob.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 0x55).toByte() }
+        try {
+            VaultCrypto.decryptEnvelope(tamperedTag, dek, expectedKind = VaultCrypto.KIND_NOTE, fileId = "note-zc-1")
+            fail("Expected VaultCorruptionException on tampered GCM tag")
+        } catch (_: VaultCorruptionException) {
+        }
+
+        // unwrapDek preserves VaultAuthException on wrong KEK vs VaultCorruptionException on malformed blob
+        val kekA = VaultCrypto.generateDek()
+        val kekB = VaultCrypto.generateDek()
+        val wrapped = VaultCrypto.wrapDek(dek, kekA, vaultId = "vault-1", authMode = "password")
+        assertArrayEquals(dek, VaultCrypto.unwrapDek(wrapped, kekA, vaultId = "vault-1", authMode = "password"))
+        try {
+            VaultCrypto.unwrapDek(wrapped, kekB, vaultId = "vault-1", authMode = "password")
+            fail("Expected VaultAuthException on wrong KEK")
+        } catch (_: VaultAuthException) {
+        }
+        try {
+            VaultCrypto.unwrapDek(WrappedDek(nonce = "not-valid-base64!!!", ciphertext = "bad"), kekA, vaultId = "vault-1", authMode = "password")
+            fail("Expected VaultCorruptionException on malformed wrapped DEK")
+        } catch (_: VaultCorruptionException) {
+        }
+    }
+
+    @Test
+    fun v342SyncStateQuarantineAndOrphanAssetGraceWindow() {
+        val dir = tmpDir.newFolder("vault_v342_gc")
+        val vm = VaultManager(dir)
+        vm.initVault("password", "pass1234")
+
+        // Quarantine corrupted sync_state.enc on loadSyncState()
+        val syncFile = File(dir, "sync_state.enc")
+        syncFile.writeBytes("corrupted-envelope-bytes".toByteArray(Charsets.UTF_8))
+        assertNull(vm.loadSyncState())
+        assertFalse(syncFile.exists())
+        val quarantined = dir.listFiles()?.filter { it.name.startsWith("sync_state.enc.corrupt.") }.orEmpty()
+        assertEquals(1, quarantined.size)
+
+        // Fresh uncommitted orphan asset is protected within 300s grace window, pruned with 0ms default
+        val (uncommittedId, savedMime) = vm.saveAsset(byteArrayOf(1, 2, 3, 4, 5), "image/png")
+        assertEquals("image/png", savedMime)
+        val uncommittedFile = File(File(dir, "assets"), "$uncommittedId.rna")
+        assertTrue(uncommittedFile.isFile)
+        val nowMs = uncommittedFile.lastModified()
+        assertEquals(0, vm.pruneOrphanAssets(uncommittedGraceMs = 300_000L, nowMs = nowMs + 10_000L))
+        assertTrue(uncommittedFile.isFile)
+
+        // Committed asset on a permanently deleted note is evicted immediately even with 300s grace active
+        val (committedId, _) = vm.saveAsset(byteArrayOf(9, 8, 7, 6), "image/jpeg")
+        val committedFile = File(File(dir, "assets"), "$committedId.rna")
+        val createdNote = vm.createNote(
+            type = "text",
+            title = "带图笔记",
+            content = buildJsonObject {
+                put("markdown", "![图片](asset://$committedId)")
+                put("html", "")
+            },
+        )
+        vm.deleteNote(createdNote.id, permanent = true)
+        assertFalse(committedFile.exists())
+        assertTrue(uncommittedFile.exists())
+
+        // Default pruneOrphanAssets() (uncommittedGraceMs = 0L) cleans remaining orphan immediately
+        assertEquals(1, vm.pruneOrphanAssets())
+        assertFalse(uncommittedFile.exists())
+    }
+
+    @Test
+    fun v342CodeAngleBracketMarkdownAndRichExport() {
+        val mdSource = buildString {
+            appendLine("# 泛型代码测试")
+            appendLine()
+            appendLine("行内泛型 `Map<String, List<Int>>` 与比较 `a < b && c > d` 保留。")
+            appendLine()
+            appendLine("```kotlin")
+            appendLine("fun parse(items: List<Pair<String, Int>>): Result<Boolean> {")
+            appendLine("    return if (items.size < 10 && items.size > 0) Result.success(true) else Result.success(false)")
+            appendLine("}")
+            appendLine("```")
+        }.trim()
+
+        val html = markdownToHtml(mdSource)
+        val roundTripped = htmlToMarkdown(html)
+        assertTrue("`Map<String, List<Int>>`" in roundTripped)
+        assertTrue("`a < b && c > d`" in roundTripped)
+        assertTrue("List<Pair<String, Int>>" in roundTripped)
+        assertTrue("Result<Boolean>" in roundTripped)
+        assertTrue("items.size < 10 && items.size > 0" in roundTripped)
+
+        val clip = VoiceClipData(
+            id = "vc-demo",
+            title = "架构评审录音",
+            durationMs = 65_000L,
+            summaryNote = "确认单次分配加密方案",
+            annotations = listOf(VoiceAnnotation(id = "a1", timestampMs = 12_000L, text = "重点核对边界")),
+            transcript = "这里是转写正文",
+            translation = VoiceTranslation(targetLang = "en", text = "Transcript body here"),
+        )
+        val docInline = DocAttachmentData(
+            id = "doc-inline",
+            assetId = "a".repeat(64),
+            fileName = "季度方案.docx",
+            mime = OfficeCodec.DOCX_MIME,
+            docKind = "doc",
+            summary = "核心里程碑摘要",
+        )
+        val docExtra = DocAttachmentData(
+            id = "doc-extra",
+            assetId = "b".repeat(64),
+            fileName = "附录预算.xlsx",
+            mime = OfficeCodec.XLSX_MIME,
+            docKind = "sheet",
+        )
+        val richNote = Note(
+            id = "note-rich-export",
+            type = "text",
+            title = "评审汇总",
+            content = buildJsonObject {
+                put("markdown", "开篇说明\n\n![季度方案](doc://doc-inline)\n\n![评审录音](voice://vc-demo)")
+                put("html", "")
+                put("voiceClips", buildJsonArray { add(encodeVoiceNoteContent(clip, includeClipMeta = true)) })
+                put("docAttachments", buildJsonArray {
+                    add(encodeDocAttachmentJson(docInline))
+                    add(encodeDocAttachmentJson(docExtra))
+                })
+                put("embeds", buildJsonArray {
+                    add(buildJsonObject {
+                        put("sourceNoteId", "diag-1")
+                        put("type", "mindmap")
+                        put("title", "系统导图")
+                    })
+                })
+            },
+        )
+
+        val (searchIdx, _) = extractSearchAndExcerpt(richNote)
+        assertTrue("确认单次分配加密方案" in searchIdx)
+
+        val exported = exportNoteAsMarkdown(richNote)
+        assertTrue("> **[文档]** 季度方案.docx" in exported)
+        assertTrue("核心里程碑摘要" in exported)
+        assertTrue("> **[语音]** 架构评审录音（01:05）" in exported)
+        assertTrue("确认单次分配加密方案" in exported)
+        assertTrue("> - **[00:12]** 重点核对边界" in exported)
+        assertTrue("这里是转写正文" in exported)
+        assertTrue("Transcript body here" in exported)
+        assertTrue("> **[文档]** 附录预算.xlsx" in exported)
+        assertTrue("## 关联图示" in exported)
+        assertTrue("- 系统导图（思维导图）" in exported)
+    }
+
+    @Test
+    fun v342OfficeMediaSkipAndSheetGridBounds() {
+        val baseDocx = OfficeCodec.buildDocxBytes("# 媒体跳过验证\n\n包含大图附件但仅解析正文")
+        val docxWithHugeMedia = ByteArrayOutputStream().use { bos ->
+            ZipOutputStream(bos).use { zos ->
+                ZipInputStream(ByteArrayInputStream(baseDocx)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        zos.putNextEntry(ZipEntry(entry.name))
+                        zis.copyTo(zos)
+                        zos.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+                zos.putNextEntry(ZipEntry("word/media/huge_image.bin"))
+                val chunk = ByteArray(64 * 1024)
+                repeat(416) { zos.write(chunk) } // > 26 MB uncompressed media entry (> MAX_XML_ENTRY_BYTES)
+                zos.closeEntry()
+            }
+            bos.toByteArray()
+        }
+        val parsedDocx = OfficeCodec.parseBytes(docxWithHugeMedia, "大图文档.docx", OfficeCodec.DOCX_MIME)
+        assertTrue(parsedDocx.editable)
+        assertTrue("包含大图附件但仅解析正文" in parsedDocx.editableText)
+
+        val tallCsv = buildString {
+            for (r in 1..2005) {
+                append("R").append(r).append(",V").append(r).append('\n')
+            }
+        }.toByteArray(Charsets.UTF_8)
+        val parsedTall = OfficeCodec.parseBytes(tallCsv, "超长表.csv", "text/csv")
+        assertEquals(OfficeCodec.MAX_SHEET_ROWS, parsedTall.sheets[0].rows.size)
+        assertFalse(parsedTall.editable)
+
+        val wideCsv = ((1..70).joinToString(",") { "C$it" } + "\n" + (1..70).joinToString(",") { "$it" })
+            .toByteArray(Charsets.UTF_8)
+        val parsedWide = OfficeCodec.parseBytes(wideCsv, "超宽表.csv", "text/csv")
+        assertEquals(OfficeCodec.MAX_SHEET_COLS, parsedWide.sheets[0].rows[0].size)
+        assertFalse(parsedWide.editable)
     }
 }
