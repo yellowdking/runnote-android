@@ -433,6 +433,12 @@ object NoteBlockRegistry {
                 val parts = ArrayList<String>(labels.size + nodeNotes.size)
                 parts.addAll(labels)
                 parts.addAll(nodeNotes)
+                (note.content["nodeLinks"] as? JsonObject)?.values?.forEach { arrEl ->
+                    (arrEl as? JsonArray)?.forEach { itemEl ->
+                        val itemObj = itemEl as? JsonObject ?: return@forEach
+                        itemObj["noteTitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let(parts::add)
+                    }
+                }
                 val excerpt = labels.take(5).joinToString(" · ").take(96)
                 val searchText = parts.joinToString(" ").replace(WS_RE, " ").trim().take(4000)
                 searchText to excerpt
@@ -480,6 +486,12 @@ object NoteBlockRegistry {
                     val obj = l as? JsonObject ?: return@forEach
                     listOf("label", "vlan", "bandwidth").forEach { k ->
                         obj[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let(parts::add)
+                    }
+                }
+                (content["nodeLinks"] as? JsonObject)?.values?.forEach { arrEl ->
+                    (arrEl as? JsonArray)?.forEach { itemEl ->
+                        val itemObj = itemEl as? JsonObject ?: return@forEach
+                        itemObj["noteTitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let(parts::add)
                     }
                 }
                 val count = nodes?.size ?: 0

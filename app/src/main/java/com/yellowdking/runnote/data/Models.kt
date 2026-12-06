@@ -716,11 +716,44 @@ fun markdownToHtml(mdText: String): String {
     }
 
     fun inline(text: String): String {
-        var esc = escapeHtml(text)
-        esc = Regex("`([^`]+)`").replace(esc, "<code>$1</code>")
+        val inlineStashes = ArrayList<String>()
+        fun putStash(rendered: String): String {
+            val sIdx = inlineStashes.size
+            inlineStashes.add(rendered)
+            return "\u0000RNINL_${sIdx}\u0000"
+        }
+
+        var working = text.replace("\u0000", "")
+        working = Regex("`([^`]+)`").replace(working) { m ->
+            putStash("<code>${escapeHtml(m.groupValues[1])}</code>")
+        }
+        working = Regex("""\[\[([^\[\]\r\n]+?)\]\]""").replace(working) { m ->
+            val rawInner = m.groupValues[1].trim()
+            if (rawInner.isEmpty()) {
+                m.value
+            } else {
+                val pipeIdx = rawInner.indexOf('|')
+                val (safeId, linkTitle) = if (pipeIdx >= 0) {
+                    val left = rawInner.substring(0, pipeIdx).trim()
+                    val right = rawInner.substring(pipeIdx + 1).trim()
+                    val cid = if (SAFE_ID_REGEX.matches(left)) left else ""
+                    cid to right.ifEmpty { left }
+                } else {
+                    "" to rawInner
+                }
+                val escId = escapeHtml(safeId)
+                val escTitle = escapeHtml(linkTitle)
+                putStash("""<a class="rn-wikilink" data-note-id="$escId" data-note-title="$escTitle">[[$escTitle]]</a>""")
+            }
+        }
+
+        var esc = escapeHtml(working)
         esc = Regex("\\*\\*([^*]+)\\*\\*").replace(esc, "<strong>$1</strong>")
         esc = Regex("(?<!\\*)\\*([^*]+)\\*(?!\\*)").replace(esc, "<em>$1</em>")
         esc = Regex("==([^=]+)==").replace(esc, "<mark>$1</mark>")
+        for (sIdx in inlineStashes.indices) {
+            esc = esc.replace("\u0000RNINL_${sIdx}\u0000", inlineStashes[sIdx])
+        }
         return esc
     }
 
@@ -890,8 +923,55 @@ fun markdownToHtml(mdText: String): String {
     return out.joinToString("").ifEmpty { "<p></p>" }
 }
 
+private val HTML_WIKILINK_ANCHOR_MD_REGEX = Regex(
+    """<a\b([^>]*)>(.*?)</a>""",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+private val HTML_WIKILINK_CLASS_MD_REGEX = Regex(
+    """\bclass\s*=\s*["'][^"']*\brn-wikilink\b[^"']*["']""",
+    RegexOption.IGNORE_CASE,
+)
+private val HTML_DATA_NOTE_ID_MD_REGEX = Regex(
+    """\bdata-note-id\s*=\s*["']([^"']*)["']""",
+    RegexOption.IGNORE_CASE,
+)
+private val HTML_DATA_NOTE_TITLE_MD_REGEX = Regex(
+    """\bdata-note-title\s*=\s*["']([^"']*)["']""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun replaceHtmlWikiLinksWithMd(fragment: String): String =
+    HTML_WIKILINK_ANCHOR_MD_REGEX.replace(fragment) { m ->
+        val attrs = m.groupValues[1]
+        val inner = m.groupValues[2]
+        val isWikiLink = HTML_WIKILINK_CLASS_MD_REGEX.containsMatchIn(attrs) ||
+            HTML_DATA_NOTE_TITLE_MD_REGEX.containsMatchIn(attrs) ||
+            HTML_DATA_NOTE_ID_MD_REGEX.containsMatchIn(attrs)
+        if (!isWikiLink) {
+            m.value
+        } else {
+            val rawId = HTML_DATA_NOTE_ID_MD_REGEX.find(attrs)?.groupValues?.get(1)
+                ?.let(::unescapeHtml)?.trim().orEmpty()
+            val safeId = if (SAFE_ID_REGEX.matches(rawId)) rawId else ""
+            val attrTitle = HTML_DATA_NOTE_TITLE_MD_REGEX.find(attrs)?.groupValues?.get(1)
+                ?.let(::unescapeHtml)?.trim().orEmpty()
+            val innerText = unescapeHtml(HTML_TAG_REGEX.replace(inner, ""))
+                .trim()
+                .removePrefix("[[")
+                .removeSuffix("]]")
+                .trim()
+            val finalTitle = attrTitle.ifEmpty { innerText }
+            when {
+                safeId.isNotEmpty() && finalTitle.isNotEmpty() && finalTitle != safeId -> "[[$safeId|$finalTitle]]"
+                safeId.isNotEmpty() -> "[[$safeId]]"
+                finalTitle.isNotEmpty() -> "[[$finalTitle]]"
+                else -> innerText
+            }
+        }
+    }
+
 private fun inlineHtmlToMd(fragment: String): String {
-    var s = fragment
+    var s = replaceHtmlWikiLinksWithMd(fragment)
     s = Regex("<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s, "**$1**")
     s = Regex("<(?:em|i)[^>]*>(.*?)</(?:em|i)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -1029,6 +1109,7 @@ fun htmlToMarkdown(htmlText: String): String {
     s = Regex("<p[^>]*>(.*?)</p>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s) { m -> "\n${inlineHtmlToMd(m.groupValues[1])}\n" }
 
+    s = replaceHtmlWikiLinksWithMd(s)
     s = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE).replace(s, "\n")
     s = unescapeHtml(HTML_TAG_REGEX.replace(s, ""))
 
