@@ -14,9 +14,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -57,12 +61,15 @@ import com.yellowdking.runnote.ui.editors.SketchCanvasEditor
 import com.yellowdking.runnote.ui.editors.TextNoteEditor
 import com.yellowdking.runnote.ui.editors.TopologyViewer
 import com.yellowdking.runnote.ui.editors.VoiceNoteEditor
+import com.yellowdking.runnote.ui.quick.QUICK_MODE_TEXT
+import com.yellowdking.runnote.ui.quick.QuickCapturePanel
 import com.yellowdking.runnote.ui.screens.AuthScreen
 import com.yellowdking.runnote.ui.screens.NoteListScreen
 import com.yellowdking.runnote.ui.screens.SettingsScreen
 import com.yellowdking.runnote.ui.screens.UNASSIGNED_NOTEBOOK_ID
 import com.yellowdking.runnote.ui.sync.ShareSyncSheet
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -246,6 +253,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RunNoteApp(
     vault: VaultManager,
@@ -302,6 +310,8 @@ private fun RunNoteApp(
     var trashedOnly by rememberSaveable { mutableStateOf(false) }
 
     var inboxCount by remember { mutableIntStateOf(0) }
+    var showQuickCaptureSheet by rememberSaveable { mutableStateOf(false) }
+    var quickCaptureToken by remember { mutableIntStateOf(0) }
     var showShareSheet by rememberSaveable { mutableStateOf(false) }
     var shareTargetNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var shareTargetNote by remember { mutableStateOf<NoteSummary?>(null) }
@@ -349,6 +359,7 @@ private fun RunNoteApp(
     fun clearSessionUiState() {
         cancelAllAutoPush()
         editorMountToken++
+        showQuickCaptureSheet = false
         closeShareSheet()
         latestEditedNotes.clear()
         openingNote = false
@@ -666,30 +677,38 @@ private fun RunNoteApp(
         }
     }
 
-    // Quietly refresh inbox badge & run 6h throttled maintenance upon returning to foreground
+    // Reload index (catching external widget/tile quick captures), refresh inbox badge & run 6h throttled maintenance upon returning to foreground
     LaunchedEffect(vaultStatus.unlocked, foregroundTrigger) {
         if (vaultStatus.unlocked && foregroundTrigger > 0) {
+            saveCoordinator.awaitIdle()
+            withContext(Dispatchers.IO) {
+                runCatching { vault.reloadIndexFromDisk() }
+            }
             val nowElapsed = SystemClock.elapsedRealtime()
             if (nowElapsed - lastMaintenanceElapsedMs >= 6L * 3_600_000L) {
                 lastMaintenanceElapsedMs = nowElapsed
-                val purgedTrash = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     runCatching { syncEngine.pruneInactiveDevices() }
-                    runCatching { vault.purgeExpiredTrash(30) }.getOrDefault(0)
-                }
-                if (purgedTrash > 0) {
-                    val cur = route
-                    if (cur is AppRoute.Editor) {
-                        val stillExists = withContext(Dispatchers.IO) {
-                            runCatching { vault.getNote(cur.note.id) }.isSuccess
-                        }
-                        if (!stillExists) {
-                            latestEditedNotes.remove(cur.note.id)
-                            navigateTo(AppRoute.List)
-                        }
-                    }
-                    refreshData()
+                    runCatching { vault.purgeExpiredTrash(30) }
                 }
             }
+            val cur = route
+            if (cur is AppRoute.Editor) {
+                val nid = cur.note.id
+                val curHash = (latestEditedNotes[nid] ?: cur.note).syncMeta.contentHash
+                val diskNote = withContext(Dispatchers.IO) {
+                    runCatching { vault.getNote(nid) }.getOrNull()
+                }
+                if (diskNote == null) {
+                    latestEditedNotes.remove(nid)
+                    navigateTo(AppRoute.List)
+                } else if (diskNote.syncMeta.contentHash != curHash) {
+                    latestEditedNotes[nid] = diskNote
+                    editorMountToken++
+                    navigateTo(AppRoute.Editor(diskNote))
+                }
+            }
+            refreshData()
             refreshInboxBadge()
         }
     }
@@ -1016,6 +1035,10 @@ private fun RunNoteApp(
                                 showError(err.message ?: "清空失败")
                             }
                         }
+                    },
+                    onOpenQuickCapture = {
+                        quickCaptureToken++
+                        showQuickCaptureSheet = true
                     },
                     onOpenSync = {
                         openShareSheetFor(null)
@@ -1395,6 +1418,67 @@ private fun RunNoteApp(
                     scope.launch { refreshInboxBadge() }
                 },
             )
+        }
+
+        if (showQuickCaptureSheet && vaultStatus.unlocked) {
+            val quickSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showQuickCaptureSheet = false },
+                sheetState = quickSheetState,
+                containerColor = androidx.compose.ui.graphics.Color.Transparent,
+                dragHandle = null,
+            ) {
+                SyncDialogWindowSecureFlag()
+                Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    QuickCapturePanel(
+                        initialMode = QUICK_MODE_TEXT,
+                        windowFocused = true,
+                        launchToken = quickCaptureToken,
+                        requiresPasswordUnlock = false,
+                        onUnlockAndSaveText = { _, rawText, imgBytes, imgMime, appendDaily ->
+                            val targetNb = selectedNotebookId?.takeIf { it != UNASSIGNED_NOTEBOOK_ID }
+                            saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.captureQuickNote(
+                                            rawText = rawText,
+                                            imageBytes = imgBytes,
+                                            imageMime = imgMime,
+                                            appendToDaily = appendDaily,
+                                            notebookId = targetNb,
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onUnlockAndSaveVoice = { _, audioBytes, durationMs, rawText, appendDaily ->
+                            val targetNb = selectedNotebookId?.takeIf { it != UNASSIGNED_NOTEBOOK_ID }
+                            saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.captureQuickVoice(
+                                            audioBytes = audioBytes,
+                                            durationMs = durationMs,
+                                            rawNoteText = rawText,
+                                            appendToDaily = appendDaily,
+                                            notebookId = targetNb,
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onDismiss = { showQuickCaptureSheet = false },
+                        onSaved = { savedNote ->
+                            showQuickCaptureSheet = false
+                            scheduleAutoPushIfNeeded(makeNoteSummary(savedNote))
+                            scope.launch {
+                                refreshData()
+                                snackbarHostState.showSnackbar("已保存")
+                            }
+                        },
+                    )
+                }
+            }
         }
             }
             if (isPrivacyShieldVisible) {
