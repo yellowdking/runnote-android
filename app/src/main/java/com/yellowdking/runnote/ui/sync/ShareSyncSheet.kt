@@ -285,7 +285,9 @@ fun ShareSyncSheet(
 
     LaunchedEffect(Unit) {
         refreshAll()
-        runPing()
+        if (relayStatus.configured) {
+            runPing()
+        }
     }
 
     DisposableEffect(Unit) {
@@ -390,9 +392,9 @@ fun ShareSyncSheet(
                                     if (relayStatus.mode == RelayMode.BUILTIN_CN) {
                                         scope.launch {
                                             busy = true
-                                            val res = syncEngine.useDefaultRelay(deviceLabel)
+                                            syncEngine.useDefaultRelay(deviceLabel)
                                             busy = false
-                                            pingOk = res.ok
+                                            pingOk = null
                                             pingStatusText = "官方中继"
                                             postStatus("已切换为官方中继")
                                             refreshAll(preservePing = true)
@@ -403,20 +405,26 @@ fun ShareSyncSheet(
                                     }
                                     return@PillToggleGroup
                                 }
+                                val wasCustomTab = selectedMode == RelayMode.CUSTOM
                                 selectedMode = if (relayStatus.mode == RelayMode.BUILTIN_CN) RelayMode.BUILTIN_CN else RelayMode.BUILTIN
                                 if (relayStatus.mode == RelayMode.CUSTOM) {
                                     scope.launch {
                                         busy = true
-                                        val res = syncEngine.useDefaultRelay(deviceLabel)
+                                        syncEngine.useDefaultRelay(deviceLabel)
                                         busy = false
-                                        pingOk = res.ok
-                                        pingStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else "官方中继"
+                                        pingOk = null
+                                        pingStatusText = "官方中继"
                                         postStatus("已切换为官方中继")
                                         refreshAll(preservePing = true)
                                     }
+                                } else if (wasCustomTab) {
+                                    pingOk = null
+                                    pingStatusText = if (selectedMode == RelayMode.BUILTIN_CN) "真·官方中继" else "官方中继"
                                 }
                             } else {
                                 selectedMode = RelayMode.CUSTOM
+                                pingOk = null
+                                pingStatusText = if (relayStatus.customUriSet) "自定义中继" else "未配置自定义中继"
                             }
                         },
                     )
@@ -1204,7 +1212,7 @@ fun ShareSyncSheet(
                             busy = false
                             if (res.ok || st.mode == RelayMode.BUILTIN_CN) {
                                 pingOk = res.ok
-                                pingStatusText = "真·官方中继"
+                                pingStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
                                 postStatus("已切换为真·官方中继")
                                 refreshAll(preservePing = true)
                             } else {
