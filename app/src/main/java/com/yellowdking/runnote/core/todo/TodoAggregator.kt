@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.core.todo
 
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.escapeHtml
@@ -295,14 +296,19 @@ object TodoAggregator {
         }
     }
 
+    @JvmOverloads
     fun extractAllTodos(
         notes: List<Note>,
         nowMillis: Long = System.currentTimeMillis(),
         zoneId: ZoneId = ZoneId.systemDefault(),
+        unlockedNoteIds: Set<String> = emptySet(),
     ): List<TodoItemEntry> {
         val extracted = ArrayList<TodoItemEntry>()
         for (note in notes) {
             if (note.trashed) continue
+            if (NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null && note.id !in unlockedNoteIds) {
+                continue
+            }
             extracted.addAll(extractTodosFromNote(note, zoneId))
         }
         return extracted.sortedWith(
@@ -327,13 +333,16 @@ object TodoAggregator {
         if (!vault.isUnlocked) return emptyList()
         val summaries = vault.listNotes(trashed = false)
         val notes = ArrayList<Note>(summaries.size)
+        val unlockedIds = HashSet<String>()
         for (summary in summaries) {
+            if (vault.isNoteLockedEffective(summary.id)) continue
             val loaded = runCatching { vault.getNote(summary.id) }.getOrNull() ?: continue
             if (!loaded.trashed) {
                 notes.add(loaded)
+                unlockedIds.add(loaded.id)
             }
         }
-        return extractAllTodos(notes, nowMillis, zoneId)
+        return extractAllTodos(notes, nowMillis, zoneId, unlockedIds)
     }
 
     fun isOverdue(
@@ -528,7 +537,7 @@ object TodoAggregator {
         itemIndex: Int,
         checked: Boolean,
     ): Boolean {
-        if (itemIndex < 0 || !vault.isUnlocked) return false
+        if (itemIndex < 0 || !vault.isUnlocked || vault.isNoteLockedEffective(noteId)) return false
         val note = runCatching { vault.getNote(noteId) }.getOrNull() ?: return false
         if (note.trashed) return false
 
@@ -606,7 +615,7 @@ object TodoAggregator {
         itemIndex: Int,
         dueAt: String,
     ): Boolean {
-        if (itemIndex < 0 || !vault.isUnlocked) return false
+        if (itemIndex < 0 || !vault.isUnlocked || vault.isNoteLockedEffective(noteId)) return false
         val normalizedDue = if (dueAt.isBlank()) {
             ""
         } else {
@@ -705,7 +714,7 @@ object TodoAggregator {
             ?: cfg.notebooks.firstOrNull()?.id
 
         val existingSummary = vault.listNotes(trashed = false, type = "text")
-            .firstOrNull { it.title.trim() == QUICK_TODO_NOTE_TITLE }
+            .firstOrNull { it.title.trim() == QUICK_TODO_NOTE_TITLE && !it.noteLocked }
 
         if (existingSummary == null) {
             return vault.createNote(
