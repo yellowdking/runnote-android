@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.core.links
 
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.SAFE_ID_REGEX
 import com.yellowdking.runnote.data.VaultManager
@@ -377,26 +378,38 @@ object NoteLinkGraphEngine {
         return labels
     }
 
-    private fun loadActiveNotes(vault: VaultManager): List<Note> {
-        if (!vault.isUnlocked) return emptyList()
+    private fun isNotePrivacyLocked(note: Note, unlockedNoteIds: Set<String>): Boolean =
+        NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null && note.id !in unlockedNoteIds
+
+    private fun loadActiveNotesAndUnlockedIds(vault: VaultManager): Pair<List<Note>, Set<String>> {
+        if (!vault.isUnlocked) return emptyList<Note>() to emptySet()
         val summaries = vault.listNotes(trashed = false)
         val notes = ArrayList<Note>(summaries.size)
+        val unlockedIds = HashSet<String>()
         for (summary in summaries) {
+            if (!vault.isNoteLockedEffective(summary.id)) {
+                unlockedIds.add(summary.id)
+            }
             val loaded = runCatching { vault.getNote(summary.id) }.getOrNull() ?: continue
             if (!loaded.trashed) {
                 notes.add(loaded)
             }
         }
-        return notes
+        return notes to unlockedIds
     }
 
     fun getRelationsForNote(vault: VaultManager, noteId: String): NoteRelations {
         if (!vault.isUnlocked || noteId.isBlank()) return NoteRelations()
-        val activeNotes = loadActiveNotes(vault)
-        return getRelationsForNote(activeNotes, noteId.trim())
+        val (activeNotes, unlockedIds) = loadActiveNotesAndUnlockedIds(vault)
+        return getRelationsForNote(activeNotes, noteId.trim(), unlockedIds)
     }
 
-    fun getRelationsForNote(notes: List<Note>, noteId: String): NoteRelations {
+    @JvmOverloads
+    fun getRelationsForNote(
+        notes: List<Note>,
+        noteId: String,
+        unlockedNoteIds: Set<String> = emptySet(),
+    ): NoteRelations {
         val activeNotes = notes.filter { !it.trashed }
         if (activeNotes.isEmpty() || noteId.isBlank()) return NoteRelations()
 
@@ -439,7 +452,7 @@ object NoteLinkGraphEngine {
             }
         }
 
-        if (self != null) {
+        if (self != null && !isNotePrivacyLocked(self, unlockedNoteIds)) {
             for (rawTok in extractNoteWikiLinkTokens(self)) {
                 val target = resolveNote(rawTok.noteId, rawTok.noteTitle)
                 if (target != null) {
@@ -524,6 +537,7 @@ object NoteLinkGraphEngine {
             for (other in activeNotes) {
                 if (other.id == self.id) continue
                 val srcTitle = other.title.ifBlank { "未命名笔记" }
+                val srcLocked = isNotePrivacyLocked(other, unlockedNoteIds)
 
                 val matchedWiki = extractNoteWikiLinkTokens(other).any { tok ->
                     resolveNote(tok.noteId, tok.noteTitle)?.id == self.id
@@ -537,7 +551,7 @@ object NoteLinkGraphEngine {
                                 sourceNoteTitle = srcTitle,
                                 sourceNoteType = other.type,
                                 kind = KIND_WIKILINK,
-                                snippet = extractBacklinkSnippet(other, self.title),
+                                snippet = if (srcLocked) "已加锁" else extractBacklinkSnippet(other, self.title),
                             )
                         )
                     }
@@ -555,19 +569,20 @@ object NoteLinkGraphEngine {
                                 sourceNoteTitle = srcTitle,
                                 sourceNoteType = other.type,
                                 kind = KIND_EMBED,
+                                snippet = if (srcLocked) "已加锁" else "",
                             )
                         )
                     }
                 }
 
-                val otherLabels = resolveDiagramNodeLabels(other)
+                val otherLabels = if (srcLocked) emptyMap() else resolveDiagramNodeLabels(other)
                 val otherMounts = parseNodeLinksMap(other.content)
                 for ((nId, refs) in otherMounts) {
                     val hitsTarget = refs.any { ref ->
                         resolveNote(ref.noteId, ref.noteTitle)?.id == self.id
                     }
                     if (hitsTarget) {
-                        val nodeLbl = otherLabels[nId].orEmpty()
+                        val nodeLbl = if (srcLocked) "" else otherLabels[nId].orEmpty()
                         val key = "${other.id}:$KIND_NODE_MOUNT:$nId"
                         if (backlinksSeen.add(key)) {
                             backlinks.add(
@@ -578,7 +593,7 @@ object NoteLinkGraphEngine {
                                     kind = KIND_NODE_MOUNT,
                                     viaNodeId = nId,
                                     viaNodeLabel = nodeLbl,
-                                    snippet = nodeLbl,
+                                    snippet = if (srcLocked) "已加锁" else nodeLbl,
                                 )
                             )
                         }
@@ -769,10 +784,15 @@ object NoteLinkGraphEngine {
 
     fun buildKnowledgeGraph(vault: VaultManager): KnowledgeGraphData {
         if (!vault.isUnlocked) return KnowledgeGraphData()
-        return buildKnowledgeGraph(loadActiveNotes(vault))
+        val (activeNotes, unlockedIds) = loadActiveNotesAndUnlockedIds(vault)
+        return buildKnowledgeGraph(activeNotes, unlockedIds)
     }
 
-    fun buildKnowledgeGraph(notes: List<Note>): KnowledgeGraphData {
+    @JvmOverloads
+    fun buildKnowledgeGraph(
+        notes: List<Note>,
+        unlockedNoteIds: Set<String> = emptySet(),
+    ): KnowledgeGraphData {
         val activeNotes = notes.filter { !it.trashed }
         if (activeNotes.isEmpty()) return KnowledgeGraphData()
 
@@ -832,10 +852,11 @@ object NoteLinkGraphEngine {
                 )
             }
 
-            val nodeLabels = resolveDiagramNodeLabels(source)
+            val srcLocked = isNotePrivacyLocked(source, unlockedNoteIds)
+            val nodeLabels = if (srcLocked) emptyMap() else resolveDiagramNodeLabels(source)
             val nodeMounts = parseNodeLinksMap(source.content)
             for ((nId, refs) in nodeMounts) {
-                val lbl = nodeLabels[nId].orEmpty()
+                val lbl = if (srcLocked) "" else nodeLabels[nId].orEmpty()
                 for (ref in refs) {
                     val target = resolveNote(ref.noteId, ref.noteTitle) ?: continue
                     recordEdge(
