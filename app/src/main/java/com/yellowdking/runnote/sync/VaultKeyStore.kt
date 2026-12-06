@@ -36,7 +36,11 @@ data class PersistedSyncState(
     val deviceLastTransferAt: Map<String, Long> = emptyMap(),
     val deviceLabelUpdatedAt: Map<String, Long> = emptyMap(),
     val deviceTransferInitialized: Boolean = false,
+    val peerKnownAssets: Map<String, List<String>> = emptyMap(),
 )
+
+private val SHA256_HEX_RE = Regex("^[a-f0-9]{64}$")
+const val MAX_KNOWN_ASSETS_PER_PEER: Int = 2_000
 
 /**
  * Coroutine-safe KeyStore backed by RunNote's encrypted [VaultManager] (`sync_state` RNVT envelope).
@@ -68,6 +72,7 @@ class VaultKeyStore(
     private val sealedCheckpoints = LinkedHashMap<String, String>()
     private val deviceLastTransferAt = LinkedHashMap<String, Long>()
     private val deviceLabelUpdatedAt = LinkedHashMap<String, Long>()
+    private val peerKnownAssets = LinkedHashMap<String, LinkedHashSet<String>>()
     private var deviceTransferInitialized: Boolean = false
 
     private fun resetInMemoryFields() {
@@ -88,6 +93,7 @@ class VaultKeyStore(
         sealedCheckpoints.clear()
         deviceLastTransferAt.clear()
         deviceLabelUpdatedAt.clear()
+        peerKnownAssets.clear()
         deviceTransferInitialized = false
         loaded = false
         loadedEpoch = -1L
@@ -140,6 +146,19 @@ class VaultKeyStore(
                 state.deviceLastTransferAt.forEach { (k, v) -> deviceLastTransferAt[k.trim().lowercase()] = v }
                 deviceLabelUpdatedAt.clear()
                 state.deviceLabelUpdatedAt.forEach { (k, v) -> deviceLabelUpdatedAt[k.trim().lowercase()] = v }
+                peerKnownAssets.clear()
+                state.peerKnownAssets.forEach { (k, list) ->
+                    val cleanPeer = k.trim().lowercase()
+                    if (cleanPeer.isNotEmpty()) {
+                        val valid = list.map { it.trim().lowercase() }
+                            .filter { SHA256_HEX_RE.matches(it) }
+                            .distinct()
+                            .takeLast(MAX_KNOWN_ASSETS_PER_PEER)
+                        if (valid.isNotEmpty()) {
+                            peerKnownAssets[cleanPeer] = LinkedHashSet(valid)
+                        }
+                    }
+                }
                 deviceTransferInitialized = state.deviceTransferInitialized
             }
         }
@@ -184,6 +203,7 @@ class VaultKeyStore(
             deviceLastTransferAt = LinkedHashMap(deviceLastTransferAt),
             deviceLabelUpdatedAt = LinkedHashMap(deviceLabelUpdatedAt),
             deviceTransferInitialized = deviceTransferInitialized,
+            peerKnownAssets = peerKnownAssets.mapValues { it.value.toList() },
         )
         val jsonBytes = RunNoteJson.encodeToString(state).toByteArray(StandardCharsets.UTF_8)
         try {
@@ -314,7 +334,49 @@ class VaultKeyStore(
         devices.remove(cleanId)
         deviceLastTransferAt.remove(cleanId)
         deviceLabelUpdatedAt.remove(cleanId)
+        peerKnownAssets.remove(cleanId)
         persistLocked()
+    }
+
+    suspend fun getPeerKnownAssets(deviceId: String): Set<String> = mutex.withLock {
+        ensureLoadedLocked()
+        val cleanId = deviceId.trim().lowercase()
+        if (cleanId.isEmpty()) return@withLock emptySet()
+        peerKnownAssets[cleanId]?.let { LinkedHashSet(it) } ?: emptySet()
+    }
+
+    suspend fun recordPeerKnownAssets(deviceId: String, assetIds: Collection<String>) = mutex.withLock {
+        ensureLoadedLocked()
+        val cleanId = deviceId.trim().lowercase()
+        if (cleanId.isEmpty() || assetIds.isEmpty()) return@withLock
+        val valid = assetIds.map { it.trim().lowercase() }.filter { SHA256_HEX_RE.matches(it) }
+        if (valid.isEmpty()) return@withLock
+        val set = peerKnownAssets.getOrPut(cleanId) { LinkedHashSet() }
+        val before = set.toList()
+        for (aid in valid) {
+            set.remove(aid)
+            set.add(aid)
+        }
+        while (set.size > MAX_KNOWN_ASSETS_PER_PEER) {
+            val iter = set.iterator()
+            if (iter.hasNext()) {
+                iter.next()
+                iter.remove()
+            } else {
+                break
+            }
+        }
+        if (set.toList() != before) {
+            persistLocked()
+        }
+    }
+
+    suspend fun clearPeerKnownAssets(deviceId: String) = mutex.withLock {
+        ensureLoadedLocked()
+        val cleanId = deviceId.trim().lowercase()
+        if (cleanId.isNotEmpty() && peerKnownAssets.remove(cleanId) != null) {
+            persistLocked()
+        }
     }
 
     suspend fun recordDeviceTransfer(deviceId: String, tsSec: Long) = mutex.withLock {
