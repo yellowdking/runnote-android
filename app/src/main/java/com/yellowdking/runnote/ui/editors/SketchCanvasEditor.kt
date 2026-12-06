@@ -738,9 +738,10 @@ fun SketchCanvasEditor(
 
             Surface(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxWidth()
                     .padding(horizontal = 12.dp)
-                    .padding(bottom = 10.dp),
+                    .padding(bottom = 6.dp),
                 shape = RoundedCornerShape(RunNoteRadii.card),
                 color = colors.bgSurface,
                 border = BorderStroke(1.dp, colors.border),
@@ -1018,6 +1019,15 @@ fun SketchCanvasEditor(
                     }
                 }
             }
+
+            CompactBacklinksBar(
+                noteId = currentMetaNote.id,
+                vault = vault ?: host.vault,
+                onOpenBacklink = { sourceNoteId ->
+                    flushIfDirty()
+                    host.onOpenNoteById?.invoke(sourceNoteId)
+                },
+            )
         }
     }
 

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.yellowdking.runnote.core.links.NoteLinkRef
 import com.yellowdking.runnote.data.MindMapNode
 import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.theme.MorandiPalette
@@ -75,6 +77,11 @@ internal fun MindMapNodeEditDialog(
     nodesSnapshot: Map<String, MindMapNode>,
     allTreeRows: List<OutlineRow>,
     onMutateWithUndo: (() -> Unit) -> Unit,
+    mountedNotes: List<NoteLinkRef> = emptyList(),
+    canManageMounts: Boolean = false,
+    onOpenMountedNote: (NoteLinkRef) -> Unit = {},
+    onUnmountNote: (NoteLinkRef) -> Unit = {},
+    onAddMountClick: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
@@ -130,6 +137,14 @@ internal fun MindMapNodeEditDialog(
                     onSelectHex = { nodeColor = it },
                     swatchSize = 26.dp,
                 )
+                if (canManageMounts) {
+                    NodeMountedNotesSection(
+                        mountedNotes = mountedNotes,
+                        onOpenNote = onOpenMountedNote,
+                        onUnmountNote = onUnmountNote,
+                        onAddMountClick = onAddMountClick,
+                    )
+                }
                 if (!isRoot && validParents.isNotEmpty()) {
                     val parentLabel = validParents.firstOrNull { it.node.id == nodeParentId }?.node?.text?.ifBlank { "节点" }
                         ?: "选择父节点"
@@ -511,6 +526,7 @@ internal fun MindMapOutlinePane(
     onAddChild: (String) -> Unit,
     onToggleCollapse: (String) -> Unit,
     onMoveOrder: (String, Int) -> Unit,
+    mountedNodeCounts: Map<String, Int> = emptyMap(),
     modifier: Modifier = Modifier,
 ) {
     val colors = RunNoteTheme.colors
@@ -612,6 +628,32 @@ internal fun MindMapOutlinePane(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                    }
+
+                    val mountCnt = mountedNodeCounts[row.node.id] ?: 0
+                    if (mountCnt > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            color = if (isRoot) colors.onAccent.copy(alpha = 0.2f) else colors.accentSoft,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Link,
+                                    contentDescription = null,
+                                    tint = if (isRoot) colors.onAccent else colors.accent,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = mountCnt.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isRoot) colors.onAccent else colors.accent,
+                                )
+                            }
                         }
                     }
 
@@ -814,6 +856,7 @@ internal fun computeMindMapLayout(
     density: Float,
     textPrimary: Color,
     onAccent: Color,
+    mountedNodeCounts: Map<String, Int> = emptyMap(),
 ): Map<String, MindMapLayoutNode> {
     val rootNode = nodesMap[rootId] ?: return emptyMap()
     val childrenByParent = buildChildrenIndex(nodesMap)
@@ -831,7 +874,8 @@ internal fun computeMindMapLayout(
         val padH = if (isRoot) 14f else 11f
         val dotExtra = if (isRoot) 0f else 10f
         val noteExtra = if (node.notes.isNotBlank()) 12f else 0f
-        val maxTextDp = maxW - padH * 2f - dotExtra - noteExtra
+        val mountExtra = if ((mountedNodeCounts[id] ?: 0) > 0) 14f else 0f
+        val maxTextDp = maxW - padH * 2f - dotExtra - noteExtra - mountExtra
         val maxTextPx = (maxTextDp * density).roundToInt().coerceAtLeast(1)
 
         val style = TextStyle(
@@ -867,7 +911,7 @@ internal fun computeMindMapLayout(
             depth == 1 -> 9f
             else -> 7f
         }
-        val boxW = (textWDp + padH * 2f + dotExtra + noteExtra + 2f).coerceIn(minW, maxW)
+        val boxW = (textWDp + padH * 2f + dotExtra + noteExtra + mountExtra + 2f).coerceIn(minW, maxW)
         val minH = if (isRoot) 44f else 36f
         val boxH = max(minH, textHDp + padV * 2f)
         val hiddenCount = if (node.collapsed) subtreeCounts[id] ?: 0 else 0

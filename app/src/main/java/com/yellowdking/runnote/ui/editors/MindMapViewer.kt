@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
 import androidx.compose.material.icons.rounded.UnfoldLess
@@ -60,6 +63,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -92,6 +96,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
+import com.yellowdking.runnote.core.links.NoteLinkRef
 import com.yellowdking.runnote.data.MindMapNode
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.Notebook
@@ -108,6 +114,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -123,6 +130,7 @@ private const val MAX_HISTORY_SIZE = 40
 private data class MindMapSnapshot(
     val layout: String,
     val nodes: Map<String, MindMapNode>,
+    val nodeLinks: Map<String, List<NoteLinkRef>> = emptyMap(),
 )
 
 internal data class MindMapLayoutNode(
@@ -159,6 +167,7 @@ fun MindMapViewer(
     val density = densityObj.density
     val lifecycleOwner = LocalLifecycleOwner.current
     val textMeasurer = rememberTextMeasurer()
+    val scope = rememberCoroutineScope()
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var currentMetaNote by remember(note.id) { mutableStateOf(note) }
@@ -201,11 +210,17 @@ fun MindMapViewer(
 
     val undoStack = remember(note.id) { mutableStateListOf<MindMapSnapshot>() }
     val redoStack = remember(note.id) { mutableStateListOf<MindMapSnapshot>() }
+    val nodeLinksMap = remember(note.id) {
+        mutableStateMapOf<String, List<NoteLinkRef>>().apply {
+            putAll(NoteLinkGraphEngine.parseNodeLinksMap(note.content))
+        }
+    }
 
     var selectedNodeId by remember(note.id) { mutableStateOf<String?>(null) }
     var editingNode by remember(note.id) { mutableStateOf<MindMapNode?>(null) }
     var reparentTargetNode by remember(note.id) { mutableStateOf<MindMapNode?>(null) }
     var pendingDeleteNode by remember(note.id) { mutableStateOf<MindMapNode?>(null) }
+    var mountingForNodeId by remember(note.id) { mutableStateOf<String?>(null) }
 
     val savedViewport = remember(note.id) {
         val vp = note.content["viewport"] as? JsonObject
@@ -231,8 +246,11 @@ fun MindMapViewer(
     var hasAutoFitted by remember(note.id) { mutableStateOf(savedViewport != null) }
 
     val nodesSnapshot = nodesMap.toMap()
+    val mountedNodeCounts = remember(nodeLinksMap.toMap()) {
+        nodeLinksMap.mapValues { it.value.size }.filterValues { it > 0 }
+    }
 
-    val layoutNodes = remember(nodesSnapshot, layoutMode, colors.isDark, density) {
+    val layoutNodes = remember(nodesSnapshot, layoutMode, colors.isDark, density, mountedNodeCounts) {
         computeMindMapLayout(
             rootId = rootId,
             nodesMap = nodesSnapshot,
@@ -241,6 +259,7 @@ fun MindMapViewer(
             density = density,
             textPrimary = colors.textPrimary,
             onAccent = colors.onAccent,
+            mountedNodeCounts = mountedNodeCounts,
         )
     }
 
@@ -308,6 +327,7 @@ fun MindMapViewer(
         panSnap: Offset,
         zoomSnap: Float,
         nodesSnap: Map<String, MindMapNode>,
+        nodeLinksSnap: Map<String, List<NoteLinkRef>>,
         base: Note,
     ): Note {
         val viewport = buildJsonObject {
@@ -320,11 +340,19 @@ fun MindMapViewer(
                 put(k, RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(node)))
             }
         }
+        val encodedNodeLinks = NoteLinkGraphEngine.encodeNodeLinksJson(nodeLinksSnap)
+        val knownKeys = setOf("layout", "viewport", "rootId", "nodes", "nodeLinks")
         val newContent = buildJsonObject {
+            for ((k, v) in base.content) {
+                if (k !in knownKeys) put(k, v)
+            }
             put("layout", layoutSnap)
             put("viewport", viewport)
             put("rootId", rootId)
             put("nodes", nodesJson)
+            if (encodedNodeLinks.isNotEmpty()) {
+                put("nodeLinks", encodedNodeLinks)
+            }
         }
         return base.copy(title = titleSnap, content = newContent)
     }
@@ -335,6 +363,7 @@ fun MindMapViewer(
         panSnap = panOffset,
         zoomSnap = zoom,
         nodesSnap = nodesMap.toMap(),
+        nodeLinksSnap = nodeLinksMap.toMap(),
         base = base,
     )
 
@@ -349,7 +378,22 @@ fun MindMapViewer(
 
     // Auto-save debounced title, collapse & viewport edits on Default dispatcher
     val host = LocalEditorChromeHost.current
+    val effVault = host.vault
     val notifyUserActivity = LocalNotifyUserActivity.current
+
+    LaunchedEffect(note.id, effVault?.stateEpoch) {
+        val v = effVault ?: return@LaunchedEffect
+        host.awaitPendingSave?.invoke()
+        val resolvedMounts = withContext(Dispatchers.IO) {
+            runCatching { NoteLinkGraphEngine.getRelationsForNote(v, note.id).nodeMounts }
+                .getOrNull()
+        }
+        if (resolvedMounts != null && !hasPendingChanges) {
+            nodeLinksMap.clear()
+            nodeLinksMap.putAll(resolvedMounts)
+        }
+    }
+
     LaunchedEffect(title, hasPendingChanges, hasViewportChanges, viewportTick) {
         if (title != currentMetaNote.title) {
             hasPendingChanges = true
@@ -365,9 +409,10 @@ fun MindMapViewer(
             val panSnap = panOffset
             val zoomSnap = zoom
             val nodesSnap = nodesMap.toMap()
+            val nodeLinksSnap = nodeLinksMap.toMap()
             val baseSnap = currentMetaNote
             val updated = withContext(Dispatchers.Default) {
-                buildUpdatedNoteFromSnapshot(titleSnap, layoutSnap, panSnap, zoomSnap, nodesSnap, baseSnap)
+                buildUpdatedNoteFromSnapshot(titleSnap, layoutSnap, panSnap, zoomSnap, nodesSnap, nodeLinksSnap, baseSnap)
             }
             currentMetaNote = updated
             hasPendingChanges = false
@@ -413,7 +458,7 @@ fun MindMapViewer(
     }
 
     fun pushUndoSnapshot() {
-        undoStack.add(MindMapSnapshot(layout = layoutMode, nodes = nodesMap.toMap()))
+        undoStack.add(MindMapSnapshot(layout = layoutMode, nodes = nodesMap.toMap(), nodeLinks = nodeLinksMap.toMap()))
         if (undoStack.size > MAX_HISTORY_SIZE) {
             undoStack.removeAt(0)
         }
@@ -428,11 +473,13 @@ fun MindMapViewer(
 
     fun undo() {
         if (undoStack.isEmpty()) return
-        redoStack.add(MindMapSnapshot(layout = layoutMode, nodes = nodesMap.toMap()))
+        redoStack.add(MindMapSnapshot(layout = layoutMode, nodes = nodesMap.toMap(), nodeLinks = nodeLinksMap.toMap()))
         val prev = undoStack.removeAt(undoStack.lastIndex)
         layoutMode = prev.layout
         nodesMap.clear()
         nodesMap.putAll(prev.nodes)
+        nodeLinksMap.clear()
+        nodeLinksMap.putAll(prev.nodeLinks)
         if (selectedNodeId != null && !nodesMap.containsKey(selectedNodeId)) {
             selectedNodeId = null
         }
@@ -441,15 +488,96 @@ fun MindMapViewer(
 
     fun redo() {
         if (redoStack.isEmpty()) return
-        undoStack.add(MindMapSnapshot(layout = layoutMode, nodes = nodesMap.toMap()))
+        undoStack.add(MindMapSnapshot(layout = layoutMode, nodes = nodesMap.toMap(), nodeLinks = nodeLinksMap.toMap()))
         val next = redoStack.removeAt(redoStack.lastIndex)
         layoutMode = next.layout
         nodesMap.clear()
         nodesMap.putAll(next.nodes)
+        nodeLinksMap.clear()
+        nodeLinksMap.putAll(next.nodeLinks)
         if (selectedNodeId != null && !nodesMap.containsKey(selectedNodeId)) {
             selectedNodeId = null
         }
         commitSave()
+    }
+
+    fun openMountedNoteRef(ref: NoteLinkRef) {
+        flushPendingIfNeeded()
+        if (ref.noteId.isNotBlank()) {
+            host.onOpenNoteById?.invoke(ref.noteId)
+        } else if (ref.noteTitle.isNotBlank()) {
+            host.onOpenOrCreateWikiLink?.invoke(ref.noteTitle)
+        }
+    }
+
+    fun performMountNote(targetNodeId: String, existingNoteId: String = "", createTitle: String = "") {
+        val v = effVault ?: return
+        flushPendingIfNeeded()
+        scope.launch {
+            host.awaitPendingSave?.invoke()
+            val mounted = withContext(Dispatchers.IO) {
+                runCatching {
+                    NoteLinkGraphEngine.mountNoteOnNode(
+                        vault = v,
+                        diagramNoteId = currentMetaNote.id,
+                        nodeId = targetNodeId,
+                        targetNoteId = existingNoteId,
+                        createTitle = createTitle,
+                    )
+                }
+            }
+            mounted.onSuccess { updatedDiagram ->
+                val resolved = withContext(Dispatchers.IO) {
+                    runCatching { NoteLinkGraphEngine.getRelationsForNote(v, updatedDiagram.id).nodeMounts }
+                        .getOrDefault(NoteLinkGraphEngine.parseNodeLinksMap(updatedDiagram.content))
+                }
+                nodeLinksMap.clear()
+                nodeLinksMap.putAll(resolved)
+                currentMetaNote = updatedDiagram
+                onSaveNote(updatedDiagram)
+                saveStatus = "已保存"
+            }
+        }
+    }
+
+    fun performUnmountNote(targetNodeId: String, unmountingRef: NoteLinkRef) {
+        val v = effVault
+        val removeKey = unmountingRef.noteId.ifEmpty { unmountingRef.noteTitle }
+        if (v != null && removeKey.isNotEmpty()) {
+            flushPendingIfNeeded()
+            scope.launch {
+                host.awaitPendingSave?.invoke()
+                val unmounted = withContext(Dispatchers.IO) {
+                    runCatching {
+                        NoteLinkGraphEngine.unmountNoteFromNode(
+                            vault = v,
+                            diagramNoteId = currentMetaNote.id,
+                            nodeId = targetNodeId,
+                            targetNoteId = removeKey,
+                        )
+                    }
+                }
+                unmounted.onSuccess { updatedDiagram ->
+                    val resolved = withContext(Dispatchers.IO) {
+                        runCatching { NoteLinkGraphEngine.getRelationsForNote(v, updatedDiagram.id).nodeMounts }
+                            .getOrDefault(NoteLinkGraphEngine.parseNodeLinksMap(updatedDiagram.content))
+                    }
+                    nodeLinksMap.clear()
+                    nodeLinksMap.putAll(resolved)
+                    currentMetaNote = updatedDiagram
+                    onSaveNote(updatedDiagram)
+                    saveStatus = "已保存"
+                }
+            }
+        } else {
+            mutateWithUndo {
+                val curList = nodeLinksMap[targetNodeId].orEmpty().filterNot {
+                    (unmountingRef.noteId.isNotEmpty() && it.noteId == unmountingRef.noteId) ||
+                        (unmountingRef.noteId.isEmpty() && it.noteTitle == unmountingRef.noteTitle)
+                }
+                if (curList.isEmpty()) nodeLinksMap.remove(targetNodeId) else nodeLinksMap[targetNodeId] = curList
+            }
+        }
     }
 
     fun pickBranchColorHex(parent: MindMapNode, siblingIndex: Int): String {
@@ -639,8 +767,12 @@ fun MindMapViewer(
             pendingDeleteNode = target
         } else {
             val parentId = target.parentId
+            val removedIds = collectSubtreeIds(nodeId, nodesMap)
             mutateWithUndo {
                 deleteSubtree(nodeId, nodesMap)
+                for (rid in removedIds) {
+                    nodeLinksMap.remove(rid)
+                }
             }
             selectedNodeId = parentId
         }
@@ -719,10 +851,55 @@ fun MindMapViewer(
                             val isRoot = selectedNode.id == rootId
                             val canMoveUp = !isRoot && selectedSiblingInfo.first > 0
                             val canMoveDown = !isRoot && selectedSiblingInfo.first >= 0 && selectedSiblingInfo.first < selectedSiblingInfo.second - 1
+                            val selectedMounted = nodeLinksMap[selectedNode.id].orEmpty()
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                if (selectedMounted.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "挂载笔记",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textSecondary,
+                                        )
+                                        for (ref in selectedMounted) {
+                                            Surface(
+                                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                                color = colors.accentSoft,
+                                                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.35f)),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                                    .clickable { openMountedNoteRef(ref) },
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Link,
+                                                        contentDescription = null,
+                                                        tint = colors.accent,
+                                                        modifier = Modifier.size(12.dp),
+                                                    )
+                                                    Text(
+                                                        text = ref.noteTitle.ifBlank { "未命名笔记" },
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.accent,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if (selectedNode.notes.isNotBlank()) {
                                     Row(
                                         modifier = Modifier
@@ -773,6 +950,13 @@ fun MindMapViewer(
                                         label = "编辑",
                                         onClick = { editingNode = selectedNode },
                                     )
+                                    if (effVault != null) {
+                                        ActionPillButton(
+                                            icon = Icons.Rounded.Link,
+                                            label = "挂载笔记",
+                                            onClick = { mountingForNodeId = selectedNode.id },
+                                        )
+                                    }
                                     if (!isRoot) {
                                         ActionPillButton(
                                             icon = Icons.Rounded.AccountTree,
@@ -1061,10 +1245,12 @@ fun MindMapViewer(
                     onSelectNode = { selectedNodeId = it },
                     onEditNode = { editingNode = it },
                     onToggleCollapse = { toggleCollapse(it) },
+                    mountedNodeCounts = mountedNodeCounts,
                     modifier = Modifier
-                        .fillMaxSize()
+                        .weight(1f)
+                        .fillMaxWidth()
                         .padding(horizontal = 12.dp)
-                        .padding(bottom = 10.dp),
+                        .padding(bottom = 6.dp),
                 )
             } else {
                 MindMapOutlinePane(
@@ -1078,12 +1264,23 @@ fun MindMapViewer(
                     onAddChild = { addChildNode(it, openEditor = true) },
                     onToggleCollapse = { toggleCollapse(it) },
                     onMoveOrder = { id, delta -> moveSiblingOrder(id, delta) },
+                    mountedNodeCounts = mountedNodeCounts,
                     modifier = Modifier
-                        .fillMaxSize()
+                        .weight(1f)
+                        .fillMaxWidth()
                         .padding(horizontal = 12.dp)
-                        .padding(bottom = 10.dp),
+                        .padding(bottom = 6.dp),
                 )
             }
+
+            CompactBacklinksBar(
+                noteId = currentMetaNote.id,
+                vault = effVault,
+                onOpenBacklink = { sourceNoteId ->
+                    flushPendingIfNeeded()
+                    host.onOpenNoteById?.invoke(sourceNoteId)
+                },
+            )
         }
     }
 
@@ -1095,8 +1292,37 @@ fun MindMapViewer(
             nodesSnapshot = nodesSnapshot,
             allTreeRows = allTreeRows,
             onMutateWithUndo = { mutateWithUndo(it) },
+            mountedNotes = nodeLinksMap[target.id].orEmpty(),
+            canManageMounts = effVault != null,
+            onOpenMountedNote = { ref ->
+                editingNode = null
+                openMountedNoteRef(ref)
+            },
+            onUnmountNote = { ref -> performUnmountNote(target.id, ref) },
+            onAddMountClick = { mountingForNodeId = target.id },
             onDismiss = { editingNode = null },
         )
+    }
+
+    mountingForNodeId?.let { targetNodeId ->
+        if (effVault != null) {
+            val alreadyIds = nodeLinksMap[targetNodeId].orEmpty().mapNotNull { it.noteId.takeIf { s -> s.isNotEmpty() } }.toSet()
+            WikiLinkPickerDialog(
+                vault = effVault,
+                excludeNoteId = currentMetaNote.id,
+                excludedIds = alreadyIds,
+                dialogTitle = "挂载笔记",
+                onDismiss = { mountingForNodeId = null },
+                onSelectNote = { selected ->
+                    mountingForNodeId = null
+                    performMountNote(targetNodeId = targetNodeId, existingNoteId = selected.id)
+                },
+                onCreateAndLink = { newTitle ->
+                    mountingForNodeId = null
+                    performMountNote(targetNodeId = targetNodeId, createTitle = newTitle)
+                },
+            )
+        }
     }
 
     reparentTargetNode?.let { target ->
@@ -1114,7 +1340,15 @@ fun MindMapViewer(
         MindMapDeleteConfirmDialog(
             target = target,
             nodesMap = nodesMap,
-            onMutateWithUndo = { mutateWithUndo(it) },
+            onMutateWithUndo = { action ->
+                val removedIds = collectSubtreeIds(target.id, nodesMap)
+                mutateWithUndo {
+                    action()
+                    for (rid in removedIds) {
+                        nodeLinksMap.remove(rid)
+                    }
+                }
+            },
             onDeleted = { parentId ->
                 selectedNodeId = parentId
                 pendingDeleteNode = null
