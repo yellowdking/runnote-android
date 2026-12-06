@@ -551,7 +551,7 @@ object NoteLinkGraphEngine {
                                 sourceNoteTitle = srcTitle,
                                 sourceNoteType = other.type,
                                 kind = KIND_WIKILINK,
-                                snippet = if (srcLocked) "已加锁" else extractBacklinkSnippet(other, self.title),
+                                snippet = if (srcLocked) "已加锁" else extractBacklinkSnippet(other, self.id, self.title),
                             )
                         )
                     }
@@ -609,16 +609,32 @@ object NoteLinkGraphEngine {
         )
     }
 
-    private fun extractBacklinkSnippet(source: Note, targetTitle: String): String {
+    private fun extractBacklinkSnippet(source: Note, targetId: String, targetTitle: String): String {
         val md = source.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val text = if (md.isNotBlank()) md else stripHtml(source.content["html"]?.jsonPrimitive?.contentOrNull.orEmpty())
         if (text.isBlank()) return ""
+        val cleanId = targetId.trim()
         val cleanTitle = targetTitle.trim()
         for (line in text.lines()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("```")) continue
-            if ((cleanTitle.isNotEmpty() && trimmed.contains(cleanTitle, ignoreCase = true)) || trimmed.contains(source.id)) {
-                return trimmed.take(80)
+            val hitsTarget = (cleanId.isNotEmpty() && trimmed.contains(cleanId, ignoreCase = true)) ||
+                (cleanTitle.isNotEmpty() && trimmed.contains(cleanTitle, ignoreCase = true))
+            if (hitsTarget) {
+                val readable = MD_WIKILINK_REGEX.replace(trimmed) { m ->
+                    val (_, displayTitle) = parseSingleWikiLinkTarget(m.groupValues[1])
+                    if (displayTitle.isNotEmpty()) "[[$displayTitle]]" else m.value
+                }
+                if (readable.length <= 120) return readable
+                val pos = if (cleanTitle.isNotEmpty()) readable.indexOf(cleanTitle, ignoreCase = true) else -1
+                if (pos >= 0) {
+                    val start = (pos - 36).coerceAtLeast(0)
+                    val end = (pos + cleanTitle.length + 64).coerceAtMost(readable.length)
+                    val prefix = if (start > 0) "…" else ""
+                    val suffix = if (end < readable.length) "…" else ""
+                    return "$prefix${readable.substring(start, end)}$suffix"
+                }
+                return readable.take(120)
             }
         }
         return ""
