@@ -17,6 +17,7 @@ import com.yellowdking.synctool.envelope.Manifest
 import com.yellowdking.synctool.envelope.SyncError
 import java.io.Closeable
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -111,8 +112,11 @@ class SyncEngine(
     internal val keyStore = VaultKeyStore(vault)
     private val clientMutex = Mutex()
     private val pruneMutex = Mutex()
+    private val engineClosed = AtomicBoolean(false)
     private var bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var activeClient: SyncClient? = null
+    @Volatile
     private var activeRelayUri: String = ""
 
     @Volatile
@@ -183,6 +187,9 @@ class SyncEngine(
     }
 
     private suspend fun getOrCreateClient(forceRecreate: Boolean = false): SyncClient = clientMutex.withLock {
+        if (engineClosed.get()) {
+            throw CancellationException("同步引擎已关闭")
+        }
         val uri = resolveActiveRelayUri()
         if (uri.isBlank()) {
             throw IllegalStateException("未配置中继")
@@ -201,6 +208,10 @@ class SyncEngine(
             platform = "android",
             tempDir = tempDir,
         )
+        if (engineClosed.get()) {
+            runCatching { client.close() }
+            throw CancellationException("同步引擎已关闭")
+        }
         activeClient = client
         activeRelayUri = uri
         client
@@ -1225,12 +1236,14 @@ class SyncEngine(
     }
 
     override fun close() {
+        if (!engineClosed.compareAndSet(false, true)) return
         cancelPairingOffer()
         bgScope.cancel()
         lastPruneDevicesAtMs = 0L
-        activeClient?.close()
+        val clientToClose = activeClient
         activeClient = null
         activeRelayUri = ""
+        runCatching { clientToClose?.close() }
         keyStore.clearMemoryImmediate()
         sweepTempDir()
     }
