@@ -36,6 +36,7 @@ import com.yellowdking.runnote.data.SketchStroke
 import com.yellowdking.runnote.data.TopologyGroup
 import com.yellowdking.runnote.data.TopologyLink
 import com.yellowdking.runnote.data.TopologyNode
+import com.yellowdking.runnote.data.VaultLockedException
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.formatAudioDurationMs
@@ -1350,6 +1351,9 @@ object NotePdfImageExporter {
         note: Note,
         maxHeightPx: Int = MAX_LONG_IMAGE_HEIGHT_PX,
     ): Bitmap = withContext(Dispatchers.Default) {
+        if (vault.isNoteLockedEffective(note.id)) {
+            throw VaultLockedException("笔记已加锁")
+        }
         val (commands, naturalHeight) = buildLayoutCommands(vault, note)
         val safeCap = maxHeightPx.coerceIn(600, MAX_LONG_IMAGE_HEIGHT_PX)
         val targetH = min(naturalHeight, safeCap)
@@ -1390,6 +1394,9 @@ object NotePdfImageExporter {
         note: Note,
         outputStream: OutputStream,
     ) = withContext(Dispatchers.IO) {
+        if (vault.isNoteLockedEffective(note.id)) {
+            throw VaultLockedException("笔记已加锁")
+        }
         val (commands, naturalHeight) = withContext(Dispatchers.Default) {
             buildLayoutCommands(vault, note)
         }
