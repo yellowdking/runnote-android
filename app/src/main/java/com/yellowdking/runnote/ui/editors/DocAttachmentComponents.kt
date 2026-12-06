@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,9 +27,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -404,14 +406,32 @@ internal fun DocPreviewAndEditDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        onDismissRequest = {
+            if (!saving) {
+                if (isEditing) {
+                    parsed?.let { syncDraftFromParsed(it) }
+                    isEditing = false
+                } else {
+                    onDismiss()
+                }
+            }
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        ConfigureEdgeToEdgeDialogWindow()
+        BackHandler(enabled = isEditing || saving) {
+            if (!saving) {
+                parsed?.let { syncDraftFromParsed(it) }
+                isEditing = false
+            }
+        }
         Surface(
             color = colors.bgApp,
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
                 .systemBarsPadding()
                 .imePadding(),
         ) {
@@ -641,7 +661,7 @@ internal fun DocPreviewAndEditDialog(
                                     val sheets = if (isEditing) draftSheets else p.sheets
                                     val safeShIdx = curSheetIdx.coerceIn(0, (sheets.size - 1).coerceAtLeast(0))
                                     val curSheet = sheets.getOrElse(safeShIdx) { OfficeSheetData("Sheet1", listOf(listOf(""))) }
-                                    val rows = curSheet.rows.ifEmpty { listOf(listOf("")) }
+                                    val rows = curSheet.rows.ifEmpty { listOf(listOf("") }
                                     val colCount = rows.maxOf { it.size }.coerceAtLeast(1)
 
                                     Column(
@@ -699,7 +719,7 @@ internal fun DocPreviewAndEditDialog(
                                         }
 
                                         val hScroll = rememberScrollState()
-                                        val vScroll = rememberScrollState()
+                                        val gridWidth = 42.dp + 116.dp * colCount
                                         Surface(
                                             shape = RoundedCornerShape(12.dp),
                                             color = colors.bgSurface,
@@ -709,10 +729,13 @@ internal fun DocPreviewAndEditDialog(
                                             Column(
                                                 modifier = Modifier
                                                     .fillMaxSize()
-                                                    .verticalScroll(vScroll)
                                                     .horizontalScroll(hScroll),
                                             ) {
-                                                Row(modifier = Modifier.background(colors.bgInset)) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .width(gridWidth)
+                                                        .background(colors.bgInset),
+                                                ) {
                                                     Box(
                                                         modifier = Modifier
                                                             .width(42.dp)
@@ -739,49 +762,56 @@ internal fun DocPreviewAndEditDialog(
                                                         }
                                                     }
                                                 }
-                                                rows.forEachIndexed { rIdx, row ->
-                                                    Row {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .width(42.dp)
-                                                                .heightIn(min = 36.dp)
-                                                                .background(colors.bgInset)
-                                                                .border(0.5.dp, colors.borderSubtle)
-                                                                .padding(6.dp),
-                                                            contentAlignment = Alignment.Center,
-                                                        ) {
-                                                            Text("${rIdx + 1}", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
-                                                        }
-                                                        for (cIdx in 0 until colCount) {
-                                                            val cellVal = row.getOrElse(cIdx) { "" }
+                                                LazyColumn(
+                                                    modifier = Modifier
+                                                        .width(gridWidth)
+                                                        .weight(1f),
+                                                ) {
+                                                    itemsIndexed(rows) { rIdx, row ->
+                                                        Row(modifier = Modifier.width(gridWidth)) {
                                                             Box(
                                                                 modifier = Modifier
-                                                                    .width(116.dp)
+                                                                    .width(42.dp)
                                                                     .heightIn(min = 36.dp)
+                                                                    .background(colors.bgInset)
                                                                     .border(0.5.dp, colors.borderSubtle)
-                                                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                                                contentAlignment = Alignment.CenterStart,
+                                                                    .padding(6.dp),
+                                                                contentAlignment = Alignment.Center,
                                                             ) {
-                                                                if (isEditing) {
-                                                                    BasicTextField(
-                                                                        value = cellVal,
-                                                                        onValueChange = { nextVal ->
-                                                                            val mutableRows = rows.map { r ->
-                                                                                (0 until colCount).map { ci -> r.getOrElse(ci) { "" } }.toMutableList()
-                                                                            }.toMutableList()
-                                                                            mutableRows[rIdx][cIdx] = nextVal
-                                                                            draftSheets[safeShIdx] = curSheet.copy(rows = mutableRows)
-                                                                        },
-                                                                        textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.textPrimary),
-                                                                        cursorBrush = SolidColor(colors.accent),
-                                                                        modifier = Modifier.fillMaxWidth(),
-                                                                    )
-                                                                } else {
-                                                                    Text(
-                                                                        text = cellVal,
-                                                                        style = MaterialTheme.typography.bodySmall,
-                                                                        color = colors.textPrimary,
-                                                                    )
+                                                                Text("${rIdx + 1}", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                                                            }
+                                                            for (cIdx in 0 until colCount) {
+                                                                val cellVal = row.getOrElse(cIdx) { "" }
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .width(116.dp)
+                                                                        .heightIn(min = 36.dp)
+                                                                        .border(0.5.dp, colors.borderSubtle)
+                                                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                                    contentAlignment = Alignment.CenterStart,
+                                                                ) {
+                                                                    if (isEditing) {
+                                                                        BasicTextField(
+                                                                            value = cellVal,
+                                                                            onValueChange = { nextVal ->
+                                                                                val mutableRows = rows.toMutableList()
+                                                                                val updatedRow = (0 until colCount).map { ci ->
+                                                                                    if (ci == cIdx) nextVal else row.getOrElse(ci) { "" }
+                                                                                }
+                                                                                mutableRows[rIdx] = updatedRow
+                                                                                draftSheets[safeShIdx] = curSheet.copy(rows = mutableRows)
+                                                                            },
+                                                                            textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.textPrimary),
+                                                                            cursorBrush = SolidColor(colors.accent),
+                                                                            modifier = Modifier.width(100.dp),
+                                                                        )
+                                                                    } else {
+                                                                        Text(
+                                                                            text = cellVal,
+                                                                            style = MaterialTheme.typography.bodySmall,
+                                                                            color = colors.textPrimary,
+                                                                        )
+                                                                    }
                                                                 }
                                                             }
                                                         }

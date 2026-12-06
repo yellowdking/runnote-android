@@ -98,6 +98,8 @@ import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.TagChip
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,8 +109,40 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+class ActiveEditorFlushRegistry {
+    @Volatile var discardOnDispose: Boolean = false
+    private val flushCallbacks = CopyOnWriteArrayList<() -> Unit>()
+    private val recordingFinalizers = CopyOnWriteArrayList<() -> Unit>()
+
+    fun registerFlush(cb: () -> Unit): () -> Unit {
+        flushCallbacks.add(cb)
+        return { flushCallbacks.remove(cb) }
+    }
+
+    fun registerRecordingFinalizer(cb: () -> Unit): () -> Unit {
+        recordingFinalizers.add(cb)
+        return { recordingFinalizers.remove(cb) }
+    }
+
+    fun finalizeActiveRecordings() {
+        if (discardOnDispose) return
+        for (cb in recordingFinalizers) {
+            runCatching { cb() }
+        }
+    }
+
+    fun flushAll() {
+        finalizeActiveRecordings()
+        for (cb in flushCallbacks) {
+            runCatching { cb() }
+        }
+    }
+}
+
 data class EditorChromeHost(
     val vault: VaultManager? = null,
+    val flushRegistry: ActiveEditorFlushRegistry = ActiveEditorFlushRegistry(),
+    val enqueueSaveTask: (((suspend () -> Unit)) -> Unit)? = null,
     val awaitPendingSave: (suspend () -> Unit)? = null,
     val onFlushPending: (() -> Unit)? = null,
     val onShareText: (() -> Unit)? = null,
@@ -434,6 +468,7 @@ fun EditorTopBar(
                         },
                         onClick = {
                             menuExpanded = false
+                            host.flushRegistry.discardOnDispose = true
                             effOnFlushPending?.invoke()
                             onDeleteNote()
                         },
@@ -480,12 +515,16 @@ fun EditorTopBar(
         AlertDialog(
             onDismissRequest = { showPermanentDeleteConfirm = false },
             containerColor = colors.bgSurface,
-            title = { Text("彻底删除", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("彻底删除", color = colors.textPrimary)
+            },
             text = { Text("删除后无法恢复。", color = colors.textSecondary) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showPermanentDeleteConfirm = false
+                        host.flushRegistry.discardOnDispose = true
                         effOnPermanentDelete?.invoke()
                     },
                 ) {
@@ -534,6 +573,7 @@ private fun NotebookAndTagsSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        SyncDialogWindowSecureFlag()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -688,6 +728,7 @@ private fun VersionHistorySheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        SyncDialogWindowSecureFlag()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
