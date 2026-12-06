@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import com.yellowdking.runnote.core.search.DocTextCacheEnvelope
 import com.yellowdking.runnote.core.search.FtsSearchEngine
@@ -105,6 +106,7 @@ class VaultManager internal constructor(
     private var manifest: VaultManifest? = null
     private var config: AppConfig = AppConfig()
     private val index: MutableMap<String, NoteSummary> = LinkedHashMap()
+    private val unlockedNoteIds: MutableSet<String> = HashSet()
     private val lastSnapshotMeta: MutableMap<String, Pair<Long, String>> = HashMap()
     private val assetMimeCache = ConcurrentHashMap<String, String>()
     private val docTextCache = ConcurrentHashMap<String, String>()
@@ -177,13 +179,40 @@ class VaultManager internal constructor(
         VaultCrypto.atomicWriteBytes(docTextCacheFile, blob)
     }
 
+    private fun isNoteLockedEffectiveLocked(noteId: String): Boolean {
+        val cleanId = noteId.trim()
+        if (cleanId.isEmpty() || cleanId in unlockedNoteIds) return false
+        val summary = index[cleanId]
+        if (summary != null) {
+            return summary.noteLocked
+        }
+        val key = dek ?: return false
+        if (!SAFE_ID_REGEX.matches(cleanId)) return false
+        val file = File(notesDir, "$cleanId.rn")
+        if (!file.isFile) return false
+        val note = runCatching {
+            VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, cleanId)
+        }.getOrNull() ?: return false
+        return NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null
+    }
+
+    fun isNoteLockedEffective(noteId: String): Boolean = lock.withLock {
+        requireUnlocked()
+        isNoteLockedEffectiveLocked(noteId)
+    }
+
     private fun indexNoteIntoFtsLocked(summary: NoteSummary, note: Note?, key: ByteArray) {
         if (summary.trashed) {
             ftsEngine.removeNote(summary.id)
             return
         }
+        val lockedEff = summary.noteLocked && summary.id !in unlockedNoteIds
+        if (lockedEff) {
+            ftsEngine.upsertNote(summary = summary, note = null, isLockedEffective = true)
+            return
+        }
         var cacheMutated = false
-        ftsEngine.upsertNote(summary = summary, note = note) { doc ->
+        ftsEngine.upsertNote(summary = summary, note = note, isLockedEffective = false) { doc ->
             val aid = doc.assetId.trim().lowercase()
             if (!ASSET_ID_REGEX.matches(aid)) return@upsertNote ""
             docTextCache[aid]?.let { return@upsertNote it }
@@ -223,6 +252,11 @@ class VaultManager internal constructor(
         var cacheMutated = false
         for (summary in index.values) {
             if (summary.trashed) continue
+            val lockedEff = summary.noteLocked && summary.id !in unlockedNoteIds
+            if (lockedEff) {
+                ftsEngine.upsertNote(summary = summary, note = null, isLockedEffective = true)
+                continue
+            }
             val nFile = File(notesDir, "${summary.id}.rn")
             val note = if (nFile.isFile) {
                 runCatching {
@@ -231,7 +265,7 @@ class VaultManager internal constructor(
             } else {
                 null
             }
-            ftsEngine.upsertNote(summary = summary, note = note) { doc ->
+            ftsEngine.upsertNote(summary = summary, note = note, isLockedEffective = false) { doc ->
                 val aid = doc.assetId.trim().lowercase()
                 if (!ASSET_ID_REGEX.matches(aid)) return@upsertNote ""
                 docTextCache[aid]?.let { return@upsertNote it }
@@ -357,6 +391,7 @@ class VaultManager internal constructor(
         stateEpoch++
         config = AppConfig()
         index.clear()
+        unlockedNoteIds.clear()
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
         docTextCache.clear()
@@ -423,6 +458,7 @@ class VaultManager internal constructor(
                 pendingSyncStateMigration = null
             }
         }
+        unlockedNoteIds.clear()
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
         docTextCache.clear()
@@ -511,6 +547,7 @@ class VaultManager internal constructor(
         pendingSyncStateMigration = null
         stateEpoch++
         index.clear()
+        unlockedNoteIds.clear()
         config = AppConfig()
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
@@ -528,6 +565,7 @@ class VaultManager internal constructor(
         pendingSyncStateMigration = null
         stateEpoch++
         index.clear()
+        unlockedNoteIds.clear()
         config = AppConfig()
         manifest = null
         lastSnapshotMeta.clear()
@@ -887,6 +925,7 @@ class VaultManager internal constructor(
                 createdAt = raw.createdAt.ifBlank { now },
                 updatedAt = raw.updatedAt.ifBlank { now },
                 sortOrder = sortVal,
+                noteLock = NotePrivacyLockEngine.normalizeNoteLock(raw.noteLock),
             )
             val cleanOcr = prevOcrText.ifEmpty { cleanNote.syncMeta.ocrText }.take(4000)
             val withSync = cleanNote.copy(syncMeta = normalizeSyncMeta(cleanNote.syncMeta, cleanNote).copy(ocrText = cleanOcr))
@@ -988,7 +1027,7 @@ class VaultManager internal constructor(
         val dailyTitle = QuickCaptureHelper.dailySummaryTitle(dateStr)
         val stampedBlock = "**${timeStr.trim()}**\n$entryMarkdown"
         val existingSummary = listNotes(trashed = false, type = "text")
-            .firstOrNull { it.title.trim() == dailyTitle }
+            .firstOrNull { it.title.trim() == dailyTitle && !it.noteLocked }
 
         if (existingSummary == null) {
             return@withLock createNote(
@@ -1095,7 +1134,7 @@ class VaultManager internal constructor(
         }
         val stampedBlock = "**${timeStr.trim()}**\n$entryBody"
         val existingSummary = listNotes(trashed = false, type = "text")
-            .firstOrNull { it.title.trim() == dailyTitle }
+            .firstOrNull { it.title.trim() == dailyTitle && !it.noteLocked }
 
         if (existingSummary == null) {
             return@withLock createNote(
@@ -1181,10 +1220,11 @@ class VaultManager internal constructor(
                 updatedAt = now,
                 sortOrder = sortVal,
                 conflictOf = note.conflictOf ?: existingDisk?.conflictOf,
+                noteLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock),
             )
 
             val prevSync = normalizeSyncMeta(existingDisk?.syncMeta ?: note.syncMeta, existingDisk ?: cleanBase)
-            val prevOcr = (existingMeta?.ocrText ?: existingDisk?.syncMeta?.ocrText.orEmpty()).take(4000)
+            val prevOcr = (existingMeta?.ocrText?.ifEmpty { null } ?: existingDisk?.syncMeta?.ocrText.orEmpty()).take(4000)
             val newHash = computeNoteContentHash(cleanBase)
             val nextSync = if (existingDisk != null && newHash != prevSync.contentHash) {
                 prevSync.copy(rev = prevSync.rev + 1, contentHash = newHash, ocrText = prevOcr)
@@ -1216,6 +1256,7 @@ class VaultManager internal constructor(
             path.delete()
             noteHistoryDir(noteId).deleteRecursively()
             lastSnapshotMeta.remove(noteId)
+            unlockedNoteIds.remove(noteId)
             index.remove(noteId)
             ftsEngine.removeNote(noteId)
             persistIndex()
@@ -1270,6 +1311,7 @@ class VaultManager internal constructor(
             noteFile(nid).delete()
             noteHistoryDir(nid).deleteRecursively()
             lastSnapshotMeta.remove(nid)
+            unlockedNoteIds.remove(nid)
             index.remove(nid)
             ftsEngine.removeNote(nid)
         }
@@ -1279,6 +1321,10 @@ class VaultManager internal constructor(
     }
 
     fun duplicateNote(noteId: String): Note = lock.withLock {
+        requireUnlocked()
+        if (isNoteLockedEffectiveLocked(noteId)) {
+            throw VaultLockedException("笔记已加锁")
+        }
         val src = getNote(noteId)
         createNote(
             type = src.type,
@@ -1287,6 +1333,116 @@ class VaultManager internal constructor(
             tags = src.tags,
             content = src.content,
         )
+    }
+
+    // ---- Per-Note Secondary Privacy Lock ----
+
+    @JvmOverloads
+    fun setNoteLock(
+        noteId: String,
+        passcode: String,
+        biometricAllowed: Boolean = true,
+        currentPasscode: String = "",
+    ): NoteSummary = lock.withLock {
+        requireUnlocked()
+        val cleanId = noteId.trim()
+        val existing = getNote(cleanId)
+        val existingLock = NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock)
+        if (existingLock != null) {
+            val mustVerify = isNoteLockedEffectiveLocked(cleanId) || currentPasscode.isNotEmpty()
+            if (mustVerify && !NotePrivacyLockEngine.verifyNotePasscode(cleanId, currentPasscode, existingLock)) {
+                throw VaultAuthException("口令错误")
+            }
+        }
+        val newLock = NotePrivacyLockEngine.createNoteLockInfo(
+            noteId = cleanId,
+            passcode = passcode,
+            biometricAllowed = biometricAllowed,
+            nowIso = utcNowIso(),
+        )
+        unlockedNoteIds.add(cleanId)
+        saveNote(existing.copy(noteLock = newLock), skipAutoHistory = true)
+    }
+
+    fun unlockNoteWithPasscode(noteId: String, passcode: String): Note = lock.withLock {
+        withDek { key ->
+            val cleanId = noteId.trim()
+            val note = getNote(cleanId)
+            val normLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock)
+                ?: return@withDek note
+            if (!NotePrivacyLockEngine.verifyNotePasscode(cleanId, passcode, normLock)) {
+                throw VaultAuthException("口令错误")
+            }
+            unlockedNoteIds.add(cleanId)
+            val summary = index[cleanId] ?: makeNoteSummary(note)
+            index[cleanId] = summary
+            indexNoteIntoFtsLocked(summary, note, key)
+            notifyVaultMutated()
+            note
+        }
+    }
+
+    fun unlockNoteWithBiometrics(noteId: String): Note = lock.withLock {
+        withDek { key ->
+            val cleanId = noteId.trim()
+            val note = getNote(cleanId)
+            val normLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock)
+                ?: return@withDek note
+            if (!normLock.biometricAllowed) {
+                throw VaultAuthException("未允许生物识别")
+            }
+            unlockedNoteIds.add(cleanId)
+            val summary = index[cleanId] ?: makeNoteSummary(note)
+            index[cleanId] = summary
+            indexNoteIntoFtsLocked(summary, note, key)
+            notifyVaultMutated()
+            note
+        }
+    }
+
+    fun relockNote(noteId: String): NoteSummary = lock.withLock {
+        withDek { key ->
+            val cleanId = noteId.trim()
+            val note = getNote(cleanId)
+            unlockedNoteIds.remove(cleanId)
+            val summary = index[cleanId] ?: makeNoteSummary(note)
+            index[cleanId] = summary
+            indexNoteIntoFtsLocked(summary, note, key)
+            notifyVaultMutated()
+            summary
+        }
+    }
+
+    @JvmOverloads
+    fun removeNoteLock(
+        noteId: String,
+        passcode: String = "",
+        biometricVerified: Boolean = false,
+    ): NoteSummary = lock.withLock {
+        requireUnlocked()
+        val cleanId = noteId.trim()
+        val existing = getNote(cleanId)
+        val existingLock = NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock)
+        if (existingLock == null) {
+            unlockedNoteIds.remove(cleanId)
+            return@withLock index[cleanId] ?: makeNoteSummary(existing)
+        }
+        when {
+            passcode.isNotEmpty() -> {
+                if (!NotePrivacyLockEngine.verifyNotePasscode(cleanId, passcode, existingLock)) {
+                    throw VaultAuthException("口令错误")
+                }
+            }
+            biometricVerified -> {
+                if (!existingLock.biometricAllowed) {
+                    throw VaultAuthException("未允许生物识别")
+                }
+            }
+            cleanId in unlockedNoteIds -> Unit
+            else -> throw VaultAuthException("口令错误")
+        }
+        unlockedNoteIds.remove(cleanId)
+        saveNote(existing.copy(noteLock = null), skipAutoHistory = true)
     }
 
     fun moveNoteOrder(noteId: String, direction: Int): List<NoteSummary> = lock.withLock {
@@ -1358,37 +1514,44 @@ class VaultManager internal constructor(
 
     fun getNoteOcrText(noteId: String): String = lock.withLock {
         requireUnlocked()
-        index[noteId]?.ocrText.orEmpty()
+        if (isNoteLockedEffectiveLocked(noteId)) return@withLock ""
+        val fromIndex = index[noteId]?.ocrText.orEmpty()
+        if (fromIndex.isNotEmpty()) return@withLock fromIndex
+        runCatching { getNote(noteId).syncMeta.ocrText }.getOrDefault("")
     }
 
     fun updateNoteOcrText(noteId: String, ocrText: String, append: Boolean = true): NoteSummary = lock.withLock {
         withDek { key ->
             val entry = index[noteId] ?: throw NoSuchElementException("找不到该笔记")
+            val file = noteFile(noteId)
+            val diskNote = if (file.isFile) {
+                runCatching {
+                    VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, noteId)
+                }.getOrNull()
+            } else {
+                null
+            }
+            val prevOcr = entry.ocrText.ifEmpty { diskNote?.syncMeta?.ocrText.orEmpty() }
             val cleaned = ocrText.replace(Regex("\\s+"), " ").trim()
-            val merged = if (append && entry.ocrText.isNotBlank()) {
-                if (cleaned.isNotEmpty() && cleaned !in entry.ocrText) "${entry.ocrText} $cleaned".trim() else entry.ocrText
+            val merged = if (append && prevOcr.isNotBlank()) {
+                if (cleaned.isNotEmpty() && cleaned !in prevOcr) "$prevOcr $cleaned".trim() else prevOcr
             } else {
                 cleaned
             }.take(4000)
-            if (merged != entry.ocrText) {
-                val file = noteFile(noteId)
-                if (file.isFile) {
-                    try {
-                        val cur = VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, noteId)
-                        val sm = normalizeSyncMeta(cur.syncMeta, cur)
-                        if (sm.ocrText != merged) {
-                            val updatedNote = cur.copy(syncMeta = sm.copy(ocrText = merged))
-                            VaultCrypto.atomicWriteBytes(
-                                file,
-                                VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, noteId),
-                            )
-                        }
-                    } catch (_: VaultCorruptionException) {
+            if (merged != prevOcr) {
+                if (diskNote != null) {
+                    val sm = normalizeSyncMeta(diskNote.syncMeta, diskNote)
+                    if (sm.ocrText != merged) {
+                        val updatedNote = diskNote.copy(syncMeta = sm.copy(ocrText = merged))
+                        VaultCrypto.atomicWriteBytes(
+                            file,
+                            VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, noteId),
+                        )
                     }
                 }
-                val updated = entry.copy(ocrText = merged)
+                val updated = entry.copy(ocrText = if (entry.noteLocked) "" else merged)
                 index[noteId] = updated
-                ftsEngine.updateSummaryAndOcr(updated)
+                ftsEngine.updateSummaryAndOcr(updated, rawOcrOverride = merged)
                 persistIndex()
                 return@withDek updated
             }
@@ -1418,7 +1581,8 @@ class VaultManager internal constructor(
             val tsMs = System.currentTimeMillis()
             val randHex = ByteArray(4).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
             val vid = "${tsMs}_$randHex"
-            val (_, excerpt) = extractSearchAndExcerpt(note)
+            val (_, rawExcerpt) = extractSearchAndExcerpt(note)
+            val excerpt = if (NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null) "已加锁" else rawExcerpt
             val fp = computeNoteContentHash(note)
             val rec = NoteVersion(
                 versionId = vid,
@@ -1597,7 +1761,7 @@ class VaultManager internal constructor(
                 autoPush = autoPush ?: (prevPeer?.autoPush ?: false),
                 syncedAssetIds = mergedSyncedAssets,
             )
-            val prevOcr = (index[noteId]?.ocrText ?: sm.ocrText).take(4000)
+            val prevOcr = (index[noteId]?.ocrText?.ifEmpty { null } ?: sm.ocrText).take(4000)
             val nextSync = sm.copy(
                 contentHash = localHash,
                 baseHash = curHash,
@@ -1609,7 +1773,7 @@ class VaultManager internal constructor(
             VaultCrypto.atomicWriteBytes(noteFile(noteId), VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, noteId))
             val summary = makeNoteSummary(updatedNote, prevOcrText = prevOcr)
             index[noteId] = summary
-            ftsEngine.updateSummaryAndOcr(summary)
+            ftsEngine.updateSummaryAndOcr(summary, rawOcrOverride = prevOcr)
             persistIndex()
             summary
         }
@@ -1637,7 +1801,7 @@ class VaultManager internal constructor(
             val updatedPeers = LinkedHashMap(sm.peers)
             updatedPeers[cleanPeerId] = prevPeer?.copy(autoPush = enabled)
                 ?: SyncPeerInfo(label = "已配对设备", autoPush = enabled)
-            val prevOcr = (index[noteId]?.ocrText ?: sm.ocrText).take(4000)
+            val prevOcr = (index[noteId]?.ocrText?.ifEmpty { null } ?: sm.ocrText).take(4000)
             val updatedNote = note.copy(syncMeta = sm.copy(peers = updatedPeers, ocrText = prevOcr))
             VaultCrypto.atomicWriteBytes(
                 noteFile(noteId),
@@ -1685,6 +1849,12 @@ class VaultManager internal constructor(
         incomingSyncedAssetIds: List<String> = emptyList(),
     ): IncomingMergeResult = lock.withLock {
         withDek { key ->
+            val cleanIncId = incomingNote.id.trim()
+            val prevLock = if (cleanIncId.isNotEmpty() && SAFE_ID_REGEX.matches(cleanIncId) && File(notesDir, "$cleanIncId.rn").isFile) {
+                runCatching { getNote(cleanIncId).noteLock }.getOrNull()?.let(NotePrivacyLockEngine::normalizeNoteLock)
+            } else {
+                null
+            }
             val res = mergeIncomingSyncNoteInternal(
                 notesDir = notesDir,
                 index = index,
@@ -1717,8 +1887,15 @@ class VaultManager internal constructor(
                 },
                 persistIndexFn = { persistIndex() },
             )
+            val nextLock = NotePrivacyLockEngine.normalizeNoteLock(res.note.noteLock)
+            if (nextLock == null) {
+                unlockedNoteIds.remove(res.note.id)
+            } else if (prevLock == null || prevLock.verifier != nextLock.verifier || prevLock.salt != nextLock.salt) {
+                unlockedNoteIds.remove(res.note.id)
+            }
             indexNoteIntoFtsLocked(res.summary, res.note, key)
             res.conflictCopy?.let { cc ->
+                unlockedNoteIds.remove(cc.id)
                 val ccNote = runCatching { getNote(cc.id) }.getOrNull()
                 indexNoteIntoFtsLocked(cc, ccNote, key)
             }
