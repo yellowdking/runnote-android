@@ -29,6 +29,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Delete
@@ -89,6 +91,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteVersion
 import com.yellowdking.runnote.data.NoteVersionSummary
@@ -155,6 +158,8 @@ data class EditorChromeHost(
     val onPermanentDelete: (() -> Unit)? = null,
     val onOpenNoteById: ((String) -> Unit)? = null,
     val onOpenOrCreateWikiLink: ((String) -> Unit)? = null,
+    val isNoteLockedConfig: Boolean = false,
+    val onLockActionClick: (() -> Unit)? = null,
 )
 
 val LocalEditorChromeHost = staticCompositionLocalOf { EditorChromeHost() }
@@ -246,6 +251,7 @@ fun EditorTopBar(
     onRestoreFromTrash: (() -> Unit)? = null,
     onPermanentDelete: (() -> Unit)? = null,
     onFlushPending: (() -> Unit)? = null,
+    onLockActionClick: (() -> Unit)? = null,
     extraActions: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
@@ -259,6 +265,8 @@ fun EditorTopBar(
     val effOnNoteRestored = onNoteRestored ?: host.onNoteRestored
     val effOnRestoreFromTrash = onRestoreFromTrash ?: host.onRestoreFromTrash
     val effOnPermanentDelete = onPermanentDelete ?: host.onPermanentDelete
+    val effOnLockActionClick = onLockActionClick ?: host.onLockActionClick
+    val hasNoteLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null || host.isNoteLockedConfig
 
     var menuExpanded by remember { mutableStateOf(false) }
     var showMetaSheet by remember { mutableStateOf(false) }
@@ -337,6 +345,20 @@ fun EditorTopBar(
                 }
             } else {
                 extraActions?.invoke(this)
+                if (effOnLockActionClick != null && (extraActions == null || hasNoteLock)) {
+                    IconButton(
+                        onClick = {
+                            effOnFlushPending?.invoke()
+                            effOnLockActionClick()
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (hasNoteLock) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                            contentDescription = if (hasNoteLock) "已加锁" else "加锁",
+                            tint = if (hasNoteLock) colors.accent else colors.textMuted,
+                        )
+                    }
+                }
                 if (effVault != null) {
                     IconButton(onClick = {
                         effOnFlushPending?.invoke()
@@ -438,6 +460,28 @@ fun EditorTopBar(
                         )
                     }
                 } else {
+                    if (effOnLockActionClick != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (hasNoteLock) "已加锁" else "加锁",
+                                    color = if (hasNoteLock) colors.accent else colors.textPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (hasNoteLock) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                                    contentDescription = null,
+                                    tint = if (hasNoteLock) colors.accent else colors.textSecondary,
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                effOnFlushPending?.invoke()
+                                effOnLockActionClick()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("笔记本与标签", color = colors.textPrimary) },
                         onClick = {
