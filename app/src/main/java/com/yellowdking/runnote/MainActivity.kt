@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.yellowdking.runnote.core.export.NotePdfImageExporter
 import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.todo.TodoAggregator
 import com.yellowdking.runnote.core.todo.TodoItemEntry
@@ -61,6 +62,10 @@ import com.yellowdking.runnote.data.makeNoteSummary
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.purgeTemporaryExportCache
 import com.yellowdking.runnote.sync.SyncEngine
+import com.yellowdking.runnote.ui.components.LockedNoteGateScreen
+import com.yellowdking.runnote.ui.components.ManageNoteLockSheet
+import com.yellowdking.runnote.ui.components.RemoveNoteLockDialog
+import com.yellowdking.runnote.ui.components.SetNoteLockDialog
 import com.yellowdking.runnote.ui.editors.ActiveEditorFlushRegistry
 import com.yellowdking.runnote.ui.editors.EditorChromeHost
 import com.yellowdking.runnote.ui.editors.MindMapViewer
@@ -319,6 +324,7 @@ private fun RunNoteApp(
     val editorBackStack = remember { mutableStateListOf<String>() }
     var route by remember { mutableStateOf<AppRoute>(AppRoute.List) }
     var editorMountToken by remember { mutableIntStateOf(0) }
+    var noteLockStateVersion by remember { mutableIntStateOf(0) }
     var openingNote by remember { mutableStateOf(false) }
     var currentEditorFlushRegistry by remember { mutableStateOf<ActiveEditorFlushRegistry?>(null) }
 
@@ -386,6 +392,10 @@ private fun RunNoteApp(
     }
 
     fun openShareSheetFor(target: NoteSummary?) {
+        if (target != null && vault.isUnlocked && vault.isNoteLockedEffective(target.id)) {
+            scope.launch { snackbarHostState.showSnackbar("已加锁") }
+            return
+        }
         shareTargetNote = target
         shareTargetNoteId = target?.id
         showShareSheet = true
@@ -409,6 +419,7 @@ private fun RunNoteApp(
     fun clearSessionUiState() {
         cancelAllAutoPush()
         editorMountToken++
+        noteLockStateVersion++
         showQuickCaptureSheet = false
         closeShareSheet()
         pendingExportNote = null
@@ -565,6 +576,10 @@ private fun RunNoteApp(
     }
 
     fun shareNoteAsMarkdown(note: Note) {
+        if (vault.isUnlocked && vault.isNoteLockedEffective(note.id)) {
+            showError("已加锁")
+            return
+        }
         currentEditorFlushRegistry?.flushAll()
         scope.launch {
             saveCoordinator.awaitIdle()
@@ -644,6 +659,10 @@ private fun RunNoteApp(
     }
 
     fun triggerExportNotePdf(note: Note) {
+        if (vault.isUnlocked && vault.isNoteLockedEffective(note.id)) {
+            showError("已加锁")
+            return
+        }
         currentEditorFlushRegistry?.flushAll()
         scope.launch {
             saveCoordinator.awaitIdle()
@@ -666,6 +685,10 @@ private fun RunNoteApp(
     }
 
     fun triggerExportNoteLongImage(note: Note) {
+        if (vault.isUnlocked && vault.isNoteLockedEffective(note.id)) {
+            showError("已加锁")
+            return
+        }
         currentEditorFlushRegistry?.flushAll()
         scope.launch {
             saveCoordinator.awaitIdle()
@@ -723,12 +746,23 @@ private fun RunNoteApp(
         }
     }
 
-    LaunchedEffect(vaultStatus.exists, vaultStatus.authMode, vaultStatus.unlocked, config.idleLockMin, showShareSheet) {
+    val activeEditorHasLock = (route as? AppRoute.Editor)?.let {
+        NotePrivacyLockEngine.normalizeNoteLock(it.note.noteLock) != null
+    } == true
+
+    LaunchedEffect(
+        vaultStatus.exists,
+        vaultStatus.authMode,
+        vaultStatus.unlocked,
+        config.idleLockMin,
+        showShareSheet,
+        activeEditorHasLock,
+    ) {
         onUpdateSecurityState(
             vaultStatus.hasPassword,
             vaultStatus.unlocked,
             config.idleLockMin,
-            showShareSheet,
+            showShareSheet || activeEditorHasLock,
         )
     }
 
@@ -799,7 +833,11 @@ private fun RunNoteApp(
                             runCatching { vault.getNote(savedNoteId!!) }.getOrNull()
                         }
                         if (restoredNote != null) {
-                            latestEditedNotes[restoredNote.id] = restoredNote
+                            if (!vault.isNoteLockedEffective(restoredNote.id)) {
+                                latestEditedNotes[restoredNote.id] = restoredNote
+                            } else {
+                                latestEditedNotes.remove(restoredNote.id)
+                            }
                             editorMountToken++
                             navigateTo(AppRoute.Editor(restoredNote))
                         } else {
@@ -869,8 +907,14 @@ private fun RunNoteApp(
                 if (diskNote == null) {
                     latestEditedNotes.remove(nid)
                     navigateTo(AppRoute.List)
+                } else if (vault.isNoteLockedEffective(nid)) {
+                    latestEditedNotes.remove(nid)
+                    noteLockStateVersion++
+                    editorMountToken++
+                    navigateTo(AppRoute.Editor(diskNote))
                 } else if (diskNote.syncMeta.contentHash != curHash) {
                     latestEditedNotes[nid] = diskNote
+                    noteLockStateVersion++
                     editorMountToken++
                     navigateTo(AppRoute.Editor(diskNote))
                 }
@@ -905,7 +949,7 @@ private fun RunNoteApp(
 
     RunNoteTheme(
         themeMode = config.theme,
-        windowSecure = vaultStatus.hasPassword,
+        windowSecure = vaultStatus.hasPassword || activeEditorHasLock,
         onNotifyUserActivity = onUserActivity,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -993,7 +1037,11 @@ private fun RunNoteApp(
                         latestEditedNotes.remove(closingId)
                     }
                     if (prevNote != null && !prevNote.trashed) {
-                        latestEditedNotes[prevNote.id] = prevNote
+                        if (!vault.isNoteLockedEffective(prevNote.id)) {
+                            latestEditedNotes[prevNote.id] = prevNote
+                        } else {
+                            latestEditedNotes.remove(prevNote.id)
+                        }
                         editorMountToken++
                         navigateTo(AppRoute.Editor(prevNote))
                         refreshData()
@@ -1159,7 +1207,11 @@ private fun RunNoteApp(
                             }
                             openingNote = false
                             res.onSuccess { full ->
-                                latestEditedNotes[full.id] = full
+                                if (!vault.isNoteLockedEffective(full.id)) {
+                                    latestEditedNotes[full.id] = full
+                                } else {
+                                    latestEditedNotes.remove(full.id)
+                                }
                                 editorMountToken++
                                 navigateTo(AppRoute.Editor(full))
                             }.onFailure { err ->
@@ -1372,7 +1424,11 @@ private fun RunNoteApp(
                                 editorBackStack.clear()
                                 returnToGraphFromEditor = false
                                 returnToTodoFromEditor = true
-                                latestEditedNotes[full.id] = full
+                                if (!vault.isNoteLockedEffective(full.id)) {
+                                    latestEditedNotes[full.id] = full
+                                } else {
+                                    latestEditedNotes.remove(full.id)
+                                }
                                 editorMountToken++
                                 navigateTo(AppRoute.Editor(full))
                             }.onFailure { err ->
@@ -1400,7 +1456,11 @@ private fun RunNoteApp(
                                 editorBackStack.clear()
                                 returnToTodoFromEditor = false
                                 returnToGraphFromEditor = true
-                                latestEditedNotes[full.id] = full
+                                if (!vault.isNoteLockedEffective(full.id)) {
+                                    latestEditedNotes[full.id] = full
+                                } else {
+                                    latestEditedNotes.remove(full.id)
+                                }
                                 editorMountToken++
                                 navigateTo(AppRoute.Editor(full))
                             }.onFailure { err ->
@@ -1413,9 +1473,62 @@ private fun RunNoteApp(
 
             is AppRoute.Editor -> {
                 val activeNote = currentRoute.note
+                val isEditorNoteLocked = remember(
+                    activeNote.id,
+                    noteLockStateVersion,
+                    editorMountToken,
+                    vaultStatus.unlocked,
+                ) {
+                    vault.isUnlocked && vault.isNoteLockedEffective(activeNote.id)
+                }
+
+                if (isEditorNoteLocked) {
+                    val gateLockInfo = NotePrivacyLockEngine.normalizeNoteLock(activeNote.noteLock)
+                    DisposableEffect(activeNote.id) {
+                        currentEditorFlushRegistry = null
+                        onDispose {}
+                    }
+                    LockedNoteGateScreen(
+                        noteTitle = activeNote.title,
+                        biometricAllowed = gateLockInfo?.biometricAllowed == true,
+                        onBack = { navigateBackFromEditor(activeNote.id) },
+                        onUnlockPasscode = { passcode ->
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.unlockNoteWithPasscode(activeNote.id, passcode) }
+                                }
+                            }
+                            res.map { unlocked ->
+                                latestEditedNotes[unlocked.id] = unlocked
+                                noteLockStateVersion++
+                                editorMountToken++
+                                navigateTo(AppRoute.Editor(unlocked))
+                                refreshData()
+                            }
+                        },
+                        onUnlockBiometric = {
+                            val res = saveCoordinator.mutex.withLock {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { vault.unlockNoteWithBiometrics(activeNote.id) }
+                                }
+                            }
+                            res.map { unlocked ->
+                                latestEditedNotes[unlocked.id] = unlocked
+                                noteLockStateVersion++
+                                editorMountToken++
+                                navigateTo(AppRoute.Editor(unlocked))
+                                refreshData()
+                            }
+                        },
+                    )
+                } else {
                 key(activeNote.id, editorMountToken) {
                     val mountToken = editorMountToken
                     val editorFlushRegistry = remember { ActiveEditorFlushRegistry() }
+                    var showSetNoteLockDialog by remember { mutableStateOf(false) }
+                    var setLockModifyingExisting by remember { mutableStateOf(false) }
+                    var showManageNoteLockSheet by remember { mutableStateOf(false) }
+                    var showRemoveNoteLockDialog by remember { mutableStateOf(false) }
 
                     DisposableEffect(editorFlushRegistry) {
                         currentEditorFlushRegistry = editorFlushRegistry
@@ -1539,7 +1652,11 @@ private fun RunNoteApp(
                                     if (editorBackStack.lastOrNull() != activeNote.id) {
                                         editorBackStack.add(activeNote.id)
                                     }
-                                    latestEditedNotes[target.id] = target
+                                    if (!vault.isNoteLockedEffective(target.id)) {
+                                        latestEditedNotes[target.id] = target
+                                    } else {
+                                        latestEditedNotes.remove(target.id)
+                                    }
                                     editorMountToken++
                                     navigateTo(AppRoute.Editor(target))
                                 }.onFailure {
@@ -1572,7 +1689,11 @@ private fun RunNoteApp(
                                         if (editorBackStack.lastOrNull() != activeNote.id) {
                                             editorBackStack.add(activeNote.id)
                                         }
-                                        latestEditedNotes[target.id] = target
+                                        if (!vault.isNoteLockedEffective(target.id)) {
+                                            latestEditedNotes[target.id] = target
+                                        } else {
+                                            latestEditedNotes.remove(target.id)
+                                        }
                                         editorMountToken++
                                         refreshData()
                                         navigateTo(AppRoute.Editor(target))
@@ -1583,6 +1704,9 @@ private fun RunNoteApp(
                             }
                         }
                     }
+
+                    val liveEditorNote = latestEditedNotes[activeNote.id] ?: activeNote
+                    val activeLockConfig = NotePrivacyLockEngine.normalizeNoteLock(liveEditorNote.noteLock)
 
                     val hostCallbacks = EditorChromeHost(
                         vault = vault,
@@ -1604,6 +1728,16 @@ private fun RunNoteApp(
                         onPermanentDelete = onPermanentDeleteActive,
                         onOpenNoteById = openLinkedNoteFromActive,
                         onOpenOrCreateWikiLink = openOrCreateWikiLinkFromActive,
+                        isNoteLockedConfig = activeLockConfig != null,
+                        onLockActionClick = {
+                            editorFlushRegistry.flushAll()
+                            if (activeLockConfig != null) {
+                                showManageNoteLockSheet = true
+                            } else {
+                                setLockModifyingExisting = false
+                                showSetNoteLockDialog = true
+                            }
+                        },
                     )
 
                     ProvideEditorChromeHost(hostCallbacks) {
@@ -1713,7 +1847,108 @@ private fun RunNoteApp(
                                 },
                             )
                         }
+
+                        if (showSetNoteLockDialog) {
+                            SetNoteLockDialog(
+                                isModifyingExisting = setLockModifyingExisting,
+                                initialBiometricAllowed = activeLockConfig?.biometricAllowed ?: true,
+                                onDismiss = { showSetNoteLockDialog = false },
+                                onConfirm = { currentPasscode, newPasscode, bioAllowed ->
+                                    editorFlushRegistry.flushAll()
+                                    saveCoordinator.awaitIdle()
+                                    val res = saveCoordinator.mutex.withLock {
+                                        withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                val summary = vault.setNoteLock(
+                                                    noteId = activeNote.id,
+                                                    passcode = newPasscode,
+                                                    biometricAllowed = bioAllowed,
+                                                    currentPasscode = currentPasscode,
+                                                )
+                                                summary to vault.getNote(activeNote.id)
+                                            }
+                                        }
+                                    }
+                                    res.map { (summary, freshNote) ->
+                                        latestEditedNotes[freshNote.id] = freshNote
+                                        noteLockStateVersion++
+                                        editorMountToken++
+                                        navigateTo(AppRoute.Editor(freshNote))
+                                        scheduleAutoPushIfNeeded(summary)
+                                        refreshData()
+                                    }
+                                },
+                            )
+                        }
+
+                        if (showManageNoteLockSheet) {
+                            ManageNoteLockSheet(
+                                onRelockNow = {
+                                    editorFlushRegistry.flushAll()
+                                    scope.launch {
+                                        saveCoordinator.awaitIdle()
+                                        val res = saveCoordinator.mutex.withLock {
+                                            withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    vault.relockNote(activeNote.id)
+                                                    vault.getNote(activeNote.id)
+                                                }
+                                            }
+                                        }
+                                        res.onSuccess { freshNote ->
+                                            latestEditedNotes.remove(activeNote.id)
+                                            noteLockStateVersion++
+                                            editorMountToken++
+                                            navigateTo(AppRoute.Editor(freshNote))
+                                            refreshData()
+                                        }.onFailure { err ->
+                                            showError(err.message ?: "操作失败")
+                                        }
+                                    }
+                                },
+                                onChangePasscode = {
+                                    setLockModifyingExisting = true
+                                    showSetNoteLockDialog = true
+                                },
+                                onRemoveLock = {
+                                    showRemoveNoteLockDialog = true
+                                },
+                                onDismiss = { showManageNoteLockSheet = false },
+                            )
+                        }
+
+                        if (showRemoveNoteLockDialog) {
+                            RemoveNoteLockDialog(
+                                biometricAllowed = activeLockConfig?.biometricAllowed == true,
+                                onDismiss = { showRemoveNoteLockDialog = false },
+                                onConfirmRemove = { passcode, bioVerified ->
+                                    editorFlushRegistry.flushAll()
+                                    saveCoordinator.awaitIdle()
+                                    val res = saveCoordinator.mutex.withLock {
+                                        withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                val summary = vault.removeNoteLock(
+                                                    noteId = activeNote.id,
+                                                    passcode = passcode,
+                                                    biometricVerified = bioVerified,
+                                                )
+                                                summary to vault.getNote(activeNote.id)
+                                            }
+                                        }
+                                    }
+                                    res.map { (summary, freshNote) ->
+                                        latestEditedNotes[freshNote.id] = freshNote
+                                        noteLockStateVersion++
+                                        editorMountToken++
+                                        navigateTo(AppRoute.Editor(freshNote))
+                                        scheduleAutoPushIfNeeded(summary)
+                                        refreshData()
+                                    }
+                                },
+                            )
+                        }
                     }
+                }
                 }
             }
 
@@ -1793,7 +2028,12 @@ private fun RunNoteApp(
                             runCatching { vault.getNote(noteId) }
                         }
                         res.onSuccess { full ->
-                            latestEditedNotes[full.id] = full
+                            if (!vault.isNoteLockedEffective(full.id)) {
+                                latestEditedNotes[full.id] = full
+                            } else {
+                                latestEditedNotes.remove(full.id)
+                            }
+                            noteLockStateVersion++
                             editorMountToken++
                             navigateTo(AppRoute.Editor(full))
                         }
@@ -1816,8 +2056,14 @@ private fun RunNoteApp(
                             if (diskNote == null) {
                                 latestEditedNotes.remove(nid)
                                 navigateTo(AppRoute.List)
+                            } else if (vault.isNoteLockedEffective(nid)) {
+                                latestEditedNotes.remove(nid)
+                                noteLockStateVersion++
+                                editorMountToken++
+                                navigateTo(AppRoute.Editor(diskNote))
                             } else if (diskNote.syncMeta.contentHash != curHash) {
                                 latestEditedNotes[nid] = diskNote
+                                noteLockStateVersion++
                                 editorMountToken++
                                 navigateTo(AppRoute.Editor(diskNote))
                             } else {
