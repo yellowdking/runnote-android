@@ -710,6 +710,12 @@ class SyncEngine(
                                     val sid = out.parcel.manifest.sender.deviceId.trim().lowercase()
                                     if (sid.isNotEmpty() && keyStore.getDevice(sid) != null) {
                                         keyStore.recordDeviceTransfer(sid, System.currentTimeMillis() / 1000L)
+                                        val syncedAssets = merged.note.syncMeta.peers.entries
+                                            .firstOrNull { it.key.equals(sid, ignoreCase = true) }
+                                            ?.value?.syncedAssetIds.orEmpty()
+                                        if (syncedAssets.isNotEmpty()) {
+                                            keyStore.recordPeerKnownAssets(sid, syncedAssets)
+                                        }
                                     }
                                     SmartAcceptResult.Received(merged)
                                 } finally {
@@ -753,6 +759,12 @@ class SyncEngine(
                                                     val sid = rec.manifest.sender.deviceId.trim().lowercase()
                                                     if (sid.isNotEmpty()) {
                                                         keyStore.recordDeviceTransfer(sid, System.currentTimeMillis() / 1000L)
+                                                        val syncedAssets = imp.note.syncMeta.peers.entries
+                                                            .firstOrNull { it.key.equals(sid, ignoreCase = true) }
+                                                            ?.value?.syncedAssetIds.orEmpty()
+                                                        if (syncedAssets.isNotEmpty()) {
+                                                            keyStore.recordPeerKnownAssets(sid, syncedAssets)
+                                                        }
                                                     }
                                                     pulled.add(imp)
                                                 }
@@ -864,6 +876,7 @@ class SyncEngine(
                 keyStore.deleteDevice(card.deviceId)
             }
         }
+        keyStore.clearPeerKnownAssets(card.deviceId)
     }
 
     suspend fun listDevices(): List<PairedDevice> = withContext(Dispatchers.IO) {
@@ -879,6 +892,7 @@ class SyncEngine(
             } else {
                 val client = runCatching { getOrCreateClient() }.getOrNull()
                 client?.revokeDevice(deviceId)
+                keyStore.clearPeerKnownAssets(deviceId)
             }
             runCatching { vault.clearPeerAutoPush(deviceId) }
             Result.success(Unit)
@@ -894,12 +908,19 @@ class SyncEngine(
                 val identity = client.getIdentity()
                 val note = vault.getNote(noteId)
                 val ocrText = runCatching { vault.getNoteOcrText(noteId) }.getOrDefault("")
+                val cleanPeerId = deviceId.trim().lowercase()
+                val noteKnownAssets = note.syncMeta.peers.entries
+                    .firstOrNull { it.key.equals(cleanPeerId, ignoreCase = true) }
+                    ?.value?.syncedAssetIds.orEmpty()
+                val storeKnownAssets = keyStore.getPeerKnownAssets(cleanPeerId)
+                val knownAssetIds = (noteKnownAssets + storeKnownAssets).toSet()
                 val encoded = ParcelCodec.encodeNoteParcel(
                     note = note,
                     ocrText = ocrText,
                     originDeviceId = identity.deviceId,
                     assetMetaProbe = { aid -> vault.resolveExistingAssetMime(aid, note) },
                     assetLoader = { aid -> runCatching { vault.getAssetBytes(aid) }.getOrNull() },
+                    knownAssetIds = knownAssetIds,
                 )
                 val sendRes = client.sendToDevice(
                     targetDeviceId = deviceId,
@@ -907,6 +928,10 @@ class SyncEngine(
                     options = SendOptions(),
                 )
                 keyStore.recordDeviceTransfer(deviceId, System.currentTimeMillis() / 1000L)
+                val noteAssetIds = encoded.inlineMeta.allAssetIds
+                if (noteAssetIds.isNotEmpty()) {
+                    keyStore.recordPeerKnownAssets(cleanPeerId, noteAssetIds)
+                }
                 val peer = keyStore.getDevice(deviceId)
                 val peerLabel = peer?.label?.ifBlank { null } ?: "已配对设备"
                 val peerPlatform = peer?.platform.orEmpty()
@@ -920,6 +945,7 @@ class SyncEngine(
                         peerLastHash = encoded.inlineMeta.contentHash,
                         syncedRev = encoded.inlineMeta.rev,
                         localDeviceId = identity.deviceId,
+                        syncedAssetIds = noteAssetIds,
                     )
                 }.getOrNull()
                 Result.success(
@@ -959,6 +985,7 @@ class SyncEngine(
                 originDeviceId = identity.deviceId,
                 assetMetaProbe = { aid -> vault.resolveExistingAssetMime(aid, note) },
                 assetLoader = { aid -> runCatching { vault.getAssetBytes(aid) }.getOrNull() },
+                knownAssetIds = emptySet(),
             )
             var sendResBox: SendResult? = null
             coroutineScope {
@@ -1068,6 +1095,12 @@ class SyncEngine(
                         val sid = received.manifest.sender.deviceId.trim().lowercase()
                         if (sid.isNotEmpty() && keyStore.getDevice(sid) != null) {
                             keyStore.recordDeviceTransfer(sid, System.currentTimeMillis() / 1000L)
+                            val syncedAssets = merged.note.syncMeta.peers.entries
+                                .firstOrNull { it.key.equals(sid, ignoreCase = true) }
+                                ?.value?.syncedAssetIds.orEmpty()
+                            if (syncedAssets.isNotEmpty()) {
+                                keyStore.recordPeerKnownAssets(sid, syncedAssets)
+                            }
                         }
                         mergedBox = merged
                     } finally {
@@ -1159,6 +1192,12 @@ class SyncEngine(
                 val senderId = received.manifest.sender.deviceId.trim().lowercase()
                 if (senderId.isNotEmpty()) {
                     keyStore.recordDeviceTransfer(senderId, System.currentTimeMillis() / 1000L)
+                    val syncedAssets = merged.note.syncMeta.peers.entries
+                        .firstOrNull { it.key.equals(senderId, ignoreCase = true) }
+                        ?.value?.syncedAssetIds.orEmpty()
+                    if (syncedAssets.isNotEmpty()) {
+                        keyStore.recordPeerKnownAssets(senderId, syncedAssets)
+                    }
                 }
                 Result.success(merged)
             } finally {
