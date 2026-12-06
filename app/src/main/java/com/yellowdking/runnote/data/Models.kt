@@ -191,7 +191,10 @@ data class VaultStatus(
     val dataDir: String = "",
     val appVersion: String = "1.0.0",
     val corrupt: Boolean = false,
-)
+) {
+    val hasPassword: Boolean
+        get() = exists && authMode == "password"
+}
 
 @Serializable
 data class IncomingMergeResult(
@@ -960,12 +963,25 @@ private fun inlineHtmlToMd(fragment: String): String {
 
 fun htmlToMarkdown(htmlText: String): String {
     if (htmlText.isBlank()) return ""
-    var s = htmlText.replace("\r\n", "\n")
+    var s = htmlText.replace("\u0000", "").replace("\r\n", "\n")
+
+    val codeStashes = ArrayList<String>()
+    fun stashCode(renderedMd: String): String {
+        val idx = codeStashes.size
+        codeStashes.add(renderedMd)
+        return "\u0000RNCODE_${idx}\u0000"
+    }
 
     s = Regex("<pre[^>]*><code[^>]*>(.*?)</code></pre>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s) { m ->
             val inner = unescapeHtml(HTML_TAG_REGEX.replace(m.groupValues[1], ""))
-            "\n```\n$inner\n```\n"
+            "\n" + stashCode("```\n$inner\n```") + "\n"
+        }
+
+    s = Regex("<code[^>]*>(.*?)</code>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .replace(s) { m ->
+            val inner = unescapeHtml(HTML_TAG_REGEX.replace(m.groupValues[1], ""))
+            stashCode("`$inner`")
         }
 
     val trRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -1085,7 +1101,11 @@ fun htmlToMarkdown(htmlText: String): String {
             cleaned.add(ln)
         }
     }
-    return cleaned.joinToString("\n").trim()
+    var out = cleaned.joinToString("\n").trim()
+    for (i in codeStashes.indices) {
+        out = out.replace("\u0000RNCODE_${i}\u0000", codeStashes[i])
+    }
+    return out.trim()
 }
 
 private fun extractSketchShapeTexts(shapes: JsonArray?): List<String> =
@@ -1128,10 +1148,12 @@ fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
             val docAttachments = parseTextDocAttachments(sanitized)
             docAttachments.forEach { doc ->
                 if (doc.fileName.isNotBlank()) parts.add(doc.fileName)
+                if (doc.summary.isNotBlank()) parts.add(doc.summary)
             }
             val voiceClips = parseTextVoiceClips(sanitized)
             voiceClips.forEach { vc ->
                 if (vc.title.isNotBlank()) parts.add(vc.title)
+                if (vc.summaryNote.isNotBlank()) parts.add(vc.summaryNote)
                 if (vc.transcript.isNotBlank()) parts.add(vc.transcript)
                 vc.translation?.text?.takeIf { it.isNotBlank() }?.let(parts::add)
                 vc.annotations.forEach { ann -> if (ann.text.isNotBlank()) parts.add(ann.text) }
@@ -1268,6 +1290,41 @@ fun makeNoteSummary(
     )
 }
 
+private fun formatDocAttachmentExportMarkdown(doc: DocAttachmentData): String {
+    val lines = ArrayList<String>()
+    lines.add("> **[文档]** ${doc.fileName.ifBlank { "未命名文档" }}")
+    if (doc.summary.isNotBlank()) {
+        doc.summary.trim().lines().filter { it.isNotBlank() }.forEach { ln ->
+            lines.add("> ${ln.trim()}")
+        }
+    }
+    return lines.joinToString("\n")
+}
+
+private fun formatVoiceClipExportMarkdown(vc: VoiceClipData): String {
+    val lines = ArrayList<String>()
+    lines.add("> **[语音]** ${vc.title.ifBlank { "语音片段" }}（${formatAudioDurationMs(vc.durationMs)}）")
+    if (vc.summaryNote.isNotBlank()) {
+        vc.summaryNote.trim().lines().filter { it.isNotBlank() }.forEach { ln ->
+            lines.add("> ${ln.trim()}")
+        }
+    }
+    for (ann in vc.annotations) {
+        if (ann.text.isNotBlank()) {
+            lines.add("> - **[${formatAudioDurationMs(ann.timestampMs)}]** ${ann.text.trim()}")
+        }
+    }
+    if (vc.transcript.isNotBlank()) {
+        vc.transcript.trim().lines().filter { it.isNotBlank() }.forEach { ln ->
+            lines.add("> ${ln.trim()}")
+        }
+    }
+    vc.translation?.takeIf { it.text.isNotBlank() }?.let { tr ->
+        lines.add("> **译文 (${tr.targetLang})**：${tr.text.trim()}")
+    }
+    return lines.joinToString("\n")
+}
+
 fun exportNoteAsMarkdown(note: Note): String {
     val sb = StringBuilder()
     val title = note.title.ifBlank { "未命名笔记" }
@@ -1279,11 +1336,74 @@ fun exportNoteAsMarkdown(note: Note): String {
     val content = note.content
     when (note.type) {
         "text" -> {
-            val htmlStr = content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val mdStr = content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val body = htmlToMarkdown(htmlStr).ifBlank { mdStr.trim() }
+            val sanitized = sanitizeTextNoteContent(content)
+            val htmlStr = sanitized["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val mdStr = sanitized["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val docs = parseTextDocAttachments(sanitized)
+            val docById = docs.associateBy { it.id }
+            val voices = parseTextVoiceClips(sanitized)
+            val voiceById = voices.associateBy { it.id }
+            val diagrams = parseLinkedDiagramEmbeds(sanitized)
+
+            val usedDocIds = HashSet<String>()
+            val usedVoiceIds = HashSet<String>()
+
+            var body = mdStr.trim().ifBlank { htmlToMarkdown(htmlStr) }
+            body = Regex("""!\[([^\]]*)\]\(doc://([A-Za-z0-9_-]{1,96})\)""", RegexOption.IGNORE_CASE)
+                .replace(body) { m ->
+                    val alt = m.groupValues[1].trim()
+                    val did = m.groupValues[2].trim()
+                    val matched = docById[did] ?: docs.firstOrNull { it.id.equals(did, ignoreCase = true) }
+                    if (matched != null) {
+                        usedDocIds.add(matched.id)
+                        formatDocAttachmentExportMarkdown(matched)
+                    } else {
+                        "> **[文档]** ${alt.ifBlank { did }}"
+                    }
+                }
+            body = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]{1,96})\)""", RegexOption.IGNORE_CASE)
+                .replace(body) { m ->
+                    val alt = m.groupValues[1].trim()
+                    val vid = m.groupValues[2].trim()
+                    val matched = voiceById[vid] ?: voices.firstOrNull { it.id.equals(vid, ignoreCase = true) }
+                    if (matched != null) {
+                        usedVoiceIds.add(matched.id)
+                        formatVoiceClipExportMarkdown(matched)
+                    } else {
+                        "> **[语音]** ${alt.ifBlank { "语音片段" }}"
+                    }
+                }
+
+            val sections = ArrayList<String>()
             if (body.isNotBlank()) {
-                sb.append("\n").append(body).append("\n")
+                sections.add(body)
+            }
+            for (doc in docs) {
+                if (doc.id !in usedDocIds) {
+                    sections.add(formatDocAttachmentExportMarkdown(doc))
+                }
+            }
+            for (vc in voices) {
+                if (vc.id !in usedVoiceIds) {
+                    sections.add(formatVoiceClipExportMarkdown(vc))
+                }
+            }
+            if (diagrams.isNotEmpty()) {
+                val diagLines = ArrayList<String>(diagrams.size + 2)
+                diagLines.add("## 关联图示")
+                diagLines.add("")
+                for (emb in diagrams) {
+                    val typeLabel = when (emb.type) {
+                        "mindmap" -> "思维导图"
+                        "topology" -> "网络拓扑"
+                        else -> "涂鸦画板"
+                    }
+                    diagLines.add("- ${emb.title.ifBlank { "未命名图示" }}（$typeLabel）")
+                }
+                sections.add(diagLines.joinToString("\n"))
+            }
+            if (sections.isNotEmpty()) {
+                sb.append("\n").append(sections.joinToString("\n\n")).append("\n")
             }
         }
         "mindmap" -> {
@@ -1740,4 +1860,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-
