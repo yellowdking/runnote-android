@@ -1,5 +1,7 @@
 package com.yellowdking.runnote.data
 
+import com.yellowdking.runnote.core.registry.NoteBlockRegistry
+import com.yellowdking.runnote.core.relay.RelayGateManager
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -49,11 +51,7 @@ data class Notebook(
     val color: String = "#4B8B78",
 )
 
-fun normalizeOcrMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
-    "custom" -> "custom"
-    "builtin_cn" -> "builtin_cn"
-    else -> "builtin"
-}
+fun normalizeOcrMode(raw: String?): String = RelayGateManager.normalizeMode(raw)
 
 @Serializable
 data class OcrConfig(
@@ -301,78 +299,11 @@ fun defaultNotebooks(): List<Notebook> = listOf(
     Notebook(id = "nb-ideas", name = "灵感与规划", color = "#C88A52"),
 )
 
-fun defaultTitleForType(type: String): String = when (type) {
-    "sketch" -> "未命名涂鸦画板"
-    "mindmap" -> "未命名思维导图"
-    "topology" -> "未命名网络拓扑"
-    "voice" -> "未命名语音笔记"
-    else -> "未命名图文笔记"
-}
+fun defaultTitleForType(type: String): String =
+    NoteBlockRegistry.defaultTitleForType(type)
 
-fun defaultContentForType(type: String): JsonObject = when (type) {
-    "voice" -> encodeVoiceNoteContent(VoiceClipData(id = "voice", title = "未命名语音笔记"))
-    "sketch" -> buildJsonObject {
-        put("background", "dot")
-        put("viewport", buildJsonObject {
-            put("x", 0)
-            put("y", 0)
-            put("zoom", 1)
-        })
-        put("strokes", buildJsonArray {})
-        put("shapes", buildJsonArray {})
-    }
-    "mindmap" -> buildJsonObject {
-        put("layout", "balanced")
-        put("viewport", buildJsonObject {
-            put("x", 0)
-            put("y", 0)
-            put("zoom", 1)
-        })
-        put("rootId", "root")
-        put("nodes", buildJsonObject {
-            put("root", buildJsonObject {
-                put("id", "root")
-                put("parentId", JsonNull)
-                put("text", "中心主题")
-                put("color", "#4B8B78")
-                put("collapsed", false)
-                put("order", 0)
-            })
-            put("n1", buildJsonObject {
-                put("id", "n1")
-                put("parentId", "root")
-                put("text", "分支想法一")
-                put("color", "#4E7FA8")
-                put("collapsed", false)
-                put("order", 0)
-            })
-            put("n2", buildJsonObject {
-                put("id", "n2")
-                put("parentId", "root")
-                put("text", "分支想法二")
-                put("color", "#C88A52")
-                put("collapsed", false)
-                put("order", 1)
-            })
-        })
-    }
-    "topology" -> buildJsonObject {
-        put("gridSnap", true)
-        put("viewport", buildJsonObject {
-            put("x", 0)
-            put("y", 0)
-            put("zoom", 1)
-        })
-        put("groups", buildJsonArray {})
-        put("nodes", buildJsonArray {})
-        put("links", buildJsonArray {})
-    }
-    else -> buildJsonObject {
-        put("html", "<p></p>")
-        put("markdown", "")
-        put("embeds", buildJsonArray {})
-    }
-}
+fun defaultContentForType(type: String): JsonObject =
+    NoteBlockRegistry.defaultContentForType(type)
 
 fun canonicalJsonString(element: JsonElement): String {
     val sb = StringBuilder()
@@ -1132,141 +1063,8 @@ private fun extractSketchShapeTexts(shapes: JsonArray?): List<String> =
         }
     }.orEmpty()
 
-fun extractSearchAndExcerpt(note: Note): Pair<String, String> {
-    val content = note.content
-    val parts = mutableListOf<String>()
-    var excerpt = ""
-
-    when (note.type) {
-        "text" -> {
-            val sanitized = sanitizeTextNoteContent(content)
-            val htmlStr = sanitized["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val mdStr = sanitized["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val rawPlain = stripHtml(htmlStr).ifBlank { stripHtml(markdownToHtml(mdStr)) }
-            val plain = MD_INLINE_DOC_REGEX.replace(
-                MD_INLINE_VOICE_REGEX.replace(
-                    MD_INLINE_ASSET_IMG_REGEX.replace(rawPlain, " "),
-                    " ",
-                ),
-                " ",
-            ).replace(WS_REGEX, " ").trim()
-            if (plain.isNotEmpty()) parts.add(plain)
-            val diagrams = parseLinkedDiagramEmbeds(sanitized)
-            diagrams.forEach { emb ->
-                if (emb.title.isNotBlank()) parts.add(emb.title)
-            }
-            val docAttachments = parseTextDocAttachments(sanitized)
-            docAttachments.forEach { doc ->
-                if (doc.fileName.isNotBlank()) parts.add(doc.fileName)
-                if (doc.summary.isNotBlank()) parts.add(doc.summary)
-            }
-            val voiceClips = parseTextVoiceClips(sanitized)
-            voiceClips.forEach { vc ->
-                if (vc.title.isNotBlank()) parts.add(vc.title)
-                if (vc.summaryNote.isNotBlank()) parts.add(vc.summaryNote)
-                if (vc.transcript.isNotBlank()) parts.add(vc.transcript)
-                vc.translation?.text?.takeIf { it.isNotBlank() }?.let(parts::add)
-                vc.annotations.forEach { ann -> if (ann.text.isNotBlank()) parts.add(ann.text) }
-            }
-            val imgCount = TEXT_ASSET_REF_REGEX
-                .findAll("$htmlStr\n$mdStr")
-                .map { it.groupValues[1].lowercase() }
-                .distinct()
-                .count()
-            excerpt = when {
-                plain.isNotEmpty() -> plain.take(96)
-                docAttachments.isNotEmpty() -> "[文档 · ${docAttachments.size}]"
-                voiceClips.isNotEmpty() -> {
-                    val firstTx = voiceClips.firstNotNullOfOrNull { it.transcript.takeIf { t -> t.isNotBlank() } }
-                    firstTx?.take(96) ?: "[语音 · ${voiceClips.size}段]"
-                }
-                imgCount > 0 -> "[图片 · ${imgCount}张]"
-                diagrams.isNotEmpty() -> "[关联图示 · ${diagrams.size}]"
-                else -> ""
-            }
-        }
-        "voice" -> {
-            val vData = parseVoiceNoteContent(content)
-            if (vData.transcript.isNotBlank()) parts.add(vData.transcript)
-            vData.translation?.text?.takeIf { it.isNotBlank() }?.let(parts::add)
-            if (vData.summaryNote.isNotBlank()) parts.add(vData.summaryNote)
-            vData.annotations.forEach { ann ->
-                if (ann.text.isNotBlank()) parts.add(ann.text)
-            }
-            excerpt = when {
-                vData.transcript.isNotBlank() -> vData.transcript.replace(WS_REGEX, " ").trim().take(96)
-                vData.annotations.isNotEmpty() -> {
-                    vData.annotations.take(3).joinToString(" · ") { "[${formatAudioDurationMs(it.timestampMs)}] ${it.text}" }.take(96)
-                }
-                vData.summaryNote.isNotBlank() -> vData.summaryNote.replace(WS_REGEX, " ").trim().take(96)
-                vData.segments.isNotEmpty() || vData.durationMs > 0L -> "[语音 · ${formatAudioDurationMs(vData.durationMs)}]"
-                else -> "空白语音笔记"
-            }
-        }
-        "mindmap" -> {
-            val nodesObj = content["nodes"] as? JsonObject
-            val labels = mutableListOf<String>()
-            val nodeNotes = mutableListOf<String>()
-            nodesObj?.values?.forEach { el ->
-                val obj = el as? JsonObject ?: return@forEach
-                val text = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val memo = obj["notes"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                if (text.isNotEmpty()) labels.add(text)
-                if (memo.isNotEmpty()) nodeNotes.add(memo)
-            }
-            parts.addAll(labels)
-            parts.addAll(nodeNotes)
-            excerpt = labels.take(5).joinToString(" · ").take(96)
-        }
-        "topology" -> {
-            val groups = content["groups"] as? JsonArray
-            groups?.forEach { g ->
-                val obj = g as? JsonObject ?: return@forEach
-                listOf("title", "subnet").forEach { k ->
-                    obj[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let(parts::add)
-                }
-            }
-            val nodes = content["nodes"] as? JsonArray
-            val deviceNames = mutableListOf<String>()
-            nodes?.forEach { n ->
-                val obj = n as? JsonObject ?: return@forEach
-                obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let(deviceNames::add)
-                listOf("name", "ip", "mac", "role", "notes", "deviceType").forEach { k ->
-                    obj[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let(parts::add)
-                }
-            }
-            val links = content["links"] as? JsonArray
-            links?.forEach { l ->
-                val obj = l as? JsonObject ?: return@forEach
-                listOf("label", "vlan", "bandwidth").forEach { k ->
-                    obj[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let(parts::add)
-                }
-            }
-            val count = nodes?.size ?: 0
-            excerpt = if (count > 0) {
-                "$count 台设备 · ${deviceNames.take(4).joinToString(" / ")}".take(96)
-            } else {
-                "空白网络拓扑"
-            }
-        }
-        "sketch" -> {
-            val shapes = content["shapes"] as? JsonArray
-            val strokes = content["strokes"] as? JsonArray
-            val texts = extractSketchShapeTexts(shapes)
-            parts.addAll(texts)
-            excerpt = if (texts.isNotEmpty()) {
-                texts.take(4).joinToString(" · ").take(96)
-            } else {
-                val sc = strokes?.size ?: 0
-                val shc = shapes?.size ?: 0
-                if (sc > 0 || shc > 0) "$sc 笔手绘 · $shc 个图形" else "空白涂鸦画板"
-            }
-        }
-    }
-
-    val searchText = parts.joinToString(" ").replace(WS_REGEX, " ").trim().take(4000)
-    return searchText to excerpt
-}
+fun extractSearchAndExcerpt(note: Note): Pair<String, String> =
+    NoteBlockRegistry.extractNoteSearchAndExcerpt(note)
 
 fun makeNoteSummary(
     note: Note,

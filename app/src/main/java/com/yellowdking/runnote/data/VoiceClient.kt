@@ -1,5 +1,7 @@
 package com.yellowdking.runnote.data
 
+import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.relay.RelayGateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -39,11 +41,7 @@ import kotlin.coroutines.resumeWithException
 
 const val DEFAULT_VOICE_PORT: Int = 18630
 
-fun normalizeVoiceMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
-    "custom" -> "custom"
-    "builtin_cn" -> "builtin_cn"
-    else -> "builtin"
-}
+fun normalizeVoiceMode(raw: String?): String = RelayGateManager.normalizeMode(raw)
 
 @Serializable
 data class VoiceConfig(
@@ -386,7 +384,7 @@ object VoiceClient {
     fun hasBuiltinVoice(): Boolean = unsealBuiltinEndpoint().first.isNotEmpty()
 
     private fun isBuiltinModeDisabled(config: VoiceConfig): Boolean =
-        normalizeVoiceMode(config.mode) == "builtin"
+        RelayGateManager.isOutboundBlocked(config.mode)
 
     fun redactBuiltinVoice(text: String?): String {
         val raw = text.orEmpty()
@@ -708,9 +706,11 @@ object VoiceClient {
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SocketTimeoutException) {
+            DiagLogger.record("VOICE-PING-TIMEOUT", "连接超时", parsed.baseUrl)
             VoicePingResult(ok = false, error = "连接超时", code = "ERR_TIMEOUT")
         } catch (e: Exception) {
             val clean = redactBuiltinVoice(e.message).ifBlank { "无法连接服务" }
+            DiagLogger.recordError("VOICE-PING-FAIL", clean, e)
             VoicePingResult(ok = false, error = clean, code = "ERR_UNREACHABLE")
         }
     }
