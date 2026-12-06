@@ -9,8 +9,10 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.yellowdking.runnote.core.export.NotePdfImageExporter
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.Note
@@ -315,6 +318,7 @@ private fun RunNoteApp(
     var showShareSheet by rememberSaveable { mutableStateOf(false) }
     var shareTargetNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var shareTargetNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var pendingExportNote by remember { mutableStateOf<Note?>(null) }
     var lastMaintenanceElapsedMs by remember { mutableStateOf(0L) }
 
     fun navigateTo(next: AppRoute) {
@@ -361,6 +365,7 @@ private fun RunNoteApp(
         editorMountToken++
         showQuickCaptureSheet = false
         closeShareSheet()
+        pendingExportNote = null
         latestEditedNotes.clear()
         openingNote = false
         notes = emptyList()
@@ -523,6 +528,86 @@ private fun RunNoteApp(
                 context.startActivity(Intent.createChooser(intent, "分享导出"))
             }.onFailure {
                 showError("未找到可分享的应用")
+            }
+        }
+    }
+
+    val createNotePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf"),
+    ) { destUri: Uri? ->
+        val target = pendingExportNote
+        pendingExportNote = null
+        if (destUri == null || target == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = runCatching {
+                NotePdfImageExporter.exportPaginatedPdf(context, vault, target, destUri = destUri)
+            }
+            res.onSuccess {
+                showError("已导出 PDF")
+            }.onFailure { err ->
+                showError(err.message ?: "导出失败")
+            }
+        }
+    }
+
+    val createNoteLongImageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/png"),
+    ) { destUri: Uri? ->
+        val target = pendingExportNote
+        pendingExportNote = null
+        if (destUri == null || target == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = runCatching {
+                NotePdfImageExporter.exportLongImagePng(context, vault, target, destUri = destUri)
+            }
+            res.onSuccess {
+                showError("已导出长图")
+            }.onFailure { err ->
+                showError(err.message ?: "导出失败")
+            }
+        }
+    }
+
+    fun triggerExportNotePdf(note: Note) {
+        currentEditorFlushRegistry?.flushAll()
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            val latest = latestEditedNotes[note.id]
+                ?: withContext(Dispatchers.IO) { runCatching { vault.getNote(note.id) }.getOrNull() }
+                ?: note
+            pendingExportNote = latest
+            val outName = NotePdfImageExporter.safeExportFileName(latest, ".pdf")
+            runCatching {
+                createNotePdfLauncher.launch(outName)
+            }.onFailure {
+                pendingExportNote = null
+                runCatching {
+                    NotePdfImageExporter.exportPaginatedPdf(context, vault, latest, destUri = null)
+                }.onFailure { err ->
+                    showError(err.message ?: "导出失败")
+                }
+            }
+        }
+    }
+
+    fun triggerExportNoteLongImage(note: Note) {
+        currentEditorFlushRegistry?.flushAll()
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            val latest = latestEditedNotes[note.id]
+                ?: withContext(Dispatchers.IO) { runCatching { vault.getNote(note.id) }.getOrNull() }
+                ?: note
+            pendingExportNote = latest
+            val outName = NotePdfImageExporter.safeExportFileName(latest, ".png")
+            runCatching {
+                createNoteLongImageLauncher.launch(outName)
+            }.onFailure {
+                pendingExportNote = null
+                runCatching {
+                    NotePdfImageExporter.exportLongImagePng(context, vault, latest, destUri = null)
+                }.onFailure { err ->
+                    showError(err.message ?: "导出失败")
+                }
             }
         }
     }
@@ -1177,6 +1262,8 @@ private fun RunNoteApp(
                         awaitPendingSave = { saveCoordinator.awaitIdle() },
                         onFlushPending = { editorFlushRegistry.flushAll() },
                         onShareText = { shareNoteAsMarkdown(activeNote) },
+                        onExportPdf = { triggerExportNotePdf(activeNote) },
+                        onExportLongImage = { triggerExportNoteLongImage(activeNote) },
                         onNoteRestored = { restored ->
                             latestEditedNotes[restored.id] = restored
                             editorMountToken++
