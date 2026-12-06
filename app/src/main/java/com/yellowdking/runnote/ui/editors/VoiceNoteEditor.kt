@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -104,9 +105,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.core.relay.RelayGateManager
+import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.Notebook
+import com.yellowdking.runnote.data.ParsedVoiceEndpoint
 import com.yellowdking.runnote.data.SUPPORTED_TRANSLATE_LANGS
 import com.yellowdking.runnote.data.TranscriptSegment
 import com.yellowdking.runnote.data.VaultManager
@@ -123,6 +127,7 @@ import com.yellowdking.runnote.data.parseVoiceNoteContent
 import com.yellowdking.runnote.data.utcNowIso
 import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.ui.components.PillToggleGroup
+import com.yellowdking.runnote.ui.components.RelayModeSelectorCard
 import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -288,6 +293,7 @@ fun VoiceNoteEditor(
     onSaveNote: (Note) -> Unit,
     onDeleteNote: () -> Unit,
     autoStartRecord: Boolean = false,
+    onVoiceConfigUpdated: ((VoiceConfig) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
@@ -446,6 +452,7 @@ fun VoiceNoteEditor(
                     }
                 },
                 onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                onVoiceConfigUpdated = onVoiceConfigUpdated,
             )
 
             // Summary / memo box
@@ -532,6 +539,7 @@ fun VoiceClipCard(
     onRemoveClip: (() -> Unit)? = null,
     onUpdateClip: (VoiceClipData, Boolean) -> Unit,
     onMessage: (String) -> Unit,
+    onVoiceConfigUpdated: ((VoiceConfig) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
@@ -542,6 +550,8 @@ fun VoiceClipCard(
     val latestClip by rememberUpdatedState(clip)
     val latestOnUpdateClip by rememberUpdatedState(onUpdateClip)
     var localDiscardOnDispose by remember { mutableStateOf(false) }
+    var activeVoiceConfig by remember(voiceConfig) { mutableStateOf(voiceConfig) }
+    var showVoiceSettingsSheet by remember { mutableStateOf(false) }
 
     val recorder = remember { SegmentedRecorderController(context) }
     var recActive by remember { mutableStateOf(false) }
@@ -922,8 +932,12 @@ fun VoiceClipCard(
     fun runTranscribeAll() {
         val segs = latestClip.segments
         if (segs.isEmpty() || asrBusy) return
-        if (!voiceConfig.configured) {
-            onMessage(if (normalizeVoiceMode(voiceConfig.mode) == "custom") "请先在设置中配置语音服务" else "连接失败")
+        if (!activeVoiceConfig.configured) {
+            if (normalizeVoiceMode(activeVoiceConfig.mode) == "custom") {
+                showVoiceSettingsSheet = true
+            } else {
+                onMessage("连接失败")
+            }
             return
         }
         asrBusy = true
@@ -946,7 +960,7 @@ fun VoiceClipCard(
                 val res = VoiceClient.transcribeBytes(
                     audioBytes = payload.first,
                     mime = payload.second.ifBlank { seg.mime },
-                    config = voiceConfig,
+                    config = activeVoiceConfig,
                     lang = "zh",
                 )
                 if (res.ok) {
@@ -988,8 +1002,12 @@ fun VoiceClipCard(
     fun runTranslateTranscript(lang: String = targetLang) {
         val src = latestClip.transcript.trim()
         if (src.isEmpty() || translateBusy) return
-        if (!voiceConfig.configured) {
-            onMessage(if (normalizeVoiceMode(voiceConfig.mode) == "custom") "请先在设置中配置翻译服务" else "连接失败")
+        if (!activeVoiceConfig.configured) {
+            if (normalizeVoiceMode(activeVoiceConfig.mode) == "custom") {
+                showVoiceSettingsSheet = true
+            } else {
+                onMessage("连接失败")
+            }
             return
         }
         translateBusy = true
@@ -998,7 +1016,7 @@ fun VoiceClipCard(
                 text = src,
                 targetLang = lang,
                 sourceLang = "auto",
-                config = voiceConfig,
+                config = activeVoiceConfig,
             )
             translateBusy = false
             if (res.ok && res.text.isNotBlank()) {
@@ -1080,6 +1098,19 @@ fun VoiceClipCard(
                             Icon(Icons.Rounded.Add, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(2.dp))
                             Text("批注", color = colors.accent)
+                        }
+                    }
+                    if (!readOnly && !recActive) {
+                        IconButton(
+                            onClick = { showVoiceSettingsSheet = true },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "服务",
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(17.dp),
+                            )
                         }
                     }
                     if (!readOnly && onRemoveClip != null && !recActive) {
@@ -1615,6 +1646,226 @@ fun VoiceClipCard(
                 }
             },
         )
+    }
+
+    if (showVoiceSettingsSheet) {
+        VoiceInlineSettingsSheet(
+            initialConfig = activeVoiceConfig,
+            vault = vault,
+            onDismiss = { showVoiceSettingsSheet = false },
+            onConfigSaved = { updated ->
+                activeVoiceConfig = updated
+                onVoiceConfigUpdated?.invoke(updated)
+            },
+            onMessage = onMessage,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun VoiceInlineSettingsSheet(
+    initialConfig: VoiceConfig,
+    vault: VaultManager,
+    onDismiss: () -> Unit,
+    onConfigSaved: (VoiceConfig) -> Unit,
+    onMessage: (String) -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
+    var savedConfig by remember(initialConfig) { mutableStateOf(initialConfig) }
+    var mode by remember(initialConfig) { mutableStateOf(normalizeVoiceMode(initialConfig.mode)) }
+    var host by remember(initialConfig) { mutableStateOf(initialConfig.host) }
+    var port by remember(initialConfig) { mutableStateOf(initialConfig.port.toString()) }
+    var statusText by remember(initialConfig) {
+        mutableStateOf(
+            RelayGateManager.statusLabel(
+                mode = initialConfig.mode,
+                customHost = initialConfig.host,
+                customPort = initialConfig.port,
+                defaultPort = DEFAULT_VOICE_PORT,
+            )
+        )
+    }
+    var pingOk by remember { mutableStateOf<Boolean?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun parseCustomEndpoint(): Result<ParsedVoiceEndpoint> {
+        val rawHost = host.trim()
+        val rawPort = port.trim()
+        val explicitPort = when {
+            rawPort.isEmpty() -> if ("://" in rawHost || Regex(":\\d+$").containsMatchIn(rawHost)) 0 else DEFAULT_VOICE_PORT
+            else -> rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: return Result.failure(IllegalArgumentException("端口须为 1–65535"))
+        }
+        return runCatching {
+            val parsed = VoiceClient.parseVoiceEndpoint(rawHost, explicitPort)
+            if (parsed.host.isBlank()) throw IllegalArgumentException("请填写 IP 或域名")
+            parsed
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.bgSurface,
+        shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
+    ) {
+        SyncDialogWindowSecureFlag()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("语音与翻译", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+            RelayModeSelectorCard(
+                mode = mode,
+                statusText = statusText,
+                pingOk = pingOk,
+                busy = busy,
+                isCnUnlocked = mode == "builtin_cn" || normalizeVoiceMode(savedConfig.mode) == "builtin_cn",
+                onSelectBuiltinTab = {
+                    if (mode == "custom") {
+                        if (normalizeVoiceMode(savedConfig.mode) == "custom") {
+                            val preservedPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: savedConfig.port
+                            val preservedHost = host.trim().ifEmpty { savedConfig.host }
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching { vault.saveVoiceConfig(preservedHost, preservedPort, mode = "builtin") }
+                                }
+                                res.onSuccess { updated ->
+                                    savedConfig = updated
+                                    mode = "builtin"
+                                    pingOk = null
+                                    statusText = "官方中继"
+                                    onConfigSaved(updated)
+                                }
+                            }
+                        } else {
+                            mode = normalizeVoiceMode(savedConfig.mode)
+                            pingOk = null
+                            statusText = RelayGateManager.statusLabel(mode)
+                        }
+                    } else {
+                        mode = normalizeVoiceMode(savedConfig.mode)
+                        statusText = RelayGateManager.statusLabel(mode)
+                    }
+                },
+                onSelectCustomTab = {
+                    mode = "custom"
+                    pingOk = null
+                    statusText = RelayGateManager.statusLabel("custom", host, port.toIntOrNull() ?: DEFAULT_VOICE_PORT, DEFAULT_VOICE_PORT)
+                },
+                onToggleCnMode = { verifiedPass ->
+                    val targetMode = if (verifiedPass == null) "builtin" else "builtin_cn"
+                    val preservedPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: savedConfig.port
+                    val preservedHost = host.trim().ifEmpty { savedConfig.host }
+                    scope.launch {
+                        busy = true
+                        pingOk = null
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { vault.saveVoiceConfig(preservedHost, preservedPort, mode = targetMode) }
+                        }
+                        res.onSuccess { updated ->
+                            savedConfig = updated
+                            mode = targetMode
+                            onConfigSaved(updated)
+                            if (targetMode == "builtin_cn") {
+                                statusText = "真·官方中继"
+                                onMessage("已切换为真·官方中继")
+                                val ping = withContext(Dispatchers.IO) { VoiceClient.ping(updated) }
+                                pingOk = ping.ok
+                                statusText = if (ping.ok) "真·官方中继 · 已连通 ${ping.latencyMs}ms" else "真·官方中继"
+                            } else {
+                                statusText = "官方中继"
+                                onMessage("已切换为官方中继")
+                            }
+                        }
+                        busy = false
+                    }
+                },
+                onInvalidPasscode = { onMessage("口令错误") },
+                onTestClick = {
+                    scope.launch {
+                        busy = true
+                        pingOk = null
+                        statusText = "测试中..."
+                        val customParsed = if (mode == "custom") {
+                            val p = parseCustomEndpoint().getOrElse { err ->
+                                busy = false
+                                pingOk = false
+                                statusText = err.message ?: "地址无效"
+                                return@launch
+                            }
+                            host = p.host
+                            port = p.port.toString()
+                            p
+                        } else {
+                            null
+                        }
+                        val targetCfg = if (customParsed != null) {
+                            VoiceConfig(host = customParsed.host, port = customParsed.port, mode = "custom")
+                        } else {
+                            VoiceConfig(host = savedConfig.host, port = savedConfig.port, mode = mode)
+                        }
+                        val ping = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg) }
+                        if (ping.ok && customParsed != null) {
+                            withContext(Dispatchers.IO) {
+                                runCatching { vault.saveVoiceConfig(customParsed.host, customParsed.port, mode = "custom") }
+                            }.onSuccess { updated ->
+                                savedConfig = updated
+                                onConfigSaved(updated)
+                            }
+                        }
+                        busy = false
+                        pingOk = ping.ok
+                        statusText = if (ping.ok) {
+                            val base = "已连通 ${ping.latencyMs}ms"
+                            if (mode == "builtin_cn") "真·官方中继 · $base" else base
+                        } else {
+                            ping.error.ifBlank { "连接失败" }
+                        }
+                    }
+                },
+                customHost = host,
+                onCustomHostChange = { host = it },
+                customPort = port,
+                onCustomPortChange = { port = it },
+                customPortPlaceholder = DEFAULT_VOICE_PORT.toString(),
+                onSaveCustomClick = {
+                    scope.launch {
+                        val parsed = parseCustomEndpoint().getOrElse { err ->
+                            pingOk = false
+                            statusText = err.message ?: "服务地址无效"
+                            return@launch
+                        }
+                        host = parsed.host
+                        port = parsed.port.toString()
+                        busy = true
+                        pingOk = null
+                        val saved = withContext(Dispatchers.IO) {
+                            runCatching { vault.saveVoiceConfig(parsed.host, parsed.port, mode = "custom") }
+                        }
+                        val updated = saved.getOrElse { err ->
+                            busy = false
+                            pingOk = false
+                            statusText = err.message ?: "服务地址无效"
+                            return@launch
+                        }
+                        savedConfig = updated
+                        onConfigSaved(updated)
+                        val ping = withContext(Dispatchers.IO) { VoiceClient.ping(updated) }
+                        busy = false
+                        pingOk = ping.ok
+                        statusText = if (ping.ok) "已连通 ${ping.latencyMs}ms" else ping.error.ifBlank { "已保存" }
+                        onMessage("已保存")
+                    }
+                },
+            )
+        }
     }
 }
 
