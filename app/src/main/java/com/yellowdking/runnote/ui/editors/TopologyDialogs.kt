@@ -79,7 +79,10 @@ internal fun DeviceLibraryDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("添加设备", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("添加设备", color = colors.textPrimary)
+        },
         text = {
             FlowRow(
                 modifier = Modifier
@@ -188,8 +191,9 @@ internal fun LanScanDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
         title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
             Text(
-                text = subnet?.let { "局域网扫描 (${it.cidr})" } ?: "局域网扫描",
+                text = "局域网扫描",
                 color = colors.textPrimary,
             )
         },
@@ -447,7 +451,10 @@ internal fun ProbeReportDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("状态检测", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("状态检测", color = colors.textPrimary)
+        },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -591,7 +598,10 @@ internal fun TemplatePickerDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("网络模板", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("网络模板", color = colors.textPrimary)
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (tpl in templates) {
@@ -652,7 +662,10 @@ internal fun NodeEditDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("编辑设备", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("编辑设备", color = colors.textPrimary)
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -864,7 +877,10 @@ internal fun LinkEditDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("编辑连线", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("编辑连线", color = colors.textPrimary)
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1036,7 +1052,10 @@ internal fun GroupEditDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("编辑分组", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("编辑分组", color = colors.textPrimary)
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1127,7 +1146,10 @@ internal fun NewLinkDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
-        title = { Text("新建连线", color = colors.textPrimary) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("新建连线", color = colors.textPrimary)
+        },
         text = {
             if (nodes.size < 2) {
                 Text("至少需要 2 台设备才能建立连线", color = colors.textSecondary)
