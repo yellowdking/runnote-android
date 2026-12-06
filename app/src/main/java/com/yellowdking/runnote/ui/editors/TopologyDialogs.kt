@@ -53,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.yellowdking.runnote.core.links.NoteLinkRef
 import com.yellowdking.runnote.data.LanDevice
 import com.yellowdking.runnote.data.LanScanner
 import com.yellowdking.runnote.data.LanSubnetInfo
@@ -642,6 +643,11 @@ internal fun NodeEditDialog(
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
     onProbeResult: (String, ProbeResult) -> Unit = { _, _ -> },
+    mountedNotes: List<NoteLinkRef> = emptyList(),
+    canManageMounts: Boolean = false,
+    onOpenMountedNote: (NoteLinkRef) -> Unit = {},
+    onUnmountNote: (NoteLinkRef) -> Unit = {},
+    onAddMountClick: () -> Unit = {},
     onSave: (TopologyNode) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
@@ -797,6 +803,14 @@ internal fun NodeEditDialog(
                     selectedHex = colorHex,
                     onSelectHex = { colorHex = it },
                 )
+                if (canManageMounts) {
+                    NodeMountedNotesSection(
+                        mountedNotes = mountedNotes,
+                        onOpenNote = onOpenMountedNote,
+                        onUnmountNote = onUnmountNote,
+                        onAddMountClick = onAddMountClick,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

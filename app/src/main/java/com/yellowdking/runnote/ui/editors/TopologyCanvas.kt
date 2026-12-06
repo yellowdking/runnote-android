@@ -112,6 +112,10 @@ internal fun TopologyCanvasStage(
     onEditNode: (TopologyNode) -> Unit,
     onEditLink: (TopologyLink) -> Unit,
     onEditGroup: (TopologyGroup) -> Unit,
+    mountedNodeCounts: Map<String, Int> = emptyMap(),
+    modifier: Modifier = Modifier
+        .fillMaxSize()
+        .padding(horizontal = 12.dp),
     readOnly: Boolean = false,
 ) {
     val colors = RunNoteTheme.colors
@@ -133,9 +137,7 @@ internal fun TopologyCanvasStage(
     val latestReadOnly by rememberUpdatedState(readOnly)
 
     Surface(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp),
+        modifier = modifier,
         shape = RoundedCornerShape(RunNoteRadii.card),
         color = colors.bgSurface,
         border = BorderStroke(1.dp, colors.borderSubtle),
@@ -758,6 +760,8 @@ internal fun TopologyCanvasStage(
                         drawText(nameRes, topLeft = Offset(nx + 14f * scale, ny + 33f * scale))
 
                         // IP / Role / primary service / notes clue
+                        val mountCount = mountedNodeCounts[n.id] ?: 0
+                        val mountBadgeReservePx = if (mountCount > 0) 28f * scale else 0f
                         val svcs = probe?.openPorts?.let { LanScanner.mapPortsToServices(it) }.orEmpty()
                         val svcClue = when {
                             svcs.isNotEmpty() -> svcs.first()
@@ -771,6 +775,7 @@ internal fun TopologyCanvasStage(
                             n.notes.takeIf { it.isNotBlank() },
                         ).joinToString(" · ")
                         if (sub.isNotBlank()) {
+                            val subMaxW = max(20, (nw - 28f * scale - mountBadgeReservePx).toInt())
                             val subRes = textMeasurer.measure(
                                 text = sub,
                                 style = TextStyle(
@@ -779,9 +784,37 @@ internal fun TopologyCanvasStage(
                                 ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                constraints = Constraints(maxWidth = textMaxW),
+                                constraints = Constraints(maxWidth = subMaxW),
                             )
                             drawText(subRes, topLeft = Offset(nx + 14f * scale, ny + 54f * scale))
+                        }
+
+                        if (mountCount > 0) {
+                            val badgeRes = textMeasurer.measure(
+                                text = "关联 $mountCount",
+                                style = TextStyle(
+                                    color = colors.accent,
+                                    fontSize = (8.5f * zoom).coerceIn(7f, 11f).sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                maxLines = 1,
+                            )
+                            val bPadX = 4.5f * scale
+                            val bPadY = 2f * scale
+                            val bW = badgeRes.size.width + bPadX * 2f
+                            val bH = badgeRes.size.height + bPadY * 2f
+                            val bLeft = nx + nw - bW - 8f * scale
+                            val bTop = ny + nh - bH - 6f * scale
+                            drawRoundRect(
+                                color = colors.accentSoft,
+                                topLeft = Offset(bLeft, bTop),
+                                size = Size(bW, bH),
+                                cornerRadius = CornerRadius(bH / 2f, bH / 2f),
+                            )
+                            drawText(
+                                badgeRes,
+                                topLeft = Offset(bLeft + bPadX, bTop + bPadY),
+                            )
                         }
                     }
 

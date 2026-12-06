@@ -843,13 +843,15 @@ internal fun TopologyListView(
     onAddDevice: () -> Unit = {},
     onAddLink: () -> Unit = {},
     onAddGroup: () -> Unit = {},
+    mountedNodeCounts: Map<String, Int> = emptyMap(),
+    modifier: Modifier = Modifier
+        .fillMaxSize()
+        .padding(horizontal = 12.dp),
 ) {
     val colors = RunNoteTheme.colors
     val density = LocalDensity.current.density
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp),
+        modifier = modifier,
     ) {
         PillToggleGroup(
             options = listOf(
@@ -964,6 +966,20 @@ internal fun TopologyListView(
                                                 color = colors.textMuted,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    val mountCount = mountedNodeCounts[n.id] ?: 0
+                                    if (mountCount > 0) {
+                                        Surface(
+                                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                                            color = colors.accentSoft,
+                                        ) {
+                                            Text(
+                                                text = "关联 $mountCount",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.accent,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                             )
                                         }
                                     }
