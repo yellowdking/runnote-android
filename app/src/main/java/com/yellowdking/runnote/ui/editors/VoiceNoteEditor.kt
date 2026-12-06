@@ -105,6 +105,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.Note
@@ -962,6 +963,7 @@ fun VoiceClipCard(
                     mime = payload.second.ifBlank { seg.mime },
                     config = activeVoiceConfig,
                     lang = "zh",
+                    context = context,
                 )
                 if (res.ok) {
                     if (res.text.isNotBlank()) textParts.add(res.text.trim())
@@ -1672,6 +1674,7 @@ internal fun VoiceInlineSettingsSheet(
     onMessage: (String) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var savedConfig by remember(initialConfig) { mutableStateOf(initialConfig) }
     var mode by remember(initialConfig) { mutableStateOf(normalizeVoiceMode(initialConfig.mode)) }
@@ -1689,6 +1692,18 @@ internal fun VoiceInlineSettingsSheet(
     }
     var pingOk by remember { mutableStateOf<Boolean?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var modelsCached by remember { mutableStateOf(true) }
+
+    LaunchedEffect(mode) {
+        if (mode == RelayGateManager.MODE_OFFLINE) {
+            modelsCached = withContext(Dispatchers.IO) { OfflineAiEngine.areTranslationModelsCached() }
+            val ping = withContext(Dispatchers.IO) { VoiceClient.ping(VoiceConfig(mode = RelayGateManager.MODE_OFFLINE), context = context) }
+            pingOk = ping.ok
+            if (ping.ok) {
+                statusText = ping.statusText.ifBlank { "已就绪" }
+            }
+        }
+    }
 
     fun parseCustomEndpoint(): Result<ParsedVoiceEndpoint> {
         val rawHost = host.trim()
@@ -1726,10 +1741,60 @@ internal fun VoiceInlineSettingsSheet(
                 statusText = statusText,
                 pingOk = pingOk,
                 busy = busy,
+                allowOffline = true,
                 isCnUnlocked = mode == "builtin_cn" || normalizeVoiceMode(savedConfig.mode) == "builtin_cn",
+                trailingStatusAction = if (mode == RelayGateManager.MODE_OFFLINE && !modelsCached) {
+                    {
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = {
+                                scope.launch {
+                                    busy = true
+                                    val ok = withContext(Dispatchers.IO) { OfflineAiEngine.preloadTranslationModels() }
+                                    val cached = withContext(Dispatchers.IO) { OfflineAiEngine.areTranslationModelsCached() }
+                                    modelsCached = cached
+                                    busy = false
+                                    if (ok && cached) {
+                                        pingOk = true
+                                        statusText = "已就绪"
+                                        onMessage("已就绪")
+                                    } else {
+                                        onMessage("预载失败")
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text("预载离线包", style = MaterialTheme.typography.labelMedium, color = colors.accent)
+                        }
+                    }
+                } else {
+                    null
+                },
+                onSelectOfflineTab = {
+                    if (mode != RelayGateManager.MODE_OFFLINE) {
+                        val preservedPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: savedConfig.port
+                        val preservedHost = host.trim().ifEmpty { savedConfig.host }
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { vault.saveVoiceConfig(preservedHost, preservedPort, mode = RelayGateManager.MODE_OFFLINE) }
+                            }
+                            res.onSuccess { updated ->
+                                savedConfig = updated
+                                mode = RelayGateManager.MODE_OFFLINE
+                                pingOk = null
+                                statusText = "本地离线"
+                                onConfigSaved(updated)
+                            }
+                        }
+                    }
+                },
                 onSelectBuiltinTab = {
-                    if (mode == "custom") {
-                        if (normalizeVoiceMode(savedConfig.mode) == "custom") {
+                    val normSaved = normalizeVoiceMode(savedConfig.mode)
+                    if (mode == "custom" || mode == RelayGateManager.MODE_OFFLINE) {
+                        if (normSaved == "custom" || normSaved == RelayGateManager.MODE_OFFLINE) {
                             val preservedPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: savedConfig.port
                             val preservedHost = host.trim().ifEmpty { savedConfig.host }
                             scope.launch {
@@ -1745,12 +1810,12 @@ internal fun VoiceInlineSettingsSheet(
                                 }
                             }
                         } else {
-                            mode = normalizeVoiceMode(savedConfig.mode)
+                            mode = normSaved
                             pingOk = null
                             statusText = RelayGateManager.statusLabel(mode)
                         }
                     } else {
-                        mode = normalizeVoiceMode(savedConfig.mode)
+                        mode = normSaved
                         statusText = RelayGateManager.statusLabel(mode)
                     }
                 },
@@ -1811,7 +1876,10 @@ internal fun VoiceInlineSettingsSheet(
                         } else {
                             VoiceConfig(host = savedConfig.host, port = savedConfig.port, mode = mode)
                         }
-                        val ping = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg) }
+                        if (mode == RelayGateManager.MODE_OFFLINE) {
+                            modelsCached = withContext(Dispatchers.IO) { OfflineAiEngine.areTranslationModelsCached() }
+                        }
+                        val ping = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg, context = context) }
                         if (ping.ok && customParsed != null) {
                             withContext(Dispatchers.IO) {
                                 runCatching { vault.saveVoiceConfig(customParsed.host, customParsed.port, mode = "custom") }
@@ -1823,8 +1891,11 @@ internal fun VoiceInlineSettingsSheet(
                         busy = false
                         pingOk = ping.ok
                         statusText = if (ping.ok) {
-                            val base = "已连通 ${ping.latencyMs}ms"
-                            if (mode == "builtin_cn") "真·官方中继 · $base" else base
+                            when (mode) {
+                                RelayGateManager.MODE_OFFLINE -> ping.statusText.ifBlank { "已就绪" }
+                                "builtin_cn" -> "真·官方中继 · 已连通 ${ping.latencyMs}ms"
+                                else -> "已连通 ${ping.latencyMs}ms"
+                            }
                         } else {
                             ping.error.ifBlank { "连接失败" }
                         }
