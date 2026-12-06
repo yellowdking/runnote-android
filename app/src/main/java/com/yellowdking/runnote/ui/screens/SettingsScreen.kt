@@ -72,7 +72,6 @@ import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.ParsedOcrEndpoint
-import com.yellowdking.runnote.data.normalizeOcrMode
 import com.yellowdking.runnote.data.ParsedVoiceEndpoint
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultAuthException
@@ -80,6 +79,8 @@ import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceConfig
+import com.yellowdking.runnote.data.normalizeOcrMode
+import com.yellowdking.runnote.data.normalizeVoiceMode
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayPingResult
@@ -154,15 +155,25 @@ fun SettingsScreen(
     var ocrCnPassDraft by remember { mutableStateOf("") }
 
     var voiceMode by remember {
-        mutableStateOf(if (config.voice.mode == "custom") "custom" else "builtin")
+        mutableStateOf(normalizeVoiceMode(config.voice.mode))
     }
     var voiceHost by remember { mutableStateOf(config.voice.host) }
     var voicePort by remember { mutableStateOf(config.voice.port.toString()) }
     var voiceStatusText by remember {
-        mutableStateOf(if (config.voice.mode == "custom") "自定义中继" else "官方中继")
+        mutableStateOf(
+            when (normalizeVoiceMode(config.voice.mode)) {
+                "custom" -> if (config.voice.host.isNotBlank()) "自定义中继" else "未配置自定义中继"
+                "builtin_cn" -> "真·官方中继"
+                else -> "官方中继"
+            }
+        )
     }
     var voicePingOk by remember { mutableStateOf<Boolean?>(null) }
     var voiceBusy by remember { mutableStateOf(false) }
+    var voiceBuiltinTapCount by remember { mutableStateOf(0) }
+    var voiceBuiltinLastTapMs by remember { mutableStateOf(0L) }
+    var showVoiceCnDialog by remember { mutableStateOf(false) }
+    var voiceCnPassDraft by remember { mutableStateOf("") }
 
     var relayStatus by remember { mutableStateOf(RelayStatus()) }
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
@@ -242,7 +253,11 @@ fun SettingsScreen(
             val vRes = withContext(Dispatchers.IO) { VoiceClient.ping(config.voice) }
             voicePingOk = vRes.ok
             if (vRes.ok) {
-                voiceStatusText = "已连通 ${vRes.latencyMs}ms"
+                voiceStatusText = if (normalizeVoiceMode(config.voice.mode) == "builtin_cn") {
+                    "真·官方中继 · 已连通 ${vRes.latencyMs}ms"
+                } else {
+                    "已连通 ${vRes.latencyMs}ms"
+                }
             }
         }
     }
@@ -900,40 +915,81 @@ fun SettingsScreen(
             // Voice & Translation
             SettingsSection("语音与翻译") {
                 PillToggleGroup(
-                    options = listOf("builtin" to "官方中继", "custom" to "自定义中继"),
-                    selectedKey = voiceMode,
-                    onSelect = { nextMode ->
+                    options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
+                    selectedKey = if (voiceMode == "custom") "custom" else "builtin",
+                    onSelect = { key ->
                         if (voiceBusy) return@PillToggleGroup
-                        voiceMode = nextMode
-                        if (nextMode == "builtin") {
-                            voiceBusy = true
-                            voicePingOk = null
-                            voiceStatusText = "测试中..."
-                            val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
-                            val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
-                            opScope.launch {
-                                val saveRes = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveVoiceConfig(
-                                            host = preservedHost,
-                                            port = preservedPort,
-                                            mode = "builtin",
-                                        )
-                                        vault.getConfig()
+                        if (key == "builtin") {
+                            val now = System.currentTimeMillis()
+                            voiceBuiltinTapCount = if (now - voiceBuiltinLastTapMs <= 2500L) voiceBuiltinTapCount + 1 else 1
+                            voiceBuiltinLastTapMs = now
+                            if (voiceBuiltinTapCount >= 7) {
+                                voiceBuiltinTapCount = 0
+                                if (voiceMode == "builtin_cn" || normalizeVoiceMode(config.voice.mode) == "builtin_cn") {
+                                    val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
+                                    val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
+                                    opScope.launch {
+                                        voiceBusy = true
+                                        val saveRes = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                vault.saveVoiceConfig(
+                                                    host = preservedHost,
+                                                    port = preservedPort,
+                                                    mode = "builtin",
+                                                )
+                                                vault.getConfig()
+                                            }
+                                        }
+                                        voiceBusy = false
+                                        saveRes.onSuccess { updated ->
+                                            onConfigUpdated(updated)
+                                            voiceMode = "builtin"
+                                            voicePingOk = null
+                                            voiceStatusText = "官方中继"
+                                            showToast("已切换为官方中继")
+                                        }.onFailure { err ->
+                                            showToast(err.message ?: "切换失败")
+                                        }
+                                    }
+                                } else {
+                                    voiceCnPassDraft = ""
+                                    showVoiceCnDialog = true
+                                }
+                                return@PillToggleGroup
+                            }
+                            if (voiceMode == "custom") {
+                                val wasSavedCustom = normalizeVoiceMode(config.voice.mode) == "custom"
+                                voiceMode = "builtin"
+                                voicePingOk = null
+                                voiceStatusText = "官方中继"
+                                val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
+                                val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
+                                opScope.launch {
+                                    val saveRes = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            vault.saveVoiceConfig(
+                                                host = preservedHost,
+                                                port = preservedPort,
+                                                mode = "builtin",
+                                            )
+                                            vault.getConfig()
+                                        }
+                                    }
+                                    saveRes.onSuccess { updated ->
+                                        onConfigUpdated(updated)
+                                        if (wasSavedCustom) {
+                                            showToast("已切换为官方中继")
+                                        }
+                                    }.onFailure { err ->
+                                        showToast(err.message ?: "切换失败")
                                     }
                                 }
-                                saveRes.onSuccess { updated ->
-                                    onConfigUpdated(updated)
-                                    val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
-                                    voicePingOk = res.ok
-                                    voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方中继" }
-                                }.onFailure { err ->
-                                    voicePingOk = false
-                                    voiceStatusText = err.message ?: "切换失败"
-                                }
-                                voiceBusy = false
+                            } else {
+                                voiceMode = normalizeVoiceMode(config.voice.mode)
+                                voiceStatusText = if (voiceMode == "builtin_cn") "真·官方中继" else "官方中继"
                             }
                         } else {
+                            voiceMode = "custom"
                             val parsedExisting = if (voiceHost.trim().isNotBlank()) {
                                 validateVoiceInputs().getOrNull()
                             } else {
@@ -969,7 +1025,7 @@ fun SettingsScreen(
                                 }
                             } else {
                                 voicePingOk = null
-                                voiceStatusText = "自定义中继"
+                                voiceStatusText = "未配置自定义中继"
                             }
                         }
                     },
@@ -1010,7 +1066,7 @@ fun SettingsScreen(
                                 val targetCfg = if (parsedCustom != null) {
                                     VoiceConfig(host = parsedCustom.host, port = parsedCustom.port, mode = "custom")
                                 } else {
-                                    VoiceConfig(host = config.voice.host, port = config.voice.port, mode = "builtin")
+                                    VoiceConfig(host = config.voice.host, port = config.voice.port, mode = voiceMode)
                                 }
                                 val res = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg) }
                                 if (res.ok && parsedCustom != null) {
@@ -1027,12 +1083,83 @@ fun SettingsScreen(
                                 }
                                 voiceBusy = false
                                 voicePingOk = res.ok
-                                voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                                voiceStatusText = if (res.ok) {
+                                    val base = "已连通 ${res.latencyMs}ms"
+                                    if (voiceMode == "builtin_cn") "真·官方中继 · $base" else base
+                                } else {
+                                    res.error.ifBlank { "连接失败" }
+                                }
                             }
                         },
                     ) {
                         Text("测试", color = colors.accent)
                     }
+                }
+                if (showVoiceCnDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showVoiceCnDialog = false },
+                        title = {
+                            SyncDialogWindowSecureFlag()
+                            Text("口令验证")
+                        },
+                        text = {
+                            OutlinedTextField(
+                                value = voiceCnPassDraft,
+                                onValueChange = { voiceCnPassDraft = it },
+                                placeholder = { Text("输入验证口令") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(RunNoteRadii.sm),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val pass = voiceCnPassDraft.trim()
+                                    showVoiceCnDialog = false
+                                    if (!RelayConfig.verifyCnRelayPasscode(pass)) {
+                                        showToast("口令错误")
+                                        return@TextButton
+                                    }
+                                    val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
+                                    val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
+                                    opScope.launch {
+                                        voiceBusy = true
+                                        voicePingOk = null
+                                        val saveRes = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                vault.saveVoiceConfig(
+                                                    host = preservedHost,
+                                                    port = preservedPort,
+                                                    mode = "builtin_cn",
+                                                )
+                                                vault.getConfig()
+                                            }
+                                        }
+                                        saveRes.onSuccess { updated ->
+                                            onConfigUpdated(updated)
+                                            voiceMode = "builtin_cn"
+                                            voiceStatusText = "真·官方中继"
+                                            showToast("已切换为真·官方中继")
+                                            val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
+                                            voicePingOk = res.ok
+                                            voiceStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
+                                        }.onFailure { err ->
+                                            showToast(err.message ?: "切换失败")
+                                        }
+                                        voiceBusy = false
+                                    }
+                                },
+                            ) {
+                                Text("确认", color = colors.accent)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showVoiceCnDialog = false }) {
+                                Text("取消", color = colors.textSecondary)
+                            }
+                        },
+                    )
                 }
                 if (voiceMode == "custom") {
                     Row(
