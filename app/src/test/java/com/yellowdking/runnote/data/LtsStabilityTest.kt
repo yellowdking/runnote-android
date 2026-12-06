@@ -791,7 +791,7 @@ class LtsStabilityTest {
         val wordStream = ByteArray(4608)
         fun putU16(buf: ByteArray, off: Int, v: Int) {
             buf[off] = (v and 0xFF).toByte()
-            buf[off + 1] = ((v ushr 8 and 0xFF)).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
         }
         fun putI32(buf: ByteArray, off: Int, v: Int) {
             buf[off] = (v and 0xFF).toByte()
