@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -838,9 +839,11 @@ fun NoteListScreen(
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
                 if (!target.trashed) {
-                    SheetActionRow(Icons.Rounded.Share, "分享与同步", colors.accent) {
-                        actionNote = null
-                        onShareNote(target)
+                    if (!target.noteLocked) {
+                        SheetActionRow(Icons.Rounded.Share, "分享与同步", colors.accent) {
+                            actionNote = null
+                            onShareNote(target)
+                        }
                     }
                     SheetActionRow(
                         Icons.Rounded.PushPin,
@@ -870,9 +873,11 @@ fun NoteListScreen(
                             onMoveNoteOrder(target.id, 1)
                         }
                     }
-                    SheetActionRow(Icons.Rounded.ContentCopy, "创建副本", colors.textPrimary) {
-                        actionNote = null
-                        onDuplicateNote(target)
+                    if (!target.noteLocked) {
+                        SheetActionRow(Icons.Rounded.ContentCopy, "创建副本", colors.textPrimary) {
+                            actionNote = null
+                            onDuplicateNote(target)
+                        }
                     }
                     SheetActionRow(Icons.Rounded.Delete, "移入废纸篓", colors.danger) {
                         actionNote = null
@@ -1237,6 +1242,14 @@ private fun NoteCard(
                             )
                         }
                     }
+                    if (summary.noteLocked) {
+                        Icon(
+                            imageVector = Icons.Outlined.Lock,
+                            contentDescription = "已加锁",
+                            tint = colors.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                     if (summary.pinned) {
                         Icon(
                             imageVector = Icons.Rounded.PushPin,
@@ -1270,7 +1283,7 @@ private fun NoteCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textMuted,
                     )
-                    if (!summary.trashed) {
+                    if (!summary.trashed && !summary.noteLocked) {
                         Spacer(Modifier.width(6.dp))
                         IconButton(
                             onClick = onQuickShare,
