@@ -32,6 +32,7 @@ data class DocAttachmentData(
     val docKind: String = "doc",
     val sizeBytes: Long = 0L,
     val updatedAt: String = "",
+    val summary: String = "",
 )
 
 data class OfficeDocBlock(
@@ -81,6 +82,7 @@ fun parseTextDocAttachments(content: JsonObject): List<DocAttachmentData> {
             ?: obj["sizeBytes"]?.jsonPrimitive?.intOrNull?.toLong()
             ?: 0L
         val upd = obj["updatedAt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val summary = obj["summary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         out.add(
             DocAttachmentData(
                 id = id,
@@ -90,6 +92,7 @@ fun parseTextDocAttachments(content: JsonObject): List<DocAttachmentData> {
                 docKind = kind,
                 sizeBytes = sz,
                 updatedAt = upd,
+                summary = summary,
             )
         )
     }
@@ -104,6 +107,7 @@ fun encodeDocAttachmentJson(doc: DocAttachmentData): JsonObject = buildJsonObjec
     put("docKind", doc.docKind)
     put("sizeBytes", doc.sizeBytes)
     if (doc.updatedAt.isNotEmpty()) put("updatedAt", doc.updatedAt)
+    if (doc.summary.isNotEmpty()) put("summary", doc.summary)
 }
 
 object OfficeCodec {
@@ -124,6 +128,8 @@ object OfficeCodec {
 
     private const val MAX_OFFICE_RAW_BYTES = 40 * 1024 * 1024
     private const val MAX_XML_ENTRY_BYTES = 24 * 1024 * 1024
+    const val MAX_SHEET_ROWS = 2000
+    const val MAX_SHEET_COLS = 64
 
     val DOC_EXT_TO_MIME: Map<String, String> = mapOf(
         ".docx" to DOCX_MIME,
@@ -238,25 +244,34 @@ object OfficeCodec {
         return gb ?: String(raw, StandardCharsets.UTF_8)
     }
 
+    private fun shouldExtractOfficeZipEntry(cleanName: String): Boolean {
+        val low = cleanName.lowercase()
+        if (low.startsWith("media/") || "/media/" in low) return false
+        return low.endsWith(".xml") || low.endsWith(".rels")
+    }
+
     private fun unzipEntries(rawBytes: ByteArray): Map<String, ByteArray> {
         val entries = LinkedHashMap<String, ByteArray>()
         var total = 0L
+        val buf = ByteArray(16 * 1024)
         ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(16 * 1024)
-                    var read = zis.read(buf)
-                    while (read > 0) {
-                        total += read
-                        if (total > MAX_OFFICE_RAW_BYTES * 2L || out.size() + read > MAX_XML_ENTRY_BYTES) {
-                            throw IllegalArgumentException("文档内容超出上限")
+                    val cleanName = entry.name.replace('\\', '/').removePrefix("/")
+                    if (shouldExtractOfficeZipEntry(cleanName)) {
+                        val out = ByteArrayOutputStream()
+                        var read = zis.read(buf)
+                        while (read > 0) {
+                            total += read
+                            if (total > MAX_OFFICE_RAW_BYTES * 2L || out.size() + read > MAX_XML_ENTRY_BYTES) {
+                                throw IllegalArgumentException("文档内容超出上限")
+                            }
+                            out.write(buf, 0, read)
+                            read = zis.read(buf)
                         }
-                        out.write(buf, 0, read)
-                        read = zis.read(buf)
+                        entries[cleanName] = out.toByteArray()
                     }
-                    entries[entry.name.removePrefix("/")] = out.toByteArray()
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
@@ -854,59 +869,66 @@ object OfficeCodec {
 
         if (tblStream != null && wordDoc.size >= 156) {
             runCatching {
-                var pos = 32
-                val csw = u16le(wordDoc, pos)
-                pos += 2 + csw * 2
-                val cslw = u16le(wordDoc, pos)
-                val lwStart = pos + 2
-                val ccpText = i32le(wordDoc, lwStart + 12)
-                pos = lwStart + cslw * 4
-                val cbFcLcb = u16le(wordDoc, pos)
-                val fcLcbStart = pos + 2
+                var pos = 32L
+                val csw = u16le(wordDoc, pos.toInt()).toLong()
+                pos += 2L + csw * 2L
+                if (pos + 2L <= wordDoc.size.toLong()) {
+                    val cslw = u16le(wordDoc, pos.toInt()).toLong()
+                    val lwStart = pos + 2L
+                    if (lwStart + 16L <= wordDoc.size.toLong()) {
+                        val ccpText = i32le(wordDoc, (lwStart + 12L).toInt()).toLong()
+                        pos = lwStart + cslw * 4L
+                        if (pos + 2L <= wordDoc.size.toLong()) {
+                            val cbFcLcb = u16le(wordDoc, pos.toInt()).toLong()
+                            val fcLcbStart = pos + 2L
 
-                if (cbFcLcb > 33 && fcLcbStart + 34 * 8 <= wordDoc.size && ccpText > 0) {
-                    val fcClx = u32le(wordDoc, fcLcbStart + 33 * 8).toInt()
-                    val lcbClx = u32le(wordDoc, fcLcbStart + 33 * 8 + 4).toInt()
-                    if (fcClx >= 0 && lcbClx > 0 && fcClx + lcbClx <= tblStream.size) {
-                        val clx = tblStream.copyOfRange(fcClx, fcClx + lcbClx)
-                        var p = 0
-                        while (p < clx.size && (clx[p].toInt() and 0xFF) == 0x01) {
-                            if (p + 3 > clx.size) break
-                            val cbGrpprl = u16le(clx, p + 1)
-                            p += 3 + cbGrpprl
-                        }
-                        if (p + 5 <= clx.size && (clx[p].toInt() and 0xFF) == 0x02) {
-                            val lcbPcd = u32le(clx, p + 1).toInt()
-                            if (lcbPcd >= 16 && p + 5 + lcbPcd <= clx.size && (lcbPcd - 4) % 12 == 0) {
-                                val plc = clx.copyOfRange(p + 5, p + 5 + lcbPcd)
-                                val nPieces = (lcbPcd - 4) / 12
-                                val pcdBase = (nPieces + 1) * 4
-                                val sb = StringBuilder()
-                                for (idx in 0 until nPieces) {
-                                    val cp0 = u32le(plc, idx * 4).toInt()
-                                    var cp1 = u32le(plc, (idx + 1) * 4).toInt()
-                                    if (cp0 >= ccpText) break
-                                    if (cp1 > ccpText) cp1 = ccpText
-                                    val charCnt = cp1 - cp0
-                                    if (charCnt <= 0) continue
-                                    val fcRaw = u32le(plc, pcdBase + idx * 8 + 2)
-                                    val isComp = (fcRaw and 0x40000000L) != 0L
-                                    val fcVal = (fcRaw and 0x3FFFFFFFL).toInt()
-                                    if (isComp) {
-                                        val bOff = fcVal / 2
-                                        if (bOff >= 0 && bOff < wordDoc.size) {
-                                            val end = minOf(wordDoc.size, bOff + charCnt)
-                                            sb.append(String(wordDoc, bOff, end - bOff, winCs))
-                                        }
-                                    } else {
-                                        val bOff = fcVal
-                                        if (bOff >= 0 && bOff < wordDoc.size) {
-                                            val end = minOf(wordDoc.size, bOff + charCnt * 2)
-                                            sb.append(String(wordDoc, bOff, end - bOff, StandardCharsets.UTF_16LE))
+                            if (cbFcLcb > 33L && fcLcbStart + 34L * 8L <= wordDoc.size.toLong() && ccpText > 0L) {
+                                val fcClx = u32le(wordDoc, (fcLcbStart + 33L * 8L).toInt())
+                                val lcbClx = u32le(wordDoc, (fcLcbStart + 33L * 8L + 4L).toInt())
+                                if (fcClx >= 0L && lcbClx > 0L && fcClx + lcbClx <= tblStream.size.toLong()) {
+                                    val clx = tblStream.copyOfRange(fcClx.toInt(), (fcClx + lcbClx).toInt())
+                                    var p = 0L
+                                    while (p < clx.size.toLong() && (clx[p.toInt()].toInt() and 0xFF) == 0x01) {
+                                        if (p + 3L > clx.size.toLong()) break
+                                        val cbGrpprl = u16le(clx, (p + 1L).toInt()).toLong()
+                                        p += 3L + cbGrpprl
+                                    }
+                                    if (p + 5L <= clx.size.toLong() && (clx[p.toInt()].toInt() and 0xFF) == 0x02) {
+                                        val lcbPcd = u32le(clx, (p + 1L).toInt())
+                                        if (lcbPcd >= 16L && p + 5L + lcbPcd <= clx.size.toLong() && (lcbPcd - 4L) % 12L == 0L) {
+                                            val plc = clx.copyOfRange((p + 5L).toInt(), (p + 5L + lcbPcd).toInt())
+                                            val nPieces = ((lcbPcd - 4L) / 12L).toInt()
+                                            val pcdBase = (nPieces.toLong() + 1L) * 4L
+                                            val sb = StringBuilder()
+                                            for (idx in 0 until nPieces) {
+                                                val cp0 = u32le(plc, idx * 4)
+                                                var cp1 = u32le(plc, (idx + 1) * 4)
+                                                if (cp0 >= ccpText) break
+                                                if (cp1 > ccpText) cp1 = ccpText
+                                                val charCnt = cp1 - cp0
+                                                if (charCnt <= 0L) continue
+                                                val fcRaw = u32le(plc, (pcdBase + idx.toLong() * 8L + 2L).toInt())
+                                                val isComp = (fcRaw and 0x40000000L) != 0L
+                                                val fcVal = fcRaw and 0x3FFFFFFFL
+                                                if (isComp) {
+                                                    val bOff = fcVal / 2L
+                                                    if (bOff in 0L until wordDoc.size.toLong()) {
+                                                        val end = minOf(wordDoc.size.toLong(), bOff + charCnt)
+                                                        sb.append(String(wordDoc, bOff.toInt(), (end - bOff).toInt(), winCs))
+                                                    }
+                                                } else {
+                                                    val bOff = fcVal
+                                                    if (bOff in 0L until wordDoc.size.toLong()) {
+                                                        val byteSpan = if (charCnt > wordDoc.size.toLong()) wordDoc.size.toLong() else charCnt * 2L
+                                                        val end = minOf(wordDoc.size.toLong(), bOff + byteSpan)
+                                                        sb.append(String(wordDoc, bOff.toInt(), (end - bOff).toInt(), StandardCharsets.UTF_16LE))
+                                                    }
+                                                }
+                                            }
+                                            extractedText = sb.toString()
                                         }
                                     }
                                 }
-                                extractedText = sb.toString()
                             }
                         }
                     }
@@ -915,10 +937,10 @@ object OfficeCodec {
         }
 
         if (extractedText == null) {
-            val fcMin = u32le(wordDoc, 0x18).toInt()
-            val fcMac = u32le(wordDoc, 0x1C).toInt()
-            val rawSlice = if (fcMin in 1 until fcMac && fcMac <= wordDoc.size) {
-                wordDoc.copyOfRange(fcMin, fcMac)
+            val fcMin = u32le(wordDoc, 0x18)
+            val fcMac = u32le(wordDoc, 0x1C)
+            val rawSlice = if (fcMin >= 1L && fcMin < fcMac && fcMac <= wordDoc.size.toLong()) {
+                wordDoc.copyOfRange(fcMin.toInt(), fcMac.toInt())
             } else {
                 wordDoc.copyOfRange(minOf(512, wordDoc.size), wordDoc.size)
             }
@@ -1084,6 +1106,7 @@ object OfficeCodec {
         }
 
         val sheets = ArrayList<OfficeSheetData>()
+        var truncated = false
         for ((sName, sPath) in specs) {
             val wsBytes = zip[sPath] ?: continue
             val wsDom = parseXmlSafe(wsBytes)
@@ -1105,6 +1128,7 @@ object OfficeCodec {
                     } else {
                         cCursor++
                     }
+                    if (rIdx < 0 || cIdx < 0) continue
                     val ctype = attrByLocal(cEl, "t")
                     val cellVal = if (ctype == "inlineStr") {
                         descendantsByLocal(cEl, "t").joinToString("") { it.textContent.orEmpty() }
@@ -1116,6 +1140,14 @@ object OfficeCodec {
                             else -> rawV
                         }
                     }
+                    if (rIdx >= MAX_SHEET_ROWS || cIdx >= MAX_SHEET_COLS) {
+                        if (cellVal.isNotEmpty()) {
+                            truncated = true
+                            if (rIdx >= MAX_SHEET_ROWS) maxR = MAX_SHEET_ROWS - 1
+                            if (cIdx >= MAX_SHEET_COLS) maxC = MAX_SHEET_COLS - 1
+                        }
+                        continue
+                    }
                     if (cellVal.isNotEmpty() || (rIdx <= 60 && cIdx <= 20)) {
                         grid[rIdx to cIdx] = cellVal
                         if (cellVal.isNotEmpty()) {
@@ -1125,15 +1157,15 @@ object OfficeCodec {
                     }
                 }
             }
-            val rowCount = (maxR + 1).coerceAtLeast(1)
-            val colCount = (maxC + 1).coerceAtLeast(1)
+            val rowCount = (maxR + 1).coerceIn(1, MAX_SHEET_ROWS)
+            val colCount = (maxC + 1).coerceIn(1, MAX_SHEET_COLS)
             val rows2d = (0 until rowCount).map { r ->
                 (0 until colCount).map { c -> grid[r to c].orEmpty() }
             }
             sheets.add(OfficeSheetData(name = sName, rows = rows2d))
         }
         if (sheets.isEmpty()) sheets.add(OfficeSheetData("Sheet1", listOf(listOf(""))))
-        return ParsedOfficeDocument(docKind = "sheet", format = "xlsx", editable = true, sheets = sheets)
+        return ParsedOfficeDocument(docKind = "sheet", format = "xlsx", editable = !truncated, sheets = sheets)
     }
 
     private fun parseDelimited(rawBytes: ByteArray, delimiter: Char, sheetName: String): ParsedOfficeDocument {
@@ -1142,6 +1174,7 @@ object OfficeCodec {
         val curRow = ArrayList<String>()
         val curCell = StringBuilder()
         var inQuotes = false
+        var truncated = false
         var i = 0
         while (i < text.length) {
             val ch = text[i]
@@ -1161,14 +1194,30 @@ object OfficeCodec {
                 when (ch) {
                     '"' -> inQuotes = true
                     delimiter -> {
-                        curRow.add(curCell.toString())
+                        if (curRow.size < MAX_SHEET_COLS) {
+                            curRow.add(curCell.toString())
+                        } else {
+                            truncated = true
+                        }
                         curCell.setLength(0)
                     }
                     '\n' -> {
-                        curRow.add(curCell.toString())
+                        if (curRow.size < MAX_SHEET_COLS) {
+                            curRow.add(curCell.toString())
+                        } else {
+                            truncated = true
+                        }
                         curCell.setLength(0)
-                        rows.add(curRow.toList())
+                        if (rows.size < MAX_SHEET_ROWS) {
+                            rows.add(curRow.toList())
+                        } else {
+                            truncated = true
+                        }
                         curRow.clear()
+                        if (rows.size >= MAX_SHEET_ROWS && i + 1 < text.length) {
+                            truncated = true
+                            break
+                        }
                     }
                     else -> curCell.append(ch)
                 }
@@ -1176,16 +1225,24 @@ object OfficeCodec {
             i++
         }
         if (curCell.isNotEmpty() || curRow.isNotEmpty()) {
-            curRow.add(curCell.toString())
-            rows.add(curRow.toList())
+            if (curRow.size < MAX_SHEET_COLS) {
+                curRow.add(curCell.toString())
+            } else {
+                truncated = true
+            }
+            if (rows.size < MAX_SHEET_ROWS) {
+                rows.add(curRow.toList())
+            } else {
+                truncated = true
+            }
         }
         if (rows.isEmpty()) rows.add(listOf(""))
-        val colN = rows.maxOf { it.size }.coerceAtLeast(1)
-        val normRows = rows.map { r -> r + List((colN - r.size).coerceAtLeast(0)) { "" } }
+        val colN = rows.maxOf { it.size }.coerceIn(1, MAX_SHEET_COLS)
+        val normRows = rows.map { r -> r.take(colN) + List((colN - r.size).coerceAtLeast(0)) { "" } }
         return ParsedOfficeDocument(
             docKind = "sheet",
             format = if (delimiter == '\t') "tsv" else "csv",
-            editable = true,
+            editable = !truncated,
             sheets = listOf(OfficeSheetData(sheetName.ifEmpty { "Sheet1" }, normRows)),
         )
     }
