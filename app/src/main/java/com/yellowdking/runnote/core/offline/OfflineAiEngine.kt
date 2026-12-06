@@ -682,7 +682,7 @@ object OfflineAiEngine {
                         val seg = vad.front()
                         vad.pop()
                         if (seg.samples.isNotEmpty()) {
-                            detectedChunks.add(seg.start to seg.samples)
+                            detectedChunks.add(seg.start.toInt() to seg.samples)
                         }
                     }
                     offset = end
@@ -692,7 +692,7 @@ object OfflineAiEngine {
                     val seg = vad.front()
                     vad.pop()
                     if (seg.samples.isNotEmpty()) {
-                        detectedChunks.add(seg.start to seg.samples)
+                        detectedChunks.add(seg.start.toInt() to seg.samples)
                     }
                 }
                 vad.reset()
