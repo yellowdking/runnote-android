@@ -2,6 +2,8 @@ package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.registry.NoteBlockRegistry
+import com.yellowdking.runnote.core.search.DocTextCacheEnvelope
+import com.yellowdking.runnote.core.search.FtsSearchEngine
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -90,6 +92,7 @@ class VaultManager internal constructor(
     val manifestFile: File = File(dataDir, "vault.json")
     val configFile: File = File(dataDir, "config.enc")
     val indexFile: File = File(dataDir, "index.enc")
+    val docTextCacheFile: File = File(dataDir, "doc_text_cache.enc")
     val syncStateFile: File = File(dataDir, "sync_state.enc")
     internal val syncMigrationFile: File = File(dataDir, "sync_state.migration.enc")
 
@@ -104,6 +107,8 @@ class VaultManager internal constructor(
     private val index: MutableMap<String, NoteSummary> = LinkedHashMap()
     private val lastSnapshotMeta: MutableMap<String, Pair<Long, String>> = HashMap()
     private val assetMimeCache = ConcurrentHashMap<String, String>()
+    private val docTextCache = ConcurrentHashMap<String, String>()
+    internal val ftsEngine = FtsSearchEngine()
 
     init {
         dataDir.mkdirs()
@@ -160,6 +165,96 @@ class VaultManager internal constructor(
             VaultCrypto.atomicWriteBytes(indexFile, blob)
         }
         notifyVaultMutated()
+    }
+
+    private fun persistDocTextCache(key: ByteArray) {
+        val blob = VaultCrypto.encryptJson(
+            DocTextCacheEnvelope(version = 1, entries = docTextCache.toMap()),
+            key,
+            VaultCrypto.KIND_INDEX,
+            "doc_text_cache",
+        )
+        VaultCrypto.atomicWriteBytes(docTextCacheFile, blob)
+    }
+
+    private fun indexNoteIntoFtsLocked(summary: NoteSummary, note: Note?, key: ByteArray) {
+        if (summary.trashed) {
+            ftsEngine.removeNote(summary.id)
+            return
+        }
+        var cacheMutated = false
+        ftsEngine.upsertNote(summary = summary, note = note) { doc ->
+            val aid = doc.assetId.trim().lowercase()
+            if (!ASSET_ID_REGEX.matches(aid)) return@upsertNote ""
+            docTextCache[aid]?.let { return@upsertNote it }
+            val rawPair = runCatching { decodeEncryptedAssetFile(assetsDir, aid, key) }.getOrNull()
+                ?: return@upsertNote ""
+            val extracted = FtsSearchEngine.extractDocumentBytesText(rawPair.first, doc.fileName, doc.mime)
+            docTextCache[aid] = extracted
+            cacheMutated = true
+            extracted
+        }
+        if (cacheMutated) {
+            runCatching { persistDocTextCache(key) }
+        }
+    }
+
+    private fun rebuildFtsIndexLocked(key: ByteArray) {
+        ftsEngine.closeAndClear()
+        docTextCache.clear()
+        if (docTextCacheFile.isFile) {
+            try {
+                val loaded = VaultCrypto.decryptJson<DocTextCacheEnvelope>(
+                    docTextCacheFile.readBytes(),
+                    key,
+                    VaultCrypto.KIND_INDEX,
+                    "doc_text_cache",
+                )
+                for ((k, v) in loaded.entries) {
+                    val clean = k.trim().lowercase()
+                    if (ASSET_ID_REGEX.matches(clean)) {
+                        docTextCache[clean] = v
+                    }
+                }
+            } catch (_: VaultCryptoException) {
+                runCatching { docTextCacheFile.delete() }
+            }
+        }
+        var cacheMutated = false
+        for (summary in index.values) {
+            if (summary.trashed) continue
+            val nFile = File(notesDir, "${summary.id}.rn")
+            val note = if (nFile.isFile) {
+                runCatching {
+                    VaultCrypto.decryptJson<Note>(nFile.readBytes(), key, VaultCrypto.KIND_NOTE, summary.id)
+                }.getOrNull()
+            } else {
+                null
+            }
+            ftsEngine.upsertNote(summary = summary, note = note) { doc ->
+                val aid = doc.assetId.trim().lowercase()
+                if (!ASSET_ID_REGEX.matches(aid)) return@upsertNote ""
+                docTextCache[aid]?.let { return@upsertNote it }
+                val rawPair = runCatching { decodeEncryptedAssetFile(assetsDir, aid, key) }.getOrNull()
+                    ?: return@upsertNote ""
+                val extracted = FtsSearchEngine.extractDocumentBytesText(rawPair.first, doc.fileName, doc.mime)
+                docTextCache[aid] = extracted
+                cacheMutated = true
+                extracted
+            }
+        }
+        if (cacheMutated) {
+            runCatching { persistDocTextCache(key) }
+        }
+    }
+
+    private fun maybeAutoCreateLocalSnapshotLocked() {
+        if (index.isEmpty()) return
+        val latest = listLocalSnapshotFilesNewestFirst(backupsDir).firstOrNull()
+        val nowMs = System.currentTimeMillis()
+        if (latest == null || (nowMs - latest.lastModified()) >= AUTO_LOCAL_SNAPSHOT_INTERVAL_MS) {
+            runCatching { createLocalSnapshot() }
+        }
     }
 
     private fun noteFile(noteId: String): File {
@@ -264,6 +359,8 @@ class VaultManager internal constructor(
         index.clear()
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
+        docTextCache.clear()
+        ftsEngine.closeAndClear()
 
         val seeds = buildSeedNotes()
         var firstId: String? = null
@@ -328,6 +425,8 @@ class VaultManager internal constructor(
         }
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
+        docTextCache.clear()
+        ftsEngine.closeAndClear()
 
         config = if (configFile.isFile) {
             try {
@@ -365,6 +464,8 @@ class VaultManager internal constructor(
             rebuildIndexFromNotes()
         }
         runCatching { purgeExpiredTrash(retentionDays = 30) }
+        rebuildFtsIndexLocked(unwrapped)
+        maybeAutoCreateLocalSnapshotLocked()
         status()
     }
 
@@ -394,6 +495,7 @@ class VaultManager internal constructor(
             } else {
                 rebuildIndexFromNotes()
             }
+            rebuildFtsIndexLocked(key)
             true
         }
     }
@@ -412,6 +514,8 @@ class VaultManager internal constructor(
         config = AppConfig()
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
+        docTextCache.clear()
+        ftsEngine.closeAndClear()
         val st = status()
         notifyVaultMutated()
         st
@@ -428,6 +532,8 @@ class VaultManager internal constructor(
         manifest = null
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
+        docTextCache.clear()
+        ftsEngine.closeAndClear()
     }
 
     fun setOrChangePassword(currentPassword: String, newPassword: String): VaultStatus = lock.withLock {
@@ -465,6 +571,7 @@ class VaultManager internal constructor(
                 } catch (_: Exception) {
                 }
             }
+            scrubLocalKeyBackupArchives(backupsDir)
         }
 
         val newSalt = VaultCrypto.generateSalt(16)
@@ -785,7 +892,9 @@ class VaultManager internal constructor(
             val withSync = cleanNote.copy(syncMeta = normalizeSyncMeta(cleanNote.syncMeta, cleanNote).copy(ocrText = cleanOcr))
             val blob = VaultCrypto.encryptJson(withSync, key, VaultCrypto.KIND_NOTE, nid)
             VaultCrypto.atomicWriteBytes(noteFile(nid), blob)
-            index[nid] = makeNoteSummary(withSync, prevOcrText = cleanOcr)
+            val summary = makeNoteSummary(withSync, prevOcrText = cleanOcr)
+            index[nid] = summary
+            indexNoteIntoFtsLocked(summary, withSync, key)
             if (persistIdx) persistIndex()
             withSync
         }
@@ -1087,6 +1196,7 @@ class VaultManager internal constructor(
             VaultCrypto.atomicWriteBytes(path, VaultCrypto.encryptJson(finalNote, key, VaultCrypto.KIND_NOTE, finalNote.id))
             val summary = makeNoteSummary(finalNote, prevOcrText = prevOcr)
             index[finalNote.id] = summary
+            indexNoteIntoFtsLocked(summary, finalNote, key)
             persistIndex()
 
             if (!skipAutoHistory && !finalNote.trashed) {
@@ -1107,6 +1217,7 @@ class VaultManager internal constructor(
             noteHistoryDir(noteId).deleteRecursively()
             lastSnapshotMeta.remove(noteId)
             index.remove(noteId)
+            ftsEngine.removeNote(noteId)
             persistIndex()
             pruneOrphanAssetsInternal(uncommittedGraceMs = 300_000L, forceCandidateIds = evictedAssets)
         } else {
@@ -1160,6 +1271,7 @@ class VaultManager internal constructor(
             noteHistoryDir(nid).deleteRecursively()
             lastSnapshotMeta.remove(nid)
             index.remove(nid)
+            ftsEngine.removeNote(nid)
         }
         persistIndex()
         pruneOrphanAssetsInternal(uncommittedGraceMs = 300_000L, forceCandidateIds = evictedAssets)
@@ -1236,9 +1348,10 @@ class VaultManager internal constructor(
         }
     }
 
-    fun searchNotes(query: String): List<SearchResult> = lock.withLock {
+    @JvmOverloads
+    fun searchNotes(query: String, scope: String = FtsSearchEngine.SCOPE_ALL): List<SearchResult> = lock.withLock {
         requireUnlocked()
-        rankVaultSearchResults(query, index.values) { listNotes(trashed = false) }
+        ftsEngine.search(query = query, scope = scope) { listNotes(trashed = false) }
     }
 
     // ---- OCR Indexing ----
@@ -1275,6 +1388,7 @@ class VaultManager internal constructor(
                 }
                 val updated = entry.copy(ocrText = merged)
                 index[noteId] = updated
+                ftsEngine.updateSummaryAndOcr(updated)
                 persistIndex()
                 return@withDek updated
             }
@@ -1446,6 +1560,7 @@ class VaultManager internal constructor(
         syncedRev: Int? = null,
         localDeviceId: String = "",
         autoPush: Boolean? = null,
+        syncedAssetIds: List<String>? = null,
     ): NoteSummary = lock.withLock {
         withDek { key ->
             val note = getNote(noteId)
@@ -1453,12 +1568,25 @@ class VaultManager internal constructor(
             val localHash = computeNoteContentHash(note)
             val curHash = syncedHash?.ifBlank { null } ?: localHash
             val curRev = (syncedRev ?: sm.rev).coerceAtLeast(1)
-            val prevPeer = sm.peers[peerId]
+            val matchedPeerKey = sm.peers.keys.firstOrNull { it.equals(peerId, ignoreCase = true) } ?: peerId
+            val prevPeer = sm.peers[matchedPeerKey]
             val effPeerHash = peerLastHash?.ifBlank { null }
                 ?: prevPeer?.peerLastHash?.ifBlank { null }
                 ?: curHash
+            val mergedSyncedAssets = if (syncedAssetIds != null) {
+                (prevPeer?.syncedAssetIds.orEmpty() + syncedAssetIds)
+                    .map { it.trim().lowercase() }
+                    .filter { ASSET_ID_REGEX.matches(it) }
+                    .distinct()
+                    .takeLast(2000)
+            } else {
+                prevPeer?.syncedAssetIds.orEmpty()
+            }
 
             val updatedPeers = LinkedHashMap(sm.peers)
+            if (matchedPeerKey != peerId) {
+                updatedPeers.remove(matchedPeerKey)
+            }
             updatedPeers[peerId] = SyncPeerInfo(
                 label = peerLabel.ifBlank { prevPeer?.label ?: "已配对设备" }.trim(),
                 platform = peerPlatform.ifBlank { prevPeer?.platform.orEmpty() }.trim(),
@@ -1467,6 +1595,7 @@ class VaultManager internal constructor(
                 peerLastHash = effPeerHash,
                 lastSyncedAt = utcNowIso(),
                 autoPush = autoPush ?: (prevPeer?.autoPush ?: false),
+                syncedAssetIds = mergedSyncedAssets,
             )
             val prevOcr = (index[noteId]?.ocrText ?: sm.ocrText).take(4000)
             val nextSync = sm.copy(
@@ -1480,9 +1609,22 @@ class VaultManager internal constructor(
             VaultCrypto.atomicWriteBytes(noteFile(noteId), VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, noteId))
             val summary = makeNoteSummary(updatedNote, prevOcrText = prevOcr)
             index[noteId] = summary
+            ftsEngine.updateSummaryAndOcr(summary)
             persistIndex()
             summary
         }
+    }
+
+    fun getPeerSyncedAssetIds(noteId: String, peerId: String): Set<String> = lock.withLock {
+        requireUnlocked()
+        val cleanPeerId = peerId.trim()
+        if (cleanPeerId.isEmpty()) return@withLock emptySet()
+        val note = runCatching { getNote(noteId) }.getOrNull() ?: return@withLock emptySet()
+        note.syncMeta.peers.entries
+            .firstOrNull { it.key.equals(cleanPeerId, ignoreCase = true) }
+            ?.value?.syncedAssetIds
+            ?.toSet()
+            .orEmpty()
     }
 
     fun setNoteAutoPush(noteId: String, peerId: String, enabled: Boolean): NoteSummary = lock.withLock {
@@ -1540,9 +1682,10 @@ class VaultManager internal constructor(
         incomingBaseHash: String = "",
         incomingOcrText: String = "",
         incomingOcrAssetIds: List<String> = emptyList(),
+        incomingSyncedAssetIds: List<String> = emptyList(),
     ): IncomingMergeResult = lock.withLock {
         withDek { key ->
-            mergeIncomingSyncNoteInternal(
+            val res = mergeIncomingSyncNoteInternal(
                 notesDir = notesDir,
                 index = index,
                 key = key,
@@ -1555,11 +1698,12 @@ class VaultManager internal constructor(
                 incomingBaseHash = incomingBaseHash,
                 incomingOcrText = incomingOcrText,
                 incomingOcrAssetIds = incomingOcrAssetIds,
+                incomingSyncedAssetIds = incomingSyncedAssetIds,
                 createNoteInternalFn = { raw, ocr, persist -> createNoteInternal(raw, ocr, persist) },
                 getNoteFn = { nid -> getNote(nid) },
                 writeHistorySnapshotFn = { note, label -> writeHistorySnapshot(note, label = label, auto = true) },
                 updateNoteOcrTextFn = { nid, ocr -> updateNoteOcrText(nid, ocr, append = true) },
-                recordNoteSyncedFn = { nid, pid, plabel, pplat, shash, phash, srev ->
+                recordNoteSyncedFn = { nid, pid, plabel, pplat, shash, phash, srev, sassets ->
                     recordNoteSynced(
                         noteId = nid,
                         peerId = pid,
@@ -1568,14 +1712,27 @@ class VaultManager internal constructor(
                         syncedHash = shash,
                         peerLastHash = phash,
                         syncedRev = srev,
+                        syncedAssetIds = sassets,
                     )
                 },
                 persistIndexFn = { persistIndex() },
             )
+            indexNoteIntoFtsLocked(res.summary, res.note, key)
+            res.conflictCopy?.let { cc ->
+                val ccNote = runCatching { getNote(cc.id) }.getOrNull()
+                indexNoteIntoFtsLocked(cc, ccNote, key)
+            }
+            res
         }
     }
 
     // ---- Encrypted Assets ----
+
+    fun hasAsset(assetId: String): Boolean = lock.withLock {
+        requireUnlocked()
+        val aid = assetId.trim().lowercase()
+        ASSET_ID_REGEX.matches(aid) && File(assetsDir, "$aid.rna").isFile
+    }
 
     fun saveAsset(rawBytes: ByteArray, mime: String = "image/png"): Pair<String, String> = lock.withLock {
         withDek { key ->
@@ -1710,7 +1867,8 @@ class VaultManager internal constructor(
         forceCandidateIds: Set<String> = emptySet(),
     ): Int {
         return withDek { key ->
-            pruneUnreferencedAssetFiles(
+            var docCacheMutated = false
+            val removed = pruneUnreferencedAssetFiles(
                 notesDir = notesDir,
                 historyDir = historyDir,
                 assetsDir = assetsDir,
@@ -1718,9 +1876,66 @@ class VaultManager internal constructor(
                 uncommittedGraceMs = uncommittedGraceMs,
                 nowMs = nowMs,
                 forceCandidateIds = forceCandidateIds,
-                onAssetRemoved = { aid -> assetMimeCache.remove(aid) },
+                onAssetRemoved = { aid ->
+                    assetMimeCache.remove(aid)
+                    if (docTextCache.remove(aid) != null) {
+                        docCacheMutated = true
+                    }
+                },
             )
+            if (docCacheMutated) {
+                runCatching { persistDocTextCache(key) }
+            }
+            removed
         }
+    }
+
+    // ---- Rolling Local Vault Snapshots ----
+
+    fun listLocalSnapshots(): List<LocalSnapshotInfo> = lock.withLock {
+        if (!exists) return@withLock emptyList()
+        ensureDirs()
+        listLocalSnapshotInfos(backupsDir)
+    }
+
+    fun createLocalSnapshot(): LocalSnapshotInfo = lock.withLock {
+        if (!exists) throw IllegalStateException("尚未初始化保险库")
+        ensureDirs()
+        val prevMaxMtime = listLocalSnapshotFilesNewestFirst(backupsDir)
+            .firstOrNull()?.lastModified() ?: 0L
+        val nowInstant = Instant.now()
+        val ts = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")
+            .withZone(ZoneOffset.UTC)
+            .format(nowInstant)
+        var snapFile: File
+        do {
+            val rand4 = ByteArray(2).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
+            snapFile = File(backupsDir, "snap_${ts}_${rand4}.rnbak")
+        } while (snapFile.exists())
+
+        exportBackup(snapFile)
+        val monotonicMs = maxOf(System.currentTimeMillis(), prevMaxMtime + 1L)
+        runCatching { snapFile.setLastModified(monotonicMs) }
+        pruneLocalSnapshots(backupsDir, keep = MAX_LOCAL_SNAPSHOTS)
+
+        LocalSnapshotInfo(
+            id = snapFile.name,
+            createdAt = DateTimeFormatter.ISO_INSTANT
+                .withZone(ZoneOffset.UTC)
+                .format(Instant.ofEpochMilli(snapFile.lastModified())),
+            sizeBytes = snapFile.length(),
+        )
+    }
+
+    fun restoreLocalSnapshot(snapshotId: String): RestoreResult = lock.withLock {
+        val snapFile = resolveSafeSnapshotFile(backupsDir, snapshotId)
+        if (!snapFile.isFile) throw NoSuchElementException("找不到该本地快照")
+        restoreBackup(snapFile)
+    }
+
+    fun deleteLocalSnapshot(snapshotId: String): Boolean = lock.withLock {
+        val snapFile = resolveSafeSnapshotFile(backupsDir, snapshotId)
+        snapFile.isFile && snapFile.delete()
     }
 
     // ---- Encrypted .rnbak Backup & Restore ----
@@ -1799,7 +2014,7 @@ class VaultManager internal constructor(
             listOf(notesDir, assetsDir, historyDir).forEach { dir ->
                 dir.listFiles()?.forEach { it.deleteRecursively() }
             }
-            listOf(configFile, indexFile, manifestFile).forEach { it.delete() }
+            listOf(configFile, indexFile, docTextCacheFile, manifestFile).forEach { it.delete() }
             if (preservedSyncPlain != null) {
                 syncStateFile.delete()
             }
