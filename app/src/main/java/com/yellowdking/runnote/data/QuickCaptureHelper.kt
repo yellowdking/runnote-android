@@ -151,7 +151,7 @@ object QuickCaptureHelper {
                         .thenBy { it.sortOrder }
                 )
                 .take(maxItems.coerceAtLeast(1))
-                .map { it.title.trim().ifEmpty { defaultTitleForType(it.type) } }
+                .map { formatWidgetSummaryLabel(it) }
         }.getOrDefault(emptyList())
 
         return WidgetPreviewState(
@@ -160,6 +160,13 @@ object QuickCaptureHelper {
             statusText = if (titles.isEmpty()) "暂无笔记" else "",
         )
     }
+
+    fun formatWidgetSummaryLabel(summary: NoteSummary): String =
+        if (summary.noteLocked) {
+            "已加锁"
+        } else {
+            summary.title.trim().ifEmpty { defaultTitleForType(summary.type) }
+        }
 
     fun loadWidgetPreviewFromDisk(dataDir: File, maxItems: Int = 3): WidgetPreviewState {
         val tempVault = VaultManager(dataDir = dataDir)
