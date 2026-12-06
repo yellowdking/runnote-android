@@ -153,6 +153,8 @@ data class EditorChromeHost(
     val onNoteRestored: ((Note) -> Unit)? = null,
     val onRestoreFromTrash: (() -> Unit)? = null,
     val onPermanentDelete: (() -> Unit)? = null,
+    val onOpenNoteById: ((String) -> Unit)? = null,
+    val onOpenOrCreateWikiLink: ((String) -> Unit)? = null,
 )
 
 val LocalEditorChromeHost = staticCompositionLocalOf { EditorChromeHost() }

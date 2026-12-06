@@ -59,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
 import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.Note
@@ -211,6 +212,8 @@ fun TextNoteEditor(
     var autoOpenDocId by remember { mutableStateOf<String?>(null) }
     var showVoicePickerSheet by remember { mutableStateOf(false) }
     var showTranslateSheet by remember { mutableStateOf(false) }
+    var showWikiLinkPicker by remember { mutableStateOf(false) }
+    var wikiTriggerTarget by remember { mutableStateOf<Pair<Int, IntRange>?>(null) }
     var autoRecordClipId by remember { mutableStateOf<String?>(null) }
     var pendingCameraFilePath by rememberSaveable(note.id) { mutableStateOf<String?>(null) }
     var pendingCameraIsRectify by rememberSaveable(note.id) { mutableStateOf(false) }
@@ -418,6 +421,13 @@ fun TextNoteEditor(
         val updatedList = editSegments.toMutableList()
         notifyUserActivity()
 
+        val justTypedDoubleBracket = nextField.composition == null &&
+            nextField.selection.collapsed &&
+            nextField.text.length > currentSeg.field.text.length &&
+            nextField.selection.start >= 2 &&
+            nextField.text.substring(nextField.selection.start - 2, nextField.selection.start) == "[[" &&
+            (nextField.selection.start < 3 || nextField.text[nextField.selection.start - 3] != '[')
+
         if (nextField.composition == null && MD_INLINE_IMAGE_REGEX.containsMatchIn(nextField.text)) {
             val expanded = parseNoteBodyBlocks(nextField.text)
             val expandedSegs = expanded.map { b ->
@@ -468,6 +478,79 @@ fun TextNoteEditor(
         bodyRevision++
         hasDirtyChanges = true
         saveStatus = "未保存"
+        if (justTypedDoubleBracket && updatedList.getOrNull(segIndex) is EditableNoteSegment.Text) {
+            wikiTriggerTarget = segIndex to (nextField.selection.start - 2 until nextField.selection.start)
+            showWikiLinkPicker = true
+        }
+    }
+
+    fun insertWikiLinkAtCursor(noteTitle: String, noteId: String = "", includeId: Boolean = false) {
+        val token = NoteLinkGraphEngine.formatMarkdownWikiLink(
+            noteTitle = noteTitle,
+            noteId = noteId,
+            includeId = includeId,
+        )
+        val trigger = wikiTriggerTarget
+        wikiTriggerTarget = null
+        if (trigger != null) {
+            val (tIdx, range) = trigger
+            val tSeg = editSegments.getOrNull(tIdx) as? EditableNoteSegment.Text
+            if (tSeg != null && range.first >= 0 && range.last < tSeg.field.text.length &&
+                tSeg.field.text.substring(range.first, range.last + 1) == "[["
+            ) {
+                val replaced = tSeg.field.text.substring(0, range.first) +
+                    token +
+                    tSeg.field.text.substring(range.last + 1)
+                val nextCursor = (range.first + token.length).coerceIn(0, replaced.length)
+                updateSegmentText(tIdx, TextFieldValue(replaced, TextRange(nextCursor)), discreteAction = true)
+                return
+            }
+        }
+        val idx = activeTextIndex()
+        val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text
+        if (seg != null) {
+            val raw = seg.field.text
+            val start = seg.field.selection.min.coerceIn(0, raw.length)
+            val end = seg.field.selection.max.coerceIn(0, raw.length)
+            val nextText = raw.substring(0, start) + token + raw.substring(end)
+            val nextCursor = (start + token.length).coerceIn(0, nextText.length)
+            updateSegmentText(idx, TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
+            if (editorMode != "edit") {
+                commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(editSegments)))
+            }
+        } else {
+            val nextBody = if (serializedMarkdown.isBlank()) token else "$serializedMarkdown\n$token"
+            pushUndo(title, serializedMarkdown, embeds)
+            replaceSegmentsFromMarkdown(nextBody, embeds)
+            commitSave(newBody = nextBody)
+        }
+    }
+
+    fun navigateToWikiLinkTarget(rawTarget: String) {
+        host.flushRegistry.finalizeActiveRecordings()
+        flushPendingIfDirty()
+        val hostResolver = host.onOpenOrCreateWikiLink
+        if (hostResolver != null) {
+            hostResolver(rawTarget)
+            return
+        }
+        scope.launch {
+            host.awaitPendingSave?.invoke()
+            val resolved = withContext(Dispatchers.IO) {
+                runCatching {
+                    NoteLinkGraphEngine.resolveOrCreateWikiLink(
+                        vault = vault,
+                        rawTarget = rawTarget,
+                        notebookId = currentMetaNote.notebookId,
+                    )
+                }
+            }
+            resolved.onSuccess { targetNote ->
+                (onOpenLinkedNote ?: host.onOpenNoteById)?.invoke(targetNote.id)
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar(err.message ?: "无法打开关联笔记")
+            }
+        }
     }
 
     fun applyLinePrefix(prefix: String) {
@@ -1017,6 +1100,10 @@ fun TextNoteEditor(
                         showOcrPickerSheet = true
                     }
                 },
+                onOpenWikiLinkPicker = {
+                    wikiTriggerTarget = null
+                    showWikiLinkPicker = true
+                },
                 onSaveClick = { commitSave() },
             )
         },
@@ -1316,6 +1403,14 @@ fun TextNoteEditor(
                             bodyRevision++
                             commitSave(newDocAttachments = nextDocs)
                         },
+                        onOpenWikiLink = { rawTarget -> navigateToWikiLinkTarget(rawTarget) },
+                    )
+                }
+
+                if (editorMode == "edit") {
+                    OutgoingWikiLinksRow(
+                        markdown = serializedMarkdown,
+                        onOpenWikiLink = { rawTarget -> navigateToWikiLinkTarget(rawTarget) },
                     )
                 }
 
@@ -1326,7 +1421,7 @@ fun TextNoteEditor(
                         editable = editorMode == "edit",
                         onOpenDiagram = { targetNoteId ->
                             flushPendingIfDirty()
-                            onOpenLinkedNote?.invoke(targetNoteId)
+                            (onOpenLinkedNote ?: host.onOpenNoteById)?.invoke(targetNoteId)
                         },
                         onRemoveDiagram = { removed ->
                             pushUndo(title, serializedMarkdown, embeds, linkedDiagrams)
@@ -1337,11 +1432,70 @@ fun TextNoteEditor(
                             linkedDiagrams = nextDiagrams
                             commitSave(newDiagrams = nextDiagrams)
                         },
-                        modifier = Modifier.padding(top = 4.dp, bottom = 36.dp),
+                        modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
                     )
                 }
+
+                BacklinksFooterSection(
+                    noteId = currentMetaNote.id,
+                    vault = vault,
+                    onOpenBacklink = { sourceNoteId ->
+                        host.flushRegistry.finalizeActiveRecordings()
+                        flushPendingIfDirty()
+                        (onOpenLinkedNote ?: host.onOpenNoteById)?.invoke(sourceNoteId)
+                    },
+                    modifier = Modifier.padding(top = 4.dp, bottom = 36.dp),
+                )
             }
         }
+    }
+
+    if (showWikiLinkPicker) {
+        WikiLinkPickerDialog(
+            vault = vault,
+            excludeNoteId = currentMetaNote.id,
+            dialogTitle = "关联",
+            onDismiss = {
+                showWikiLinkPicker = false
+                wikiTriggerTarget = null
+            },
+            onSelectNote = { selected ->
+                showWikiLinkPicker = false
+                scope.launch {
+                    val hasDuplicateTitle = withContext(Dispatchers.IO) {
+                        runCatching {
+                            vault.listNotes(trashed = false).count {
+                                it.title.trim().equals(selected.title.trim(), ignoreCase = true)
+                            } > 1
+                        }.getOrDefault(false)
+                    }
+                    insertWikiLinkAtCursor(
+                        noteTitle = selected.title,
+                        noteId = selected.id,
+                        includeId = hasDuplicateTitle,
+                    )
+                }
+            },
+            onCreateAndLink = { newTitle ->
+                showWikiLinkPicker = false
+                scope.launch {
+                    val created = withContext(Dispatchers.IO) {
+                        runCatching {
+                            NoteLinkGraphEngine.resolveOrCreateWikiLink(
+                                vault = vault,
+                                rawTarget = newTitle,
+                                notebookId = currentMetaNote.notebookId,
+                            )
+                        }
+                    }
+                    created.onSuccess { noteCreated ->
+                        insertWikiLinkAtCursor(noteTitle = noteCreated.title, noteId = noteCreated.id, includeId = false)
+                    }.onFailure { err ->
+                        snackbarHostState.showSnackbar(err.message ?: "创建失败")
+                    }
+                }
+            },
+        )
     }
 
     TextEditorActionSheets(

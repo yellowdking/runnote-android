@@ -882,6 +882,7 @@ internal fun MindMapCanvasPane(
     onSelectNode: (String?) -> Unit,
     onEditNode: (MindMapNode) -> Unit,
     onToggleCollapse: (String) -> Unit,
+    mountedNodeCounts: Map<String, Int> = emptyMap(),
     modifier: Modifier = Modifier,
     readOnly: Boolean = false,
 ) {
@@ -1140,11 +1141,35 @@ internal fun MindMapCanvasPane(
                             0f
                         }
 
+                        val mountCount = mountedNodeCounts[item.node.id] ?: 0
+                        val mountReservePx = if (mountCount > 0) 14f * density else 0f
+                        if (mountCount > 0) {
+                            val linkBadgeColor = if (isRoot) colors.onAccent else colors.accent
+                            val cy = topPx + heightPx / 2f
+                            val rightAnchor = leftPx + widthPx - 8f * density
+                            val rW = 6.2f * density
+                            val rH = 4.6f * density
+                            drawRoundRect(
+                                color = linkBadgeColor,
+                                topLeft = Offset(rightAnchor - rW, cy - rH / 2f - 1.2f * density),
+                                size = Size(rW, rH),
+                                cornerRadius = CornerRadius(rH / 2f, rH / 2f),
+                                style = Stroke(width = 1.35f * density),
+                            )
+                            drawRoundRect(
+                                color = linkBadgeColor,
+                                topLeft = Offset(rightAnchor - rW - 3.6f * density, cy - rH / 2f + 1.2f * density),
+                                size = Size(rW, rH),
+                                cornerRadius = CornerRadius(rH / 2f, rH / 2f),
+                                style = Stroke(width = 1.35f * density),
+                            )
+                        }
+
                         val hasNote = item.node.notes.isNotBlank()
                         val noteReservePx = if (hasNote) 12f * density else 0f
                         if (hasNote) {
                             val markColor = if (isRoot) colors.onAccent.copy(alpha = 0.8f) else colors.textMuted
-                            val markRight = leftPx + widthPx - 9f * density
+                            val markRight = leftPx + widthPx - 9f * density - mountReservePx
                             val markLeft = markRight - 7f * density
                             val midY = topPx + heightPx / 2f
                             drawLine(
@@ -1166,7 +1191,7 @@ internal fun MindMapCanvasPane(
                         val padH = (if (isRoot) 14f else 11f) * density
                         val padV = 4f * density
                         val innerLeft = leftPx + padH + dotOffsetPx
-                        val innerRight = leftPx + widthPx - padH - noteReservePx
+                        val innerRight = leftPx + widthPx - padH - noteReservePx - mountReservePx
                         val innerTop = topPx + padV
                         val innerBottom = topPx + heightPx - padV
                         val tl = item.textLayout
