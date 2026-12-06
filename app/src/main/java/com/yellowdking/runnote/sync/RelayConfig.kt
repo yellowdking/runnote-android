@@ -39,13 +39,7 @@ object RelayConfig {
     private val BUILTIN_RELAY_DOMAIN: ByteArray =
         "runnote:builtin-relay:v1".toByteArray(StandardCharsets.UTF_8)
 
-    private const val BUILTIN_RELAY_SEALED_HEX: String =
-        "cfedaa5c6277ab54cfead09855a52b7dbcc45216bf7fdf988928a66125594e0c" +
-            "bbdb79883aec9abe9efdc876452a7ddf537d06d34f5365aefa3445b08319c140" +
-            "5f7755e0f2e62fbd7a5d9fc620173a8076c9a9c15d08d58bfee3a1cf98ca7852" +
-            "e16314805413dd191564cadcf16d8ea9a8f7bfedf697e91ae87500cd7bce132f" +
-            "7a8088ec4c2ec62290a460d24beeda6b8a7cc2bcb897c41b5178e766e8e11b89" +
-            "a880d834432e5e13efdc7996eb"
+    private const val BUILTIN_RELAY_SEALED_HEX: String = ""
 
     const val RELAY_DEPLOY_CMD: String =
         "# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）\n" +
@@ -144,7 +138,7 @@ object RelayConfig {
         }
     }
 
-    fun hasBuiltinRelay(): Boolean = unsealBuiltinRelayUri().isNotEmpty()
+    fun hasBuiltinRelay(): Boolean = unsealCnBuiltinRelayUri().isNotEmpty()
 
     /**
      * Extracts a clean `synctool://relay...` URI from pasted quotes, whitespace, or shell commands.
@@ -172,7 +166,32 @@ object RelayConfig {
 
     fun redactSecrets(text: String?): String {
         if (text.isNullOrEmpty()) return ""
-        return SECRET_FRAG_RE.replace(text) { m -> "${m.groupValues[1]}***" }
+        var out = SECRET_FRAG_RE.replace(text) { m -> "${m.groupValues[1]}***" }
+        val cnUri = unsealCnBuiltinRelayUri()
+        if (cnUri.isNotEmpty()) {
+            val parsed = runCatching { java.net.URI(SyncUri.parseRelayUri(cnUri).endpoint) }.getOrNull()
+            val cnHost = parsed?.host?.trim().orEmpty()
+            val cnPort = parsed?.port ?: -1
+            if (cnHost.isNotEmpty()) {
+                val tokens = buildList {
+                    if (cnPort > 0) {
+                        add("https://$cnHost:$cnPort")
+                        add("http://$cnHost:$cnPort")
+                        add("https%3A%2F%2F$cnHost%3A$cnPort")
+                        add("http%3A%2F%2F$cnHost%3A$cnPort")
+                        add("$cnHost:$cnPort")
+                        add("$cnHost%3A$cnPort")
+                    }
+                    add("https://$cnHost")
+                    add("http://$cnHost")
+                    add(cnHost)
+                }
+                for (tok in tokens) {
+                    out = out.replace(tok, "[已隐藏]", ignoreCase = true)
+                }
+            }
+        }
+        return out
     }
 
     fun isValidRelayUri(uri: String): Boolean {
@@ -261,6 +280,11 @@ object RelayConfig {
     fun mapSyncError(err: Throwable?, fallback: String = "同步操作失败"): String {
         if (isCancelledError(err)) {
             return "已取消"
+        }
+        if ((err is IllegalStateException && err.message == "连接失败") ||
+            (err?.cause is IllegalStateException && err.cause?.message == "连接失败")
+        ) {
+            return "连接失败"
         }
         if (err is SyncError) {
             return when (err.code) {

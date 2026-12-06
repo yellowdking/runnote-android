@@ -182,7 +182,7 @@ class SyncEngine(
         return when (mode) {
             RelayMode.CUSTOM -> customUri.trim()
             RelayMode.BUILTIN_CN -> RelayConfig.unsealCnBuiltinRelayUri()
-            RelayMode.BUILTIN -> RelayConfig.unsealBuiltinRelayUri()
+            RelayMode.BUILTIN -> ""
         }
     }
 
@@ -192,7 +192,7 @@ class SyncEngine(
         }
         val uri = resolveActiveRelayUri()
         if (uri.isBlank()) {
-            throw IllegalStateException("未配置中继")
+            throw IllegalStateException("连接失败")
         }
         val existing = activeClient
         if (!forceRecreate && existing != null && activeRelayUri == uri) {
@@ -224,7 +224,7 @@ class SyncEngine(
         val activeUri = when (mode) {
             RelayMode.CUSTOM -> customUri.trim()
             RelayMode.BUILTIN_CN -> RelayConfig.unsealCnBuiltinRelayUri()
-            RelayMode.BUILTIN -> RelayConfig.unsealBuiltinRelayUri()
+            RelayMode.BUILTIN -> ""
         }
         val deviceId = if (activeUri.isNotBlank()) {
             runCatching { getOrCreateClient().getIdentity().deviceId }.getOrDefault("")
@@ -243,35 +243,21 @@ class SyncEngine(
     }
 
     suspend fun useDefaultRelay(deviceLabel: String = ""): RelayPingResult = withContext(Dispatchers.IO) {
-        val builtin = RelayConfig.unsealBuiltinRelayUri()
-        if (builtin.isBlank()) {
-            return@withContext RelayPingResult(ok = false, error = "未内置默认中继")
-        }
-        val prevLabel = keyStore.getLocalLabel()?.trim().orEmpty()
         val cleanLabel = deviceLabel.trim().take(64)
         if (cleanLabel.isNotEmpty()) {
             keyStore.setLocalLabel(cleanLabel)
         }
         keyStore.setRelaySettings(RelayMode.BUILTIN, keyStore.getRelaySettings().second)
-        try {
-            val client = getOrCreateClient(forceRecreate = true)
-            val ping = client.ping()
-            runCatching { client.syncMailbox() }
-            if (cleanLabel.isNotEmpty() && cleanLabel != prevLabel) {
-                bgScope.launch { broadcastDeviceRenameBestEffort(cleanLabel) }
-            }
-            RelayPingResult(
-                ok = true,
-                latencyMs = ping.rttMs,
-                statusText = "已连通 ${ping.rttMs}ms",
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: SyncError) {
-            RelayPingResult(ok = false, error = RelayConfig.mapSyncError(e, "中继连接失败"))
-        } catch (_: Exception) {
-            RelayPingResult(ok = false, error = "中继连接失败")
+        clientMutex.withLock {
+            runCatching { activeClient?.close() }
+            activeClient = null
+            activeRelayUri = ""
         }
+        RelayPingResult(
+            ok = true,
+            latencyMs = 0L,
+            statusText = "官方中继",
+        )
     }
 
     suspend fun useCnBuiltinRelay(passcode: String, deviceLabel: String = ""): RelayPingResult = withContext(Dispatchers.IO) {
@@ -431,7 +417,7 @@ class SyncEngine(
         } catch (e: SyncError) {
             RelayPingResult(ok = false, error = RelayConfig.mapSyncError(e, "中继连接失败"))
         } catch (e: IllegalStateException) {
-            RelayPingResult(ok = false, error = e.message ?: "请先配置中继")
+            RelayPingResult(ok = false, error = e.message ?: "连接失败")
         } catch (_: Exception) {
             RelayPingResult(ok = false, error = "中继连接失败")
         }
@@ -474,6 +460,9 @@ class SyncEngine(
         cleanInput: String,
         block: suspend (SyncClient) -> T,
     ): T {
+        if (keyStore.getRelaySettings().first == RelayMode.BUILTIN) {
+            throw IllegalStateException("连接失败")
+        }
         val embedded = RelayConfig.extractEmbeddedRelayProfile(cleanInput)
         val baseClient = runCatching { getOrCreateClient() }.getOrNull()
         if (embedded != null && (baseClient == null || embedded.relayId != baseClient.relayProfile.relayId)) {
@@ -664,6 +653,9 @@ class SyncEngine(
         val cleanInput = RelayConfig.extractPairInput(rawInput)
         if (cleanInput.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("请粘贴链接、输入配对码或扫描二维码"))
+        }
+        if (keyStore.getRelaySettings().first == RelayMode.BUILTIN) {
+            return@withContext Result.failure(IllegalStateException("连接失败"))
         }
         try {
             val effLabel = deviceLabel.trim().take(64).ifBlank {
