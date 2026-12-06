@@ -316,7 +316,10 @@ class VaultManager internal constructor(
         config = if (configFile.isFile) {
             try {
                 val loaded = VaultCrypto.decryptJson<AppConfig>(configFile.readBytes(), unwrapped, VaultCrypto.KIND_CONFIG, "config")
-                loaded.copy(ocr = loaded.ocr.copy(mode = normalizeOcrMode(loaded.ocr.mode)))
+                loaded.copy(
+                    ocr = loaded.ocr.copy(mode = normalizeOcrMode(loaded.ocr.mode)),
+                    voice = loaded.voice.copy(mode = normalizeVoiceMode(loaded.voice.mode)),
+                )
             } catch (_: VaultCorruptionException) {
                 runCatching {
                     val corruptBak = File(dataDir, "${configFile.name}.corrupt.${System.currentTimeMillis()}")
@@ -536,7 +539,10 @@ class VaultManager internal constructor(
     fun saveConfig(update: (AppConfig) -> AppConfig): AppConfig = lock.withLock {
         requireUnlocked()
         val updated = update(config)
-        config = updated.copy(ocr = updated.ocr.copy(mode = normalizeOcrMode(updated.ocr.mode)))
+        config = updated.copy(
+            ocr = updated.ocr.copy(mode = normalizeOcrMode(updated.ocr.mode)),
+            voice = updated.voice.copy(mode = normalizeVoiceMode(updated.voice.mode)),
+        )
         persistConfig()
         config
     }
@@ -580,8 +586,8 @@ class VaultManager internal constructor(
         mode: String = "builtin",
     ): VoiceConfig = lock.withLock {
         requireUnlocked()
-        val cleanMode = if (mode.trim().lowercase() == "custom") "custom" else "builtin"
-        val parsed = if (cleanMode == "builtin") {
+        val cleanMode = normalizeVoiceMode(mode)
+        val parsed = if (cleanMode != "custom") {
             try {
                 VoiceClient.parseVoiceEndpoint(host, port)
             } catch (_: IllegalArgumentException) {

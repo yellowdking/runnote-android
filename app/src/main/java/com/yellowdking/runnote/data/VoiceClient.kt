@@ -39,6 +39,12 @@ import kotlin.coroutines.resumeWithException
 
 const val DEFAULT_VOICE_PORT: Int = 18630
 
+fun normalizeVoiceMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "custom" -> "custom"
+    "builtin_cn" -> "builtin_cn"
+    else -> "builtin"
+}
+
 @Serializable
 data class VoiceConfig(
     val host: String = "",
@@ -46,14 +52,18 @@ data class VoiceConfig(
     val mode: String = "builtin",
 ) {
     val configured: Boolean
-        get() = if (mode != "custom") true else host.isNotBlank()
+        get() = when (normalizeVoiceMode(mode)) {
+            "builtin_cn" -> VoiceClient.hasBuiltinVoice()
+            "custom" -> host.isNotBlank()
+            else -> false
+        }
 }
 
 fun VoiceConfig.effectiveEndpoint(): Pair<String, Int> =
-    if (mode != "custom") {
-        VoiceClient.unsealBuiltinEndpoint()
-    } else {
-        host to port
+    when (normalizeVoiceMode(mode)) {
+        "builtin_cn" -> VoiceClient.unsealBuiltinEndpoint()
+        "custom" -> host to port
+        else -> "" to DEFAULT_VOICE_PORT
     }
 
 @Serializable
@@ -373,6 +383,11 @@ object VoiceClient {
         }
     }
 
+    fun hasBuiltinVoice(): Boolean = unsealBuiltinEndpoint().first.isNotEmpty()
+
+    private fun isBuiltinModeDisabled(config: VoiceConfig): Boolean =
+        normalizeVoiceMode(config.mode) == "builtin"
+
     fun redactBuiltinVoice(text: String?): String {
         val raw = text.orEmpty()
         if (raw.isEmpty()) return ""
@@ -661,6 +676,9 @@ object VoiceClient {
         config: VoiceConfig,
         httpClient: OkHttpClient = defaultHttpClient,
     ): VoicePingResult = withContext(Dispatchers.IO) {
+        if (isBuiltinModeDisabled(config)) {
+            return@withContext VoicePingResult(ok = false, error = "连接失败", code = "ERR_UNREACHABLE")
+        }
         val (effHost, effPort) = config.effectiveEndpoint()
         if (effHost.isBlank()) {
             return@withContext VoicePingResult(ok = false, error = "请填写服务地址", code = "ERR_NOT_CONFIGURED")
@@ -704,6 +722,9 @@ object VoiceClient {
         lang: String = "zh",
         httpClient: OkHttpClient = defaultHttpClient,
     ): VoiceTranscribeResult = withContext(Dispatchers.IO) {
+        if (isBuiltinModeDisabled(config)) {
+            return@withContext VoiceTranscribeResult(ok = false, error = "连接失败", code = "ERR_UNREACHABLE")
+        }
         if (audioBytes.isEmpty()) {
             return@withContext VoiceTranscribeResult(ok = false, error = "录音数据为空", code = "ERR_EMPTY")
         }
@@ -773,6 +794,9 @@ object VoiceClient {
         config: VoiceConfig = VoiceConfig(),
         httpClient: OkHttpClient = defaultHttpClient,
     ): VoiceTranslateResult = withContext(Dispatchers.IO) {
+        if (isBuiltinModeDisabled(config)) {
+            return@withContext VoiceTranslateResult(ok = false, error = "连接失败", code = "ERR_UNREACHABLE")
+        }
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
             return@withContext VoiceTranslateResult(ok = false, error = "待翻译内容为空", code = "ERR_EMPTY")
