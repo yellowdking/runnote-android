@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.sync
 
+import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.data.IncomingMergeResult
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.VaultManager
@@ -289,8 +290,11 @@ class SyncEngine(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: SyncError) {
-            RelayPingResult(ok = false, error = RelayConfig.mapSyncError(e, "中继连接失败"))
-        } catch (_: Exception) {
+            val msg = RelayConfig.mapSyncError(e, "中继连接失败")
+            DiagLogger.recordError("SYNC-CN-RELAY-FAIL", msg, e)
+            RelayPingResult(ok = false, error = msg)
+        } catch (e: Exception) {
+            DiagLogger.recordError("SYNC-CN-RELAY-ERR", "中继连接失败", e)
             RelayPingResult(ok = false, error = "中继连接失败")
         }
     }
@@ -321,8 +325,11 @@ class SyncEngine(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: SyncError) {
-            RelayPingResult(ok = false, error = RelayConfig.mapSyncError(e, "中继连接失败"))
-        } catch (_: Exception) {
+            val msg = RelayConfig.mapSyncError(e, "中继连接失败")
+            DiagLogger.recordError("SYNC-CUSTOM-RELAY-FAIL", msg, e)
+            RelayPingResult(ok = false, error = msg)
+        } catch (e: Exception) {
+            DiagLogger.recordError("SYNC-CUSTOM-RELAY-ERR", "中继连接失败", e)
             RelayPingResult(ok = false, error = "中继连接失败")
         }
     }
