@@ -49,6 +49,12 @@ data class Notebook(
     val color: String = "#4B8B78",
 )
 
+fun normalizeOcrMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "custom" -> "custom"
+    "builtin_cn" -> "builtin_cn"
+    else -> "builtin"
+}
+
 @Serializable
 data class OcrConfig(
     val host: String = "",
@@ -57,14 +63,18 @@ data class OcrConfig(
     val mode: String = "builtin",
 ) {
     val configured: Boolean
-        get() = if (mode != "custom") true else host.isNotBlank()
+        get() = when (normalizeOcrMode(mode)) {
+            "builtin_cn" -> OcrClient.hasBuiltinOcr()
+            "custom" -> host.isNotBlank()
+            else -> false
+        }
 }
 
 fun OcrConfig.effectiveEndpoint(): Pair<String, Int> =
-    if (mode != "custom") {
-        OcrClient.unsealBuiltinEndpoint()
-    } else {
-        host to port
+    when (normalizeOcrMode(mode)) {
+        "builtin_cn" -> OcrClient.unsealBuiltinEndpoint()
+        "custom" -> host to port
+        else -> "" to DEFAULT_OCR_PORT
     }
 
 @Serializable
@@ -1860,4 +1870,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-
