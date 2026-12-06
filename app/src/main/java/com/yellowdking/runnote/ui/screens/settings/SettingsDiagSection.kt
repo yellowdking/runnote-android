@@ -30,10 +30,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yellowdking.runnote.BuildConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.data.LocalSnapshotInfo
 import com.yellowdking.runnote.data.OcrClient
+import com.yellowdking.runnote.data.OfficeCodec
 import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 internal fun shareSanitizedDiagnostics(
     context: Context,
@@ -46,6 +51,79 @@ internal fun shareSanitizedDiagnostics(
             putExtra(Intent.EXTRA_TEXT, json)
         }
         context.startActivity(Intent.createChooser(sendIntent, "导出诊断"))
+    }
+}
+
+private val SNAPSHOT_DISPLAY_FMT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+private fun formatSnapshotTimestamp(iso: String): String =
+    runCatching {
+        SNAPSHOT_DISPLAY_FMT.withZone(ZoneId.systemDefault()).format(Instant.parse(iso))
+    }.getOrDefault(iso)
+
+@Composable
+internal fun SettingsLocalSnapshotsSection(
+    snapshots: List<LocalSnapshotInfo>,
+    busy: Boolean,
+    onCreateSnapshot: () -> Unit,
+    onRestoreSnapshot: (LocalSnapshotInfo) -> Unit,
+    onDeleteSnapshot: (LocalSnapshotInfo) -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    SettingsSection("本地快照") {
+        OutlinedButton(
+            enabled = !busy,
+            onClick = onCreateSnapshot,
+            shape = RoundedCornerShape(RunNoteRadii.pill),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("创建快照", color = colors.textPrimary)
+        }
+        snapshots.forEach { snap ->
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.sm),
+                color = colors.bgInset,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = formatSnapshotTimestamp(snap.createdAt),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textPrimary,
+                        )
+                        val sizeText = OfficeCodec.formatDocSize(snap.sizeBytes)
+                        if (sizeText.isNotEmpty()) {
+                            Text(
+                                text = sizeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textMuted,
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            enabled = !busy,
+                            onClick = { onRestoreSnapshot(snap) },
+                        ) {
+                            Text("恢复", color = colors.accent)
+                        }
+                        TextButton(
+                            enabled = !busy,
+                            onClick = { onDeleteSnapshot(snap) },
+                        ) {
+                            Text("删除", color = colors.danger)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
