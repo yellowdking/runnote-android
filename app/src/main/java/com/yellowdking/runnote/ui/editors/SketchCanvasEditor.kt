@@ -111,9 +111,11 @@ import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.SketchStroke
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.ui.components.MorandiColorRow
+import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import com.yellowdking.runnote.ui.theme.parseHexColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -339,8 +341,11 @@ fun SketchCanvasEditor(
     }
 
     // 600ms debounced auto-save (offloaded to Default dispatcher to avoid main-thread JSON serialization jank)
+    val host = LocalEditorChromeHost.current
+    val notifyUserActivity = LocalNotifyUserActivity.current
     LaunchedEffect(title, strokes.size, shapes.size, backgroundMode, hasDirtyChanges, hasViewportChanges, viewportTick) {
         if (hasDirtyChanges || hasViewportChanges) {
+            notifyUserActivity()
             if (hasDirtyChanges) {
                 saveStatus = "未保存"
             }
@@ -379,7 +384,8 @@ fun SketchCanvasEditor(
         }
     }
 
-    DisposableEffect(lifecycleOwner, note.id) {
+    DisposableEffect(lifecycleOwner, note.id, host.flushRegistry) {
+        val unregisterFlush = host.flushRegistry.registerFlush { flushIfDirty() }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 flushIfDirty()
@@ -387,6 +393,7 @@ fun SketchCanvasEditor(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            unregisterFlush()
             lifecycleOwner.lifecycle.removeObserver(observer)
             flushIfDirty()
         }
@@ -1018,7 +1025,10 @@ fun SketchCanvasEditor(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             containerColor = colors.bgSurface,
-            title = { Text("清空画板？", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("清空画板？", color = colors.textPrimary)
+            },
             text = { Text("可通过撤销恢复", color = colors.textSecondary) },
             confirmButton = {
                 Button(
@@ -1050,6 +1060,7 @@ fun SketchCanvasEditor(
             },
             containerColor = colors.bgSurface,
             title = {
+                SyncDialogWindowSecureFlag()
                 Text(
                     text = if (editingTextShapeIdx >= 0) "编辑文字" else "添加文字",
                     color = colors.textPrimary,
