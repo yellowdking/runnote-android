@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.data
 
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import kotlinx.serialization.Serializable
@@ -123,6 +124,16 @@ data class SyncedPeerSummary(
 )
 
 @Serializable
+data class NoteLockInfo(
+    val enabled: Boolean = false,
+    val salt: String = "",
+    val iterations: Int = 120_000,
+    val verifier: String = "",
+    val biometricAllowed: Boolean = true,
+    val updatedAt: String = "",
+)
+
+@Serializable
 data class Note(
     val schemaVersion: Int = 2,
     val id: String,
@@ -139,6 +150,7 @@ data class Note(
     val sortOrder: Double = 0.0,
     val content: JsonObject = defaultContentForType(type),
     val conflictOf: String? = null,
+    val noteLock: NoteLockInfo? = null,
     val syncMeta: SyncMeta = SyncMeta(),
 )
 
@@ -163,6 +175,8 @@ data class NoteSummary(
     val excerpt: String = "",
     val searchText: String = "",
     val ocrText: String = "",
+    val noteLocked: Boolean = false,
+    val noteLockBiometric: Boolean = false,
 )
 
 @Serializable
@@ -377,8 +391,22 @@ fun computeNoteContentHash(note: Note): String {
         .map { nfc(it.trim()) }
         .filter { it.isNotEmpty() }
         .sorted()
+    val normLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock)
     val payload = buildJsonObject {
         put("content", note.content)
+        if (normLock != null) {
+            put(
+                "noteLock",
+                buildJsonObject {
+                    put("biometricAllowed", JsonPrimitive(normLock.biometricAllowed))
+                    put("enabled", JsonPrimitive(true))
+                    put("iterations", JsonPrimitive(normLock.iterations))
+                    put("salt", JsonPrimitive(nfc(normLock.salt)))
+                    put("updatedAt", JsonPrimitive(nfc(normLock.updatedAt)))
+                    put("verifier", JsonPrimitive(nfc(normLock.verifier)))
+                },
+            )
+        }
         put("tags", buildJsonArray { sortedTags.forEach { add(JsonPrimitive(it)) } })
         put("title", nfc(note.title.trim()))
         put("type", nfc(note.type))
@@ -1170,7 +1198,9 @@ fun makeNoteSummary(
     prevOcrText: String = "",
     fallbackSortOrder: Double = 0.0,
 ): NoteSummary {
-    val (searchText, excerpt) = extractSearchAndExcerpt(note)
+    val normLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock)
+    val isLocked = normLock != null
+    val (rawSearchText, rawExcerpt) = extractSearchAndExcerpt(note)
     val normSync = normalizeSyncMeta(note.syncMeta, note)
     val (badge, peersList, autoPush) = summarizeSyncMeta(normSync)
     val now = utcNowIso()
@@ -1191,9 +1221,11 @@ fun makeNoteSummary(
         syncBadge = badge,
         syncedPeers = peersList,
         autoPush = autoPush,
-        excerpt = excerpt,
-        searchText = searchText,
-        ocrText = prevOcrText.ifEmpty { normSync.ocrText }.take(4000),
+        excerpt = if (isLocked) "已加锁" else rawExcerpt,
+        searchText = if (isLocked) "" else rawSearchText,
+        ocrText = if (isLocked) "" else prevOcrText.ifEmpty { normSync.ocrText }.take(4000),
+        noteLocked = isLocked,
+        noteLockBiometric = normLock?.biometricAllowed ?: false,
     )
 }
 
