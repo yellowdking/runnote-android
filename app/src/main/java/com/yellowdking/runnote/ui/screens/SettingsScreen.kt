@@ -72,6 +72,7 @@ import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.ParsedOcrEndpoint
+import com.yellowdking.runnote.data.normalizeOcrMode
 import com.yellowdking.runnote.data.ParsedVoiceEndpoint
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultAuthException
@@ -131,16 +132,26 @@ fun SettingsScreen(
     var showRemovePasswordConfirm by remember { mutableStateOf(false) }
 
     var ocrMode by remember {
-        mutableStateOf(if (config.ocr.mode == "custom") "custom" else "builtin")
+        mutableStateOf(normalizeOcrMode(config.ocr.mode))
     }
     var ocrHost by remember { mutableStateOf(config.ocr.host) }
     var ocrPort by remember { mutableStateOf(config.ocr.port.toString()) }
     var ocrAutoIndex by remember { mutableStateOf(config.ocr.autoIndex) }
     var ocrStatusText by remember {
-        mutableStateOf(if (config.ocr.mode == "custom") "自定义中继" else "官方中继")
+        mutableStateOf(
+            when (normalizeOcrMode(config.ocr.mode)) {
+                "custom" -> if (config.ocr.host.isNotBlank()) "自定义中继" else "未配置自定义中继"
+                "builtin_cn" -> "真·官方中继"
+                else -> "官方中继"
+            }
+        )
     }
     var ocrPingOk by remember { mutableStateOf<Boolean?>(null) }
     var ocrBusy by remember { mutableStateOf(false) }
+    var ocrBuiltinTapCount by remember { mutableStateOf(0) }
+    var ocrBuiltinLastTapMs by remember { mutableStateOf(0L) }
+    var showOcrCnDialog by remember { mutableStateOf(false) }
+    var ocrCnPassDraft by remember { mutableStateOf("") }
 
     var voiceMode by remember {
         mutableStateOf(if (config.voice.mode == "custom") "custom" else "builtin")
@@ -220,7 +231,11 @@ fun SettingsScreen(
             val res = withContext(Dispatchers.IO) { OcrClient.ping(config.ocr) }
             ocrPingOk = res.ok
             if (res.ok) {
-                ocrStatusText = "已连通 ${res.latencyMs}ms"
+                ocrStatusText = if (normalizeOcrMode(config.ocr.mode) == "builtin_cn") {
+                    "真·官方中继 · 已连通 ${res.latencyMs}ms"
+                } else {
+                    "已连通 ${res.latencyMs}ms"
+                }
             }
         }
         if (config.voice.configured) {
@@ -481,41 +496,83 @@ fun SettingsScreen(
             // OCR
             SettingsSection("文字识别") {
                 PillToggleGroup(
-                    options = listOf("builtin" to "官方中继", "custom" to "自定义中继"),
-                    selectedKey = ocrMode,
-                    onSelect = { nextMode ->
+                    options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
+                    selectedKey = if (ocrMode == "custom") "custom" else "builtin",
+                    onSelect = { key ->
                         if (ocrBusy) return@PillToggleGroup
-                        ocrMode = nextMode
-                        if (nextMode == "builtin") {
-                            ocrBusy = true
-                            ocrPingOk = null
-                            ocrStatusText = "测试中..."
-                            val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
-                            val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
-                            opScope.launch {
-                                val saveRes = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveOcrConfig(
-                                            host = preservedHost,
-                                            port = preservedPort,
-                                            autoIndex = ocrAutoIndex,
-                                            mode = "builtin",
-                                        )
-                                        vault.getConfig()
+                        if (key == "builtin") {
+                            val now = System.currentTimeMillis()
+                            ocrBuiltinTapCount = if (now - ocrBuiltinLastTapMs <= 2500L) ocrBuiltinTapCount + 1 else 1
+                            ocrBuiltinLastTapMs = now
+                            if (ocrBuiltinTapCount >= 7) {
+                                ocrBuiltinTapCount = 0
+                                if (ocrMode == "builtin_cn" || normalizeOcrMode(config.ocr.mode) == "builtin_cn") {
+                                    val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
+                                    val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
+                                    opScope.launch {
+                                        ocrBusy = true
+                                        val saveRes = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                vault.saveOcrConfig(
+                                                    host = preservedHost,
+                                                    port = preservedPort,
+                                                    autoIndex = ocrAutoIndex,
+                                                    mode = "builtin",
+                                                )
+                                                vault.getConfig()
+                                            }
+                                        }
+                                        ocrBusy = false
+                                        saveRes.onSuccess { updated ->
+                                            onConfigUpdated(updated)
+                                            ocrMode = "builtin"
+                                            ocrPingOk = null
+                                            ocrStatusText = "官方中继"
+                                            showToast("已切换为官方中继")
+                                        }.onFailure { err ->
+                                            showToast(err.message ?: "切换失败")
+                                        }
+                                    }
+                                } else {
+                                    ocrCnPassDraft = ""
+                                    showOcrCnDialog = true
+                                }
+                                return@PillToggleGroup
+                            }
+                            if (ocrMode == "custom") {
+                                val wasSavedCustom = normalizeOcrMode(config.ocr.mode) == "custom"
+                                ocrMode = "builtin"
+                                ocrPingOk = null
+                                ocrStatusText = "官方中继"
+                                val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
+                                val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
+                                opScope.launch {
+                                    val saveRes = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            vault.saveOcrConfig(
+                                                host = preservedHost,
+                                                port = preservedPort,
+                                                autoIndex = ocrAutoIndex,
+                                                mode = "builtin",
+                                            )
+                                            vault.getConfig()
+                                        }
+                                    }
+                                    saveRes.onSuccess { updated ->
+                                        onConfigUpdated(updated)
+                                        if (wasSavedCustom) {
+                                            showToast("已切换为官方中继")
+                                        }
+                                    }.onFailure { err ->
+                                        showToast(err.message ?: "切换失败")
                                     }
                                 }
-                                saveRes.onSuccess { updated ->
-                                    onConfigUpdated(updated)
-                                    val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
-                                    ocrPingOk = res.ok
-                                    ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "官方中继" }
-                                }.onFailure { err ->
-                                    ocrPingOk = false
-                                    ocrStatusText = err.message ?: "切换失败"
-                                }
-                                ocrBusy = false
+                            } else {
+                                ocrMode = normalizeOcrMode(config.ocr.mode)
+                                ocrStatusText = if (ocrMode == "builtin_cn") "真·官方中继" else "官方中继"
                             }
                         } else {
+                            ocrMode = "custom"
                             val parsedExisting = if (ocrHost.trim().isNotBlank()) {
                                 validateOcrInputs().getOrNull()
                             } else {
@@ -543,16 +600,16 @@ fun SettingsScreen(
                                         onConfigUpdated(updated)
                                         val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
                                         ocrPingOk = res.ok
-                                        ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "自定义识别服务" }
+                                        ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "自定义中继" }
                                     }.onFailure {
                                         ocrPingOk = null
-                                        ocrStatusText = "自定义识别服务"
+                                        ocrStatusText = "自定义中继"
                                     }
                                     ocrBusy = false
                                 }
                             } else {
                                 ocrPingOk = null
-                                ocrStatusText = "自定义识别服务"
+                                ocrStatusText = "未配置自定义中继"
                             }
                         }
                     },
@@ -593,7 +650,7 @@ fun SettingsScreen(
                                 val targetConfig = if (parsedCustom != null) {
                                     OcrConfig(host = parsedCustom.host, port = parsedCustom.port, autoIndex = ocrAutoIndex, mode = "custom")
                                 } else {
-                                    OcrConfig(host = config.ocr.host, port = config.ocr.port, autoIndex = ocrAutoIndex, mode = "builtin")
+                                    OcrConfig(host = config.ocr.host, port = config.ocr.port, autoIndex = ocrAutoIndex, mode = ocrMode)
                                 }
                                 val res = withContext(Dispatchers.IO) {
                                     OcrClient.ping(targetConfig)
@@ -615,12 +672,84 @@ fun SettingsScreen(
                                 }
                                 ocrBusy = false
                                 ocrPingOk = res.ok
-                                ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
+                                ocrStatusText = if (res.ok) {
+                                    val base = "已连通 ${res.latencyMs}ms"
+                                    if (ocrMode == "builtin_cn") "真·官方中继 · $base" else base
+                                } else {
+                                    res.error.ifBlank { "连接失败" }
+                                }
                             }
                         },
                     ) {
                         Text("测试", color = colors.accent)
                     }
+                }
+                if (showOcrCnDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showOcrCnDialog = false },
+                        title = {
+                            SyncDialogWindowSecureFlag()
+                            Text("口令验证")
+                        },
+                        text = {
+                            OutlinedTextField(
+                                value = ocrCnPassDraft,
+                                onValueChange = { ocrCnPassDraft = it },
+                                placeholder = { Text("输入验证口令") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(RunNoteRadii.sm),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val pass = ocrCnPassDraft.trim()
+                                    showOcrCnDialog = false
+                                    if (!RelayConfig.verifyCnRelayPasscode(pass)) {
+                                        showToast("口令错误")
+                                        return@TextButton
+                                    }
+                                    val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
+                                    val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
+                                    opScope.launch {
+                                        ocrBusy = true
+                                        ocrPingOk = null
+                                        val saveRes = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                vault.saveOcrConfig(
+                                                    host = preservedHost,
+                                                    port = preservedPort,
+                                                    autoIndex = ocrAutoIndex,
+                                                    mode = "builtin_cn",
+                                                )
+                                                vault.getConfig()
+                                            }
+                                        }
+                                        saveRes.onSuccess { updated ->
+                                            onConfigUpdated(updated)
+                                            ocrMode = "builtin_cn"
+                                            ocrStatusText = "真·官方中继"
+                                            showToast("已切换为真·官方中继")
+                                            val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                            ocrPingOk = res.ok
+                                            ocrStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
+                                        }.onFailure { err ->
+                                            showToast(err.message ?: "切换失败")
+                                        }
+                                        ocrBusy = false
+                                    }
+                                },
+                            ) {
+                                Text("确认", color = colors.accent)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showOcrCnDialog = false }) {
+                                Text("取消", color = colors.textSecondary)
+                            }
+                        },
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -662,6 +791,7 @@ fun SettingsScreen(
                                         } else {
                                             vault.saveConfig { cur ->
                                                 val nextMode = when {
+                                                    modeSnapshot == "builtin_cn" -> "builtin_cn"
                                                     modeSnapshot == "builtin" -> "builtin"
                                                     modeSnapshot == "custom" && cur.ocr.host.isNotBlank() -> "custom"
                                                     else -> cur.ocr.mode
@@ -1001,13 +1131,13 @@ fun SettingsScreen(
                                     opScope.launch {
                                         relayBusy = true
                                         relayPingOk = null
-                                        val res = syncEngine.useDefaultRelay(deviceLabel)
+                                        syncEngine.useDefaultRelay(deviceLabel)
                                         relayStatus = syncEngine.getRelayStatus()
                                         relayMode = relayStatus.mode
                                         relayBusy = false
-                                        relayPingOk = res.ok
-                                        relayStatusText = if (res.ok) "官方中继" else res.error.ifBlank { "官方中继" }
-                                        showToast(if (res.ok) "已切换为官方中继" else relayStatusText)
+                                        relayPingOk = null
+                                        relayStatusText = "官方中继"
+                                        showToast("已切换为官方中继")
                                     }
                                 } else {
                                     cnRelayPassDraft = ""
@@ -1020,17 +1150,20 @@ fun SettingsScreen(
                                 opScope.launch {
                                     relayBusy = true
                                     relayPingOk = null
-                                    relayStatusText = "切换中..."
-                                    val res = syncEngine.useDefaultRelay(deviceLabel)
+                                    syncEngine.useDefaultRelay(deviceLabel)
                                     relayStatus = syncEngine.getRelayStatus()
                                     relayMode = relayStatus.mode
                                     relayBusy = false
-                                    relayPingOk = res.ok
-                                    relayStatusText = if (res.ok) "官方中继" else res.error.ifBlank { "官方中继" }
-                                    showToast(if (res.ok) "已切换为官方中继" else relayStatusText)
+                                    relayPingOk = null
+                                    relayStatusText = "官方中继"
+                                    showToast("已切换为官方中继")
                                 }
                             } else {
+                                val wasCustomTab = relayMode == RelayMode.CUSTOM
                                 relayMode = relayStatus.mode
+                                if (wasCustomTab && relayMode == RelayMode.BUILTIN) {
+                                    relayPingOk = null
+                                }
                                 relayStatusText = if (relayStatus.mode == RelayMode.BUILTIN_CN) "真·官方中继" else "官方中继"
                             }
                         } else {
@@ -1112,7 +1245,7 @@ fun SettingsScreen(
                                         relayBusy = false
                                         if (res.ok || relayStatus.mode == RelayMode.BUILTIN_CN) {
                                             relayPingOk = res.ok
-                                            relayStatusText = "真·官方中继"
+                                            relayStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
                                             showToast("已切换为真·官方中继")
                                         } else {
                                             showToast(res.error.ifBlank { "口令错误" })
