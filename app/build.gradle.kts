@@ -9,8 +9,8 @@ val appVersionName: String = rootProject.file("VERSION")
     .takeIf { it.isFile }
     ?.readText()
     ?.trim()
-    ?.ifEmpty { "3.4.2" }
-    ?: "3.4.2"
+    ?.ifEmpty { "3.4.3" }
+    ?: "3.4.3"
 
 android {
     namespace = "com.yellowdking.runnote"
@@ -20,7 +20,7 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
+        versionCode = 24
         versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

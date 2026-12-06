@@ -573,7 +573,10 @@ class LtsStabilityTest {
         val cnCode = charArrayOf('1', '0', '0', '1', 'x', 'x', 'b', 'o', 'x').concatToString()
         val cnUri = RelayConfig.unsealCnBuiltinRelayUri()
         val defUri = RelayConfig.unsealBuiltinRelayUri()
+        assertEquals("", defUri)
+        assertTrue(RelayConfig.hasBuiltinRelay())
         assertTrue(cnUri.startsWith("synctool://relay?v=1&u=https%3A%2F%2F$cnHost%3A36125"))
+        assertFalse(cnHost in RelayConfig.redactSecrets(cnUri))
         assertNotEquals(defUri, cnUri)
         assertTrue(RelayConfig.verifyCnRelayPasscode(cnCode))
         assertFalse(RelayConfig.verifyCnRelayPasscode("wrong"))
@@ -1147,5 +1150,24 @@ class LtsStabilityTest {
         val parsedWide = OfficeCodec.parseBytes(wideCsv, "超宽表.csv", "text/csv")
         assertEquals(OfficeCodec.MAX_SHEET_COLS, parsedWide.sheets[0].rows[0].size)
         assertFalse(parsedWide.editable)
+    }
+
+    @Test
+    fun v343DefaultDisabledBuiltinRelaysAndCnUnlock() = runBlocking {
+        assertEquals("", RelayConfig.unsealBuiltinRelayUri())
+        assertTrue(RelayConfig.unsealCnBuiltinRelayUri().isNotEmpty())
+        assertTrue(RelayConfig.hasBuiltinRelay())
+
+        val defaultOcr = OcrConfig(mode = "builtin")
+        assertFalse(defaultOcr.configured)
+        val ocrPing = OcrClient.ping(defaultOcr)
+        assertFalse(ocrPing.ok)
+        assertEquals("连接失败", ocrPing.error)
+
+        val cnOcr = OcrConfig(mode = "builtin_cn")
+        assertTrue(cnOcr.configured)
+        val (ocrHost, ocrPort) = cnOcr.effectiveEndpoint()
+        assertTrue(ocrHost.isNotBlank())
+        assertEquals(OcrClient.BUILTIN_OCR_PORT, ocrPort)
     }
 }
