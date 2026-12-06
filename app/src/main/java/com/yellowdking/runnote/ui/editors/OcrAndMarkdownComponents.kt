@@ -450,6 +450,7 @@ internal fun OcrDualModeResultSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1611,6 +1612,7 @@ internal fun InteractiveTableEditorDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
+        com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
         Surface(
             shape = RoundedCornerShape(RunNoteRadii.modal),
             color = colors.bgSurface,
