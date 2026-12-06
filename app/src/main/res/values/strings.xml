@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">润记</string>
+    <string name="quick_capture_label">速记</string>
+    <string name="shortcut_quick_text">速记</string>
+    <string name="shortcut_quick_clipboard">剪贴板</string>
+    <string name="shortcut_quick_voice">录音</string>
+    <string name="tile_quick_capture_label">润记速记</string>
+    <string name="tile_quick_voice_label">一键录音</string>
+    <string name="widget_quick_desc">速记</string>
 </resources>
