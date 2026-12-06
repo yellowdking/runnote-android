@@ -328,7 +328,7 @@ fun AuthScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("从备份恢复 (.rnbak)", color = colors.accent)
+                            Text("恢复备份", color = colors.accent)
                         }
                     } else {
                         TextButton(
@@ -336,7 +336,7 @@ fun AuthScreen(
                             enabled = !busy,
                         ) {
                             Text(
-                                text = "从备份恢复 (.rnbak)",
+                                text = "恢复备份",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textMuted,
                             )

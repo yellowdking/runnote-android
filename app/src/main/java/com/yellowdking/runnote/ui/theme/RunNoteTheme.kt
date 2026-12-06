@@ -3,6 +3,7 @@ package com.yellowdking.runnote.ui.theme
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.WindowManager
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -14,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -24,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 
 @Immutable
@@ -141,6 +144,19 @@ val DarkRunNoteColors = RunNoteColors(
 )
 
 val LocalRunNoteColors = staticCompositionLocalOf { LightRunNoteColors }
+val LocalWindowSecure = compositionLocalOf { false }
+val LocalNotifyUserActivity = staticCompositionLocalOf<() -> Unit> { {} }
+
+@Composable
+fun SyncDialogWindowSecureFlag() {
+    val windowSecure = LocalWindowSecure.current
+    val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+    SideEffect {
+        if (dialogWindow != null && windowSecure) {
+            dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+}
 
 private val RunNoteShapes = Shapes(
     extraSmall = RoundedCornerShape(RunNoteRadii.xs),
@@ -205,6 +221,8 @@ private val RunNoteTypography = Typography(
 @Composable
 fun RunNoteTheme(
     themeMode: String = "light",
+    windowSecure: Boolean = LocalWindowSecure.current,
+    onNotifyUserActivity: () -> Unit = LocalNotifyUserActivity.current,
     content: @Composable () -> Unit,
 ) {
     val isDark = when (themeMode) {
@@ -264,7 +282,11 @@ fun RunNoteTheme(
         }
     }
 
-    CompositionLocalProvider(LocalRunNoteColors provides colors) {
+    CompositionLocalProvider(
+        LocalRunNoteColors provides colors,
+        LocalWindowSecure provides windowSecure,
+        LocalNotifyUserActivity provides onNotifyUserActivity,
+    ) {
         MaterialTheme(
             colorScheme = materialScheme,
             shapes = RunNoteShapes,

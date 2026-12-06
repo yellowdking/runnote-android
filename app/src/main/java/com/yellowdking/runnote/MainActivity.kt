@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +48,7 @@ import com.yellowdking.runnote.data.makeNoteSummary
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.purgeTemporaryExportCache
 import com.yellowdking.runnote.sync.SyncEngine
+import com.yellowdking.runnote.ui.editors.ActiveEditorFlushRegistry
 import com.yellowdking.runnote.ui.editors.EditorChromeHost
 import com.yellowdking.runnote.ui.editors.MindMapViewer
 import com.yellowdking.runnote.ui.editors.ProvideEditorChromeHost
@@ -120,6 +123,7 @@ class MainActivity : ComponentActivity() {
     private var lockTrigger by mutableIntStateOf(0)
     private var foregroundTrigger by mutableIntStateOf(0)
     private var lastUserInteractionElapsedMs by mutableLongStateOf(0L)
+    @Volatile private var activePreLockFlush: (() -> Unit)? = null
     @Volatile private var isPasswordModeActive: Boolean = false
     @Volatile private var isPasswordUnlocked: Boolean = false
     @Volatile private var idleLockMinutes: Int = 0
@@ -145,6 +149,12 @@ class MainActivity : ComponentActivity() {
                 vaultLockedByIdle = vaultLockedByIdle,
                 isPrivacyShieldVisible = isPrivacyShieldVisible,
                 lastUserInteractionElapsedMs = lastUserInteractionElapsedMs,
+                onUserActivity = {
+                    lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
+                },
+                onRegisterPreLockFlush = { hook ->
+                    activePreLockFlush = hook
+                },
                 onUpdateSecurityState = { passwordMode, unlocked, idleMin, shareSheetOpen ->
                     isPasswordModeActive = passwordMode
                     isPasswordUnlocked = passwordMode && unlocked
@@ -199,6 +209,7 @@ class MainActivity : ComponentActivity() {
             isPrivacyShieldVisible = false
             saveCoordinator.scope.launch(Dispatchers.Main) {
                 try {
+                    runCatching { activePreLockFlush?.invoke() }
                     saveCoordinator.awaitIdle()
                     saveCoordinator.mutex.withLock {
                         withContext(Dispatchers.IO) {
@@ -242,6 +253,8 @@ private fun RunNoteApp(
     vaultLockedByIdle: Boolean,
     isPrivacyShieldVisible: Boolean,
     lastUserInteractionElapsedMs: Long,
+    onUserActivity: () -> Unit,
+    onRegisterPreLockFlush: ((() -> Unit)?) -> Unit,
     onUpdateSecurityState: (passwordMode: Boolean, unlocked: Boolean, idleMin: Int, shareSheetOpen: Boolean) -> Unit,
     onConsumeIdleLock: () -> Unit,
     lockTrigger: Int,
@@ -264,6 +277,16 @@ private fun RunNoteApp(
     var route by remember { mutableStateOf<AppRoute>(AppRoute.List) }
     var editorMountToken by remember { mutableIntStateOf(0) }
     var openingNote by remember { mutableStateOf(false) }
+    var currentEditorFlushRegistry by remember { mutableStateOf<ActiveEditorFlushRegistry?>(null) }
+
+    SideEffect {
+        val hook = if (route is AppRoute.Editor) {
+            { currentEditorFlushRegistry?.flushAll() ?: Unit }
+        } else {
+            null
+        }
+        onRegisterPreLockFlush(hook)
+    }
 
     var notes by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var searchResults by remember { mutableStateOf<List<SearchResult>?>(null) }
@@ -449,6 +472,7 @@ private fun RunNoteApp(
     }
 
     fun shareNoteAsMarkdown(note: Note) {
+        currentEditorFlushRegistry?.flushAll()
         scope.launch {
             saveCoordinator.awaitIdle()
             val latest = latestEditedNotes[note.id]
@@ -528,7 +552,7 @@ private fun RunNoteApp(
 
     LaunchedEffect(vaultStatus.exists, vaultStatus.authMode, vaultStatus.unlocked, config.idleLockMin, showShareSheet) {
         onUpdateSecurityState(
-            vaultStatus.exists && vaultStatus.authMode == "password",
+            vaultStatus.hasPassword,
             vaultStatus.unlocked,
             config.idleLockMin,
             showShareSheet,
@@ -550,6 +574,7 @@ private fun RunNoteApp(
             }
             if (SystemClock.elapsedRealtime() - lastUserInteractionElapsedMs >= idleMs && vaultStatus.unlocked) {
                 cancelAllAutoPush()
+                currentEditorFlushRegistry?.flushAll()
                 saveCoordinator.awaitIdle()
                 val nextStatus = saveCoordinator.mutex.withLock {
                     withContext(Dispatchers.IO) {
@@ -677,7 +702,11 @@ private fun RunNoteApp(
         }
     }
 
-    RunNoteTheme(themeMode = config.theme) {
+    RunNoteTheme(
+        themeMode = config.theme,
+        windowSecure = vaultStatus.hasPassword,
+        onNotifyUserActivity = onUserActivity,
+    ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if ((initializing && !vaultStatus.unlocked) || idleLockPending || vaultLockedByIdle) {
                 Box(
@@ -754,6 +783,9 @@ private fun RunNoteApp(
 
         BackHandler(enabled = route !is AppRoute.List) {
             val prevRoute = route
+            if (prevRoute is AppRoute.Editor) {
+                currentEditorFlushRegistry?.flushAll()
+            }
             navigateTo(AppRoute.List)
             if (prevRoute is AppRoute.Editor) {
                 val closingId = prevRoute.note.id
@@ -996,8 +1028,19 @@ private fun RunNoteApp(
                 val activeNote = currentRoute.note
                 key(activeNote.id, editorMountToken) {
                     val mountToken = editorMountToken
+                    val editorFlushRegistry = remember { ActiveEditorFlushRegistry() }
+
+                    DisposableEffect(editorFlushRegistry) {
+                        currentEditorFlushRegistry = editorFlushRegistry
+                        onDispose {
+                            if (currentEditorFlushRegistry === editorFlushRegistry) {
+                                currentEditorFlushRegistry = null
+                            }
+                        }
+                    }
 
                     val onSaveNote: (Note) -> Unit = { updated ->
+                        onUserActivity()
                         if (mountToken == editorMountToken) {
                             latestEditedNotes[updated.id] = updated
                             saveCoordinator.enqueue {
@@ -1011,7 +1054,7 @@ private fun RunNoteApp(
                     val onDeleteActive: () -> Unit = {
                         val nid = activeNote.id
                         autoPushJobs.remove(nid)?.cancel()
-                        editorMountToken++
+                        editorFlushRegistry.discardOnDispose = true
                         scope.launch {
                             saveCoordinator.awaitIdle()
                             val res = saveCoordinator.mutex.withLock {
@@ -1019,11 +1062,13 @@ private fun RunNoteApp(
                                     runCatching { vault.deleteNote(nid, permanent = false) }
                                 }
                             }
-                            latestEditedNotes.remove(nid)
                             res.onSuccess {
+                                latestEditedNotes.remove(nid)
+                                editorMountToken++
                                 navigateTo(AppRoute.List)
                                 refreshData()
                             }.onFailure {
+                                editorFlushRegistry.discardOnDispose = false
                                 showError(it.message ?: "移入废纸篓失败")
                             }
                         }
@@ -1055,7 +1100,7 @@ private fun RunNoteApp(
                     val onPermanentDeleteActive: () -> Unit = {
                         val nid = activeNote.id
                         autoPushJobs.remove(nid)?.cancel()
-                        editorMountToken++
+                        editorFlushRegistry.discardOnDispose = true
                         scope.launch {
                             saveCoordinator.awaitIdle()
                             val res = saveCoordinator.mutex.withLock {
@@ -1063,11 +1108,13 @@ private fun RunNoteApp(
                                     runCatching { vault.deleteNote(nid, permanent = true) }
                                 }
                             }
-                            latestEditedNotes.remove(nid)
                             res.onSuccess {
+                                latestEditedNotes.remove(nid)
+                                editorMountToken++
                                 navigateTo(AppRoute.List)
                                 refreshData()
                             }.onFailure {
+                                editorFlushRegistry.discardOnDispose = false
                                 showError(it.message ?: "删除失败")
                             }
                         }
@@ -1075,6 +1122,7 @@ private fun RunNoteApp(
 
                     val onShareActive: () -> Unit = {
                         val nid = activeNote.id
+                        editorFlushRegistry.flushAll()
                         scope.launch {
                             saveCoordinator.awaitIdle()
                             val latest = latestEditedNotes[nid]
@@ -1086,6 +1134,7 @@ private fun RunNoteApp(
 
                     val onBackToList: () -> Unit = {
                         val nid = activeNote.id
+                        editorFlushRegistry.flushAll()
                         navigateTo(AppRoute.List)
                         scope.launch {
                             saveCoordinator.awaitIdle()
@@ -1098,7 +1147,10 @@ private fun RunNoteApp(
 
                     val hostCallbacks = EditorChromeHost(
                         vault = vault,
+                        flushRegistry = editorFlushRegistry,
+                        enqueueSaveTask = { block -> saveCoordinator.enqueue(block) },
                         awaitPendingSave = { saveCoordinator.awaitIdle() },
+                        onFlushPending = { editorFlushRegistry.flushAll() },
                         onShareText = { shareNoteAsMarkdown(activeNote) },
                         onNoteRestored = { restored ->
                             latestEditedNotes[restored.id] = restored
@@ -1124,6 +1176,7 @@ private fun RunNoteApp(
                                 voiceConfig = config.voice,
                                 vault = vault,
                                 onCreateTextNote = { newTitle, mdBody ->
+                                    editorFlushRegistry.flushAll()
                                     scope.launch {
                                         saveCoordinator.awaitIdle()
                                         val created = withContext(Dispatchers.IO) {
@@ -1144,7 +1197,7 @@ private fun RunNoteApp(
                                             latestEditedNotes[savedNote.id] = savedNote
                                             editorMountToken++
                                             refreshData()
-                                            route = AppRoute.Editor(savedNote)
+                                            navigateTo(AppRoute.Editor(savedNote))
                                         }.onFailure { err ->
                                             showError(err.message ?: "新建笔记失败")
                                         }
@@ -1190,6 +1243,7 @@ private fun RunNoteApp(
                                 onDeleteNote = onDeleteActive,
                                 onOpenLinkedNote = { targetNoteId ->
                                     if (openingNote) return@TextNoteEditor
+                                    editorFlushRegistry.flushAll()
                                     scope.launch {
                                         openingNote = true
                                         saveCoordinator.awaitIdle()
@@ -1240,6 +1294,7 @@ private fun RunNoteApp(
                     onConfigUpdated = { config = it },
                     onVaultStatusUpdated = { vaultStatus = it },
                     onVaultLocked = {
+                        currentEditorFlushRegistry?.flushAll()
                         scope.launch {
                             cancelAllAutoPush()
                             saveCoordinator.awaitIdle()
