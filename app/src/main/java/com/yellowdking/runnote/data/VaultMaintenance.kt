@@ -101,29 +101,94 @@ internal fun rankVaultSearchResults(
         .map { it.second }
 }
 
+private val HEX_64_REGEX = Regex("[a-fA-F0-9]{64}")
+
+internal fun collectNoteAssetRefsFromModel(note: Note, out: MutableSet<String>) {
+    fun collect(el: JsonElement) {
+        when (el) {
+            is JsonPrimitive -> {
+                val s = el.contentOrNull ?: return
+                if (s.length == 64) {
+                    val low = s.lowercase()
+                    if (ASSET_ID_REGEX.matches(low)) out.add(low)
+                } else if (s.length > 64) {
+                    HEX_64_REGEX.findAll(s).forEach { m -> out.add(m.value.lowercase()) }
+                }
+            }
+            is JsonObject -> el.values.forEach(::collect)
+            is JsonArray -> el.forEach(::collect)
+        }
+    }
+    collect(note.content)
+    for (aid in note.syncMeta.ocrAssetIds) {
+        val clean = aid.trim().lowercase()
+        if (ASSET_ID_REGEX.matches(clean)) out.add(clean)
+    }
+}
+
+internal fun collectNoteAndHistoryAssetRefs(
+    noteIds: Collection<String>,
+    notesDir: File,
+    historyDir: File,
+    key: ByteArray,
+): Set<String> {
+    if (noteIds.isEmpty()) return emptySet()
+    val refs = HashSet<String>()
+    for (nid in noteIds) {
+        if (!SAFE_ID_REGEX.matches(nid)) continue
+        val nFile = File(notesDir, "$nid.rn")
+        if (nFile.isFile) {
+            runCatching {
+                VaultCrypto.decryptJson<Note>(nFile.readBytes(), key, VaultCrypto.KIND_NOTE, nid)
+            }.getOrNull()?.let { collectNoteAssetRefsFromModel(it, refs) }
+        }
+        val hDir = File(historyDir, nid)
+        if (hDir.isDirectory) {
+            hDir.listFiles { f -> f.isFile && f.extension.equals("rnh", ignoreCase = true) }?.forEach { hf ->
+                runCatching {
+                    VaultCrypto.decryptJson<NoteVersion>(
+                        hf.readBytes(),
+                        key,
+                        VaultCrypto.KIND_HISTORY,
+                        "hist:$nid:${hf.nameWithoutExtension}",
+                    )
+                }.getOrNull()?.let { collectNoteAssetRefsFromModel(it.note, refs) }
+            }
+        }
+    }
+    return refs
+}
+
 internal fun pruneUnreferencedAssetFiles(
     notesDir: File,
     historyDir: File,
     assetsDir: File,
     key: ByteArray,
+    uncommittedGraceMs: Long = 0L,
+    nowMs: Long = System.currentTimeMillis(),
+    forceCandidateIds: Set<String> = emptySet(),
+    onAssetRemoved: ((String) -> Unit)? = null,
 ): Int {
     val assetFiles = assetsDir.listFiles { f ->
-        f.isFile && f.extension == "rna" && ASSET_ID_REGEX.matches(f.nameWithoutExtension)
-    }?.associateBy { it.nameWithoutExtension } ?: return 0
+        f.isFile && f.extension.equals("rna", ignoreCase = true) && ASSET_ID_REGEX.matches(f.nameWithoutExtension.lowercase())
+    }.orEmpty()
     if (assetFiles.isEmpty()) return 0
 
-    val knownIds = assetFiles.keys
+    val knownIds = assetFiles.mapTo(HashSet()) { it.nameWithoutExtension.lowercase() }
     val referenced = HashSet<String>()
-    val hexRe = Regex("[a-f0-9]{64}")
 
     fun collect(el: JsonElement) {
         when (el) {
             is JsonPrimitive -> {
                 val s = el.contentOrNull ?: return
-                if (s.length == 64 && s in knownIds) {
-                    referenced.add(s)
-                } else if (s.length >= 64) {
-                    hexRe.findAll(s).forEach { m -> if (m.value in knownIds) referenced.add(m.value) }
+                if (s.length == 64) {
+                    val low = s.lowercase()
+                    if (low in knownIds) referenced.add(low)
+                } else if (s.length > 64) {
+                    HEX_64_REGEX.findAll(s).forEach { m ->
+                        val low = m.value.lowercase()
+                        if (low in knownIds) referenced.add(low)
+                    }
                 }
             }
             is JsonObject -> el.values.forEach(::collect)
@@ -138,7 +203,7 @@ internal fun pruneUnreferencedAssetFiles(
         }
     }
 
-    val noteFiles = notesDir.listFiles { f -> f.isFile && f.extension == "rn" }.orEmpty()
+    val noteFiles = notesDir.listFiles { f -> f.isFile && f.extension.equals("rn", ignoreCase = true) }.orEmpty()
     for (file in noteFiles) {
         val note = try {
             VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, file.nameWithoutExtension)
@@ -151,7 +216,7 @@ internal fun pruneUnreferencedAssetFiles(
 
     val histDirs = historyDir.listFiles { f -> f.isDirectory && SAFE_ID_REGEX.matches(f.name) }.orEmpty()
     for (dir in histDirs) {
-        val histFiles = dir.listFiles { f -> f.isFile && f.extension == "rnh" }.orEmpty()
+        val histFiles = dir.listFiles { f -> f.isFile && f.extension.equals("rnh", ignoreCase = true) }.orEmpty()
         for (file in histFiles) {
             val ver = try {
                 VaultCrypto.decryptJson<NoteVersion>(
@@ -169,8 +234,15 @@ internal fun pruneUnreferencedAssetFiles(
     }
 
     var removed = 0
-    for ((aid, file) in assetFiles) {
-        if (aid !in referenced && file.delete()) {
+    for (file in assetFiles) {
+        val aid = file.nameWithoutExtension.lowercase()
+        if (aid in referenced) continue
+        if (uncommittedGraceMs > 0L && aid !in forceCandidateIds) {
+            val ageMs = nowMs - file.lastModified()
+            if (ageMs < uncommittedGraceMs) continue
+        }
+        if (file.delete()) {
+            onAssetRemoved?.invoke(aid)
             removed++
         }
     }
@@ -346,6 +418,12 @@ internal fun sweepStaleVaultTempFiles(dataDir: File) {
             File(dataDir, sub).listFiles()?.forEach { f ->
                 if (f.isFile && f.name.startsWith(".") && f.name.endsWith(".tmp")) {
                     runCatching { f.delete() }
+                } else if (sub == "history" && f.isDirectory) {
+                    f.listFiles()?.forEach { hf ->
+                        if (hf.isFile && hf.name.startsWith(".") && hf.name.endsWith(".tmp")) {
+                            runCatching { hf.delete() }
+                        }
+                    }
                 }
             }
         }
@@ -623,6 +701,14 @@ internal fun parseIsoEpochSeconds(iso: String?): Long? {
         .getOrNull()
 }
 
+internal fun parseIsoEpochMillis(iso: String?): Long? {
+    val raw = iso?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    return runCatching { Instant.parse(raw).toEpochMilli() }
+        .recoverCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }
+        .getOrNull()
+}
+
 private fun formatEpochUtcIso(epochSec: Long): String {
     return DateTimeFormatter.ISO_INSTANT.withZone(ZoneOffset.UTC).format(Instant.ofEpochSecond(epochSec))
 }
@@ -635,12 +721,13 @@ internal fun purgeExpiredTrashEntries(
     key: ByteArray,
     retentionDays: Int = 30,
     nowSec: Long = Instant.now().epochSecond,
-): Pair<Int, Boolean> {
-    if (retentionDays <= 0 || nowSec < 1_700_000_000L) return 0 to false
+): Triple<Int, Boolean, Set<String>> {
+    if (retentionDays <= 0 || nowSec < 1_700_000_000L) return Triple(0, false, emptySet())
     val thresholdSec = retentionDays.toLong() * 86_400L
     val fallbackIso = formatEpochUtcIso(nowSec)
     var purgedCount = 0
     var mutatedIndex = false
+    val evictedAssetIds = HashSet<String>()
 
     for (entry in index.values.filter { it.trashed }.toList()) {
         val trashedEpoch = parseIsoEpochSeconds(entry.trashedAt)
@@ -667,6 +754,7 @@ internal fun purgeExpiredTrashEntries(
         val elapsed = nowSec - trashedEpoch
         if (elapsed <= 0L) continue // Clock rollback protection
         if (elapsed >= thresholdSec) {
+            evictedAssetIds.addAll(collectNoteAndHistoryAssetRefs(listOf(entry.id), notesDir, historyDir, key))
             File(notesDir, "${entry.id}.rn").delete()
             File(historyDir, entry.id).deleteRecursively()
             lastSnapshotMeta.remove(entry.id)
@@ -675,7 +763,7 @@ internal fun purgeExpiredTrashEntries(
             mutatedIndex = true
         }
     }
-    return purgedCount to mutatedIndex
+    return Triple(purgedCount, mutatedIndex, evictedAssetIds)
 }
 
 internal fun updatePeerLabelInVaultNotes(
@@ -867,13 +955,33 @@ internal fun mergeIncomingSyncNoteInternal(
         (peerLastHash.isNotEmpty() && incHash == peerLastHash && localHash == lastSyncedHash)
     ) {
         val mergedAids = (localSync.ocrAssetIds + incOcrAids).distinct()
-        val updated = localNote.copy(syncMeta = localSync.copy(ocrAssetIds = mergedAids))
+        val trashedChanged = inc.trashed != localNote.trashed
+        val resolvedTrashedAt = if (inc.trashed) {
+            inc.trashedAt?.takeIf { it.isNotBlank() } ?: localNote.trashedAt?.takeIf { it.isNotBlank() } ?: utcNowIso()
+        } else {
+            null
+        }
+        val updated = if (trashedChanged) {
+            localNote.copy(
+                trashed = inc.trashed,
+                trashedAt = resolvedTrashedAt,
+                pinned = if (inc.trashed) false else localNote.pinned,
+                updatedAt = inc.updatedAt.ifBlank { localNote.updatedAt },
+                syncMeta = localSync.copy(ocrAssetIds = mergedAids),
+            )
+        } else {
+            localNote.copy(syncMeta = localSync.copy(ocrAssetIds = mergedAids))
+        }
         VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(updated, key, VaultCrypto.KIND_NOTE, cleanId))
         if (incOcrText.isNotEmpty()) updateNoteOcrTextFn(cleanId, incOcrText)
         val summary = recordNoteSyncedFn(
             cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev),
         )
-        return IncomingMergeResult(action = "unchanged", note = getNoteFn(cleanId), summary = summary)
+        return IncomingMergeResult(
+            action = if (trashedChanged) "updated" else "unchanged",
+            note = getNoteFn(cleanId),
+            summary = summary,
+        )
     }
 
     val localCleanSinceSync = lastSyncedHash.isNotEmpty() && localHash == lastSyncedHash
@@ -884,10 +992,18 @@ internal fun mergeIncomingSyncNoteInternal(
 
     if (isFastForward) {
         writeHistorySnapshotFn(localNote, "同步前")
+        val resolvedTrashedAt = if (inc.trashed) {
+            inc.trashedAt?.takeIf { it.isNotBlank() } ?: localNote.trashedAt?.takeIf { it.isNotBlank() } ?: utcNowIso()
+        } else {
+            null
+        }
         val mergedNoteBase = localNote.copy(
             title = inc.title.trim().ifEmpty { localNote.title },
             tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
             content = inc.content,
+            trashed = inc.trashed,
+            trashedAt = resolvedTrashedAt,
+            pinned = if (inc.trashed) false else localNote.pinned,
             updatedAt = inc.updatedAt.ifBlank { utcNowIso() },
         )
         val savedHash = computeNoteContentHash(mergedNoteBase)
@@ -914,7 +1030,13 @@ internal fun mergeIncomingSyncNoteInternal(
     }
 
     writeHistorySnapshotFn(localNote, "冲突前")
-    val incomingWinsMain = inc.updatedAt >= localNote.updatedAt
+    val incEpochMs = parseIsoEpochMillis(inc.updatedAt)
+    val localEpochMs = parseIsoEpochMillis(localNote.updatedAt)
+    val incomingWinsMain = if (incEpochMs != null && localEpochMs != null) {
+        incEpochMs >= localEpochMs
+    } else {
+        inc.updatedAt >= localNote.updatedAt
+    }
     val existingOcr = (index[cleanId]?.ocrText ?: localSync.ocrText).take(4000)
 
     if (incomingWinsMain) {
@@ -985,7 +1107,7 @@ internal fun mergeIncomingSyncNoteInternal(
     )
     val conflictSummary = index.getValue(copyNote.id)
     val mainSummary = recordNoteSyncedFn(
-        cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, incRev,
+        cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, maxOf(localSync.rev, incRev),
     )
     return IncomingMergeResult(
         action = "conflict",

@@ -243,16 +243,25 @@ object VaultCrypto {
         val flags = if (compress) FLAG_COMPRESSED else 0
         val payload = if (compress) zlibCompress(data) else data
         val nonce = ByteArray(NONCE_BYTES).also(rng::nextBytes)
-        val header = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN).apply {
-            put(MAGIC)
-            put(FORMAT_VERSION.toByte())
-            put(kind.toByte())
-            put(flags.toByte())
-            put(nonce)
-        }.array()
-        val aad = header + fileId.toByteArray(Charsets.UTF_8)
-        val ct = aesGcmEncrypt(payload, dek, nonce, aad)
-        return header + ct
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(dek, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
+            val out = ByteArray(HEADER_SIZE + cipher.getOutputSize(payload.size))
+            MAGIC.copyInto(out, 0)
+            out[4] = FORMAT_VERSION.toByte()
+            out[5] = kind.toByte()
+            out[6] = flags.toByte()
+            nonce.copyInto(out, 7)
+            cipher.updateAAD(out, 0, HEADER_SIZE)
+            val fileIdBytes = fileId.toByteArray(Charsets.UTF_8)
+            if (fileIdBytes.isNotEmpty()) {
+                cipher.updateAAD(fileIdBytes)
+            }
+            val written = cipher.doFinal(payload, 0, payload.size, out, HEADER_SIZE)
+            if (HEADER_SIZE + written == out.size) out else out.copyOf(HEADER_SIZE + written)
+        } catch (e: GeneralSecurityException) {
+            throw VaultCryptoException("加密失败", e)
+        }
     }
 
     fun decryptEnvelope(
@@ -264,16 +273,14 @@ object VaultCrypto {
         if (blob.size < HEADER_SIZE + 16) {
             throw VaultCorruptionException("加密文件已损坏或长度不足")
         }
-        val header = blob.copyOfRange(0, HEADER_SIZE)
         for (i in MAGIC.indices) {
-            if (header[i] != MAGIC[i]) {
+            if (blob[i] != MAGIC[i]) {
                 throw VaultCorruptionException("非润记加密文件格式")
             }
         }
-        val version = header[4].toInt() and 0xFF
-        val kind = header[5].toInt() and 0xFF
-        val flags = header[6].toInt() and 0xFF
-        val nonce = header.copyOfRange(7, HEADER_SIZE)
+        val version = blob[4].toInt() and 0xFF
+        val kind = blob[5].toInt() and 0xFF
+        val flags = blob[6].toInt() and 0xFF
 
         if (version != FORMAT_VERSION) {
             throw VaultCorruptionException("不支持的加密格式版本: $version")
@@ -282,10 +289,19 @@ object VaultCrypto {
             throw VaultCorruptionException("文件类型标识不匹配")
         }
 
-        val aad = header + fileId.toByteArray(Charsets.UTF_8)
-        val ct = blob.copyOfRange(HEADER_SIZE, blob.size)
         val payload = try {
-            aesGcmDecrypt(ct, dek, nonce, aad)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(dek, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, blob, 7, NONCE_BYTES),
+            )
+            cipher.updateAAD(blob, 0, HEADER_SIZE)
+            val fileIdBytes = fileId.toByteArray(Charsets.UTF_8)
+            if (fileIdBytes.isNotEmpty()) {
+                cipher.updateAAD(fileIdBytes)
+            }
+            cipher.doFinal(blob, HEADER_SIZE, blob.size - HEADER_SIZE)
         } catch (e: Exception) {
             throw VaultCorruptionException("文件校验失败，可能已损坏", e)
         }
