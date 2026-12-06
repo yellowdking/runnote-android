@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -122,6 +123,7 @@ fun NoteListScreen(
     favoriteOnly: Boolean,
     trashedOnly: Boolean,
     inboxCount: Int,
+    pendingTodoCount: Int = 0,
     openingNote: Boolean = false,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onSearchQueryChange: (String) -> Unit,
@@ -144,6 +146,7 @@ fun NoteListScreen(
     onDeleteNote: (NoteSummary, Boolean) -> Unit,
     onRestoreNote: (NoteSummary) -> Unit,
     onEmptyTrash: () -> Unit = {},
+    onOpenTodoBoard: () -> Unit = {},
     onOpenQuickCapture: () -> Unit = {},
     onOpenSync: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -180,6 +183,52 @@ fun NoteListScreen(
                 },
                 actions = {
                     Surface(
+                        onClick = onOpenTodoBoard,
+                        enabled = !openingNote,
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.bgSurface,
+                        border = BorderStroke(1.dp, colors.border),
+                        modifier = Modifier.padding(end = 6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckBox,
+                                contentDescription = "待办",
+                                tint = colors.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "待办",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            if (pendingTodoCount > 0) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = colors.accentSoft,
+                                ) {
+                                    Text(
+                                        text = if (pendingTodoCount > 99) "99+" else pendingTodoCount.toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
                         onClick = onOpenQuickCapture,
                         enabled = !openingNote,
                         shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -203,6 +252,8 @@ fun NoteListScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
