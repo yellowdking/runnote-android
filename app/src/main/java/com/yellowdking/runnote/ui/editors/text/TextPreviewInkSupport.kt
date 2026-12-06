@@ -1,0 +1,801 @@
+package com.yellowdking.runnote.ui.editors
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import com.yellowdking.runnote.data.DocAttachmentData
+import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VoiceClipData
+import com.yellowdking.runnote.data.VoiceConfig
+import com.yellowdking.runnote.data.isGfmTableSeparator
+import com.yellowdking.runnote.data.parseGfmTableCells
+import com.yellowdking.runnote.data.parseImageAltMeta
+import com.yellowdking.runnote.ui.theme.RunNoteRadii
+import com.yellowdking.runnote.ui.theme.RunNoteTheme
+
+private val PREVIEW_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_INLINE_VOICE_REGEX = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_INLINE_DOC_REGEX = Regex("""!\[([^\]]*)\]\(doc://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_ORDERED_LIST_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
+private val PREVIEW_HR_LINE_REGEX = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
+private val PREVIEW_HEADING_BREAK_REGEX = Regex("""^#{1,3}\s+.*$""")
+
+internal data class TextInkStroke(
+    val kind: String, // "pen" | "highlighter"
+    val color: Color,
+    val widthDp: Float,
+    val points: List<Offset>,
+)
+
+internal data class TextLaserSample(
+    val pt: Offset,
+    val timeMs: Long,
+)
+
+internal val TEXT_INK_PALETTE: List<Color> = listOf(
+    Color(0xFFD94B4B),
+    Color(0xFFE08A2E),
+    Color(0xFF4B8B78),
+    Color(0xFF3B7DD8),
+    Color(0xFF232B27),
+)
+
+@Composable
+internal fun InkAnnotationOverlayCanvas(
+    activeTool: String, // "browse" | "pen" | "highlighter" | "laser" | "eraser"
+    activeColor: Color,
+    strokes: SnapshotStateList<TextInkStroke>,
+    laserTrail: SnapshotStateList<TextLaserSample>? = null,
+    modifier: Modifier = Modifier,
+) {
+    var activeStrokePoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    var frameNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val latestTool by rememberUpdatedState(activeTool)
+    val latestColor by rememberUpdatedState(activeColor)
+
+    LaunchedEffect(laserTrail?.size ?: 0) {
+        val trail = laserTrail ?: return@LaunchedEffect
+        if (trail.isEmpty()) return@LaunchedEffect
+        while (trail.isNotEmpty()) {
+            withFrameMillis {
+                val now = System.currentTimeMillis()
+                frameNowMs = now
+                trail.removeAll { now - it.timeMs > 820L }
+            }
+        }
+    }
+
+    fun eraseNear(pt: Offset) {
+        val radiusSq = 56f * 56f
+        for (i in strokes.indices.reversed()) {
+            val hit = strokes[i].points.any { p ->
+                val dx = p.x - pt.x
+                val dy = p.y - pt.y
+                dx * dx + dy * dy <= radiusSq
+            }
+            if (hit) strokes.removeAt(i)
+        }
+    }
+
+    Canvas(
+        modifier = modifier.then(
+            if (activeTool != "browse") {
+                Modifier.pointerInput(activeTool) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val tool = latestTool
+                        val col = latestColor
+                        var pts = listOf(down.position)
+                        when (tool) {
+                            "eraser" -> eraseNear(down.position)
+                            "laser" -> laserTrail?.add(TextLaserSample(down.position, System.currentTimeMillis()))
+                            "pen", "highlighter" -> activeStrokePoints = pts
+                        }
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            val pos = change.position
+                            when (tool) {
+                                "eraser" -> eraseNear(pos)
+                                "laser" -> laserTrail?.add(TextLaserSample(pos, System.currentTimeMillis()))
+                                "pen", "highlighter" -> {
+                                    pts = pts + pos
+                                    activeStrokePoints = pts
+                                }
+                            }
+                        }
+                        if ((tool == "pen" || tool == "highlighter") && pts.isNotEmpty()) {
+                            strokes.add(
+                                TextInkStroke(
+                                    kind = tool,
+                                    color = col,
+                                    widthDp = if (tool == "highlighter") 18f else 3.5f,
+                                    points = pts,
+                                )
+                            )
+                            activeStrokePoints = emptyList()
+                        }
+                    }
+                }
+            } else {
+                Modifier
+            }
+        ),
+    ) {
+        fun drawSmooth(pts: List<Offset>, color: Color, widthPx: Float, alpha: Float) {
+            if (pts.isEmpty()) return
+            if (pts.size == 1) {
+                drawCircle(color = color, radius = widthPx * 0.5f, center = pts[0], alpha = alpha)
+                return
+            }
+            val path = Path().apply {
+                moveTo(pts[0].x, pts[0].y)
+                for (i in 1 until pts.size - 1) {
+                    val mx = (pts[i].x + pts[i + 1].x) * 0.5f
+                    val my = (pts[i].y + pts[i + 1].y) * 0.5f
+                    quadraticBezierTo(pts[i].x, pts[i].y, mx, my)
+                }
+                lineTo(pts.last().x, pts.last().y)
+            }
+            drawPath(
+                path = path,
+                color = color,
+                alpha = alpha,
+                style = Stroke(width = widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+
+        for (s in strokes) {
+            drawSmooth(
+                pts = s.points,
+                color = s.color,
+                widthPx = s.widthDp.dp.toPx(),
+                alpha = if (s.kind == "highlighter") 0.36f else 0.96f,
+            )
+        }
+
+        if (activeStrokePoints.isNotEmpty() && (activeTool == "pen" || activeTool == "highlighter")) {
+            drawSmooth(
+                pts = activeStrokePoints,
+                color = activeColor,
+                widthPx = (if (activeTool == "highlighter") 18f else 3.5f).dp.toPx(),
+                alpha = if (activeTool == "highlighter") 0.36f else 0.96f,
+            )
+        }
+
+        val trail = laserTrail
+        if (trail != null) {
+            val now = frameNowMs
+            if (trail.size >= 2) {
+                for (i in 1 until trail.size) {
+                    val p0 = trail[i - 1]
+                    val p1 = trail[i]
+                    val age = ((now - p1.timeMs).coerceAtLeast(0L)) / 820f
+                    val a = (1f - age).coerceIn(0f, 1f)
+                    if (a > 0f) {
+                        drawLine(
+                            color = Color(0xFFFF3B30),
+                            start = p0.pt,
+                            end = p1.pt,
+                            strokeWidth = (5f * (1f - age * 0.4f)).dp.toPx(),
+                            cap = StrokeCap.Round,
+                            alpha = a * 0.85f,
+                        )
+                    }
+                }
+            }
+            trail.lastOrNull()?.let { tip ->
+                val age = ((now - tip.timeMs).coerceAtLeast(0L)) / 820f
+                val a = (1f - age).coerceIn(0f, 1f)
+                if (a > 0f) {
+                    drawCircle(color = Color(0xFFFF3B30), radius = 6.dp.toPx(), center = tip.pt, alpha = a)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TextLockedPreviewSection(
+    serializedMarkdown: String,
+    embeds: List<TextEmbedItem>,
+    hasLinkedDiagrams: Boolean,
+    vault: VaultManager,
+    voiceClips: List<VoiceClipData>,
+    docAttachments: List<DocAttachmentData>,
+    onPreviewAssetItem: (TextEmbedItem) -> Unit,
+    onToggleTodoLine: (Int) -> Unit,
+    onUpdateDoc: (DocAttachmentData) -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    var inkTool by remember { mutableStateOf("browse") }
+    var inkColor by remember { mutableStateOf(TEXT_INK_PALETTE[0]) }
+    val inkStrokes = remember { mutableStateListOf<TextInkStroke>() }
+
+    val inlineReferencedIds = remember(serializedMarkdown) {
+        PREVIEW_INLINE_IMAGE_REGEX.findAll(serializedMarkdown).map { it.groupValues[2].lowercase() }.toSet()
+    }
+    val unreferencedEmbeds = remember(embeds, inlineReferencedIds) {
+        embeds.filterNot { it.assetId.lowercase() in inlineReferencedIds }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        listOf(
+            "browse" to "阅读",
+            "pen" to "画笔",
+            "highlighter" to "荧光笔",
+            "eraser" to "橡皮",
+        ).forEach { (key, label) ->
+            val selected = inkTool == key
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                color = if (selected) colors.accentSoft else colors.bgSurface,
+                border = BorderStroke(1.dp, if (selected) colors.accent else colors.borderSubtle),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(RunNoteRadii.pill))
+                    .clickable { inkTool = key },
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (selected) colors.accent else colors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        if (inkTool == "pen" || inkTool == "highlighter") {
+            TEXT_INK_PALETTE.forEach { c ->
+                val selected = inkColor == c
+                Box(
+                    modifier = Modifier
+                        .size(if (selected) 20.dp else 16.dp)
+                        .clip(CircleShape)
+                        .background(c)
+                        .then(if (selected) Modifier.border(2.dp, colors.bgSurface, CircleShape) else Modifier)
+                        .clickable { inkColor = c },
+                )
+            }
+        }
+        if (inkStrokes.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.pill),
+                color = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(RunNoteRadii.pill))
+                    .clickable { inkStrokes.clear() },
+            ) {
+                Text(
+                    text = "清除笔迹",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            MarkdownPreviewView(
+                markdown = serializedMarkdown,
+                vault = vault,
+                onPreviewAsset = { assetId ->
+                    val target = embeds.firstOrNull { it.assetId == assetId }
+                        ?: TextEmbedItem(assetId, "image/png", "image")
+                    onPreviewAssetItem(target)
+                },
+                onToggleTodoLine = onToggleTodoLine,
+                voiceClips = voiceClips,
+                docAttachments = docAttachments,
+                onUpdateDoc = onUpdateDoc,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (unreferencedEmbeds.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = if (hasLinkedDiagrams) 8.dp else 32.dp),
+                ) {
+                    for (item in unreferencedEmbeds) {
+                        InlineAssetImageBlock(
+                            assetId = item.assetId,
+                            vault = vault,
+                            onClick = { onPreviewAssetItem(item) },
+                        )
+                    }
+                }
+            } else if (!hasLinkedDiagrams) {
+                Spacer(Modifier.height(32.dp))
+            }
+        }
+
+        if (inkTool != "browse" || inkStrokes.isNotEmpty()) {
+            InkAnnotationOverlayCanvas(
+                activeTool = inkTool,
+                activeColor = inkColor,
+                strokes = inkStrokes,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun MarkdownPreviewView(
+    markdown: String,
+    vault: VaultManager,
+    onPreviewAsset: (String) -> Unit,
+    onToggleTodoLine: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    readOnly: Boolean = false,
+    voiceClips: List<VoiceClipData> = emptyList(),
+    docAttachments: List<DocAttachmentData> = emptyList(),
+    onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
+) {
+    val colors = RunNoteTheme.colors
+    if (markdown.isBlank()) {
+        Text(
+            text = "暂无正文",
+            style = MaterialTheme.typography.bodyLarge,
+            color = colors.textMuted,
+            modifier = modifier,
+        )
+        return
+    }
+    val highlightBg = colors.amber.copy(alpha = 0.28f)
+    val lines = remember(markdown) { markdown.split('\n') }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        var inCodeBlock = false
+        val codeBuffer = mutableListOf<String>()
+        var idx = 0
+
+        while (idx < lines.size) {
+            val rawLine = lines[idx]
+            val trimmed = rawLine.trimStart()
+            if (trimmed.startsWith("```")) {
+                if (!inCodeBlock) {
+                    inCodeBlock = true
+                    codeBuffer.clear()
+                } else {
+                    inCodeBlock = false
+                    val codeText = codeBuffer.joinToString("\n")
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.sm),
+                        color = colors.bgInset,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = codeText,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+                idx++
+            } else if (inCodeBlock) {
+                codeBuffer.add(rawLine)
+                idx++
+            } else if (idx + 1 < lines.size && isGfmTableSeparator(lines[idx + 1])) {
+                val headerCells = parseGfmTableCells(trimmed)
+                val sepCells = parseGfmTableCells(lines[idx + 1])
+                if (headerCells != null && sepCells != null && headerCells.size == sepCells.size) {
+                    val colCount = headerCells.size
+                    idx += 2
+                    val tableRows = mutableListOf<List<String>>()
+                    while (idx < lines.size) {
+                        val rowTrimmed = lines[idx].trim()
+                        if (rowTrimmed.isEmpty() || rowTrimmed.startsWith("```") || PREVIEW_HEADING_BREAK_REGEX.matches(rowTrimmed)) {
+                            break
+                        }
+                        val rowCells = parseGfmTableCells(rowTrimmed) ?: break
+                        tableRows.add((0 until colCount).map { c -> rowCells.getOrElse(c) { "" } })
+                        idx++
+                    }
+                    GfmTablePreviewBlock(
+                        headers = headerCells,
+                        rows = tableRows,
+                        accent = colors.accent,
+                        codeBg = colors.bgInset,
+                        highlightBg = highlightBg,
+                    )
+                } else {
+                    Text(
+                        text = parseInlineMarkdown(rawLine.trimEnd(), colors.accent, colors.bgInset, highlightBg),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = colors.textPrimary,
+                    )
+                    idx++
+                }
+            } else if (PREVIEW_HR_LINE_REGEX.matches(trimmed)) {
+                HorizontalDivider(
+                    color = colors.border,
+                    modifier = Modifier.padding(vertical = 6.dp),
+                )
+                idx++
+            } else {
+                val lineIdx = idx
+                val voiceMatches = PREVIEW_INLINE_VOICE_REGEX.findAll(trimmed).toList()
+                val docMatches = PREVIEW_INLINE_DOC_REGEX.findAll(trimmed).toList()
+                val imgMatches = PREVIEW_INLINE_IMAGE_REGEX.findAll(trimmed).toList()
+                val textWithoutImages = if (imgMatches.isNotEmpty() || voiceMatches.isNotEmpty() || docMatches.isNotEmpty()) {
+                    PREVIEW_INLINE_DOC_REGEX.replace(
+                        PREVIEW_INLINE_VOICE_REGEX.replace(
+                            PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, ""),
+                            "",
+                        ),
+                        "",
+                    ).trim()
+                } else {
+                    trimmed
+                }
+
+                if (textWithoutImages.isNotEmpty()) {
+                    val orderedMatch = PREVIEW_ORDERED_LIST_REGEX.matchEntire(textWithoutImages)
+                    if (textWithoutImages.startsWith("- [ ] ") || textWithoutImages.startsWith("- [x] ", ignoreCase = true)) {
+                        val checked = textWithoutImages.startsWith("- [x] ", ignoreCase = true)
+                        val label = textWithoutImages.drop(6)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(RunNoteRadii.xs))
+                                .then(if (!readOnly) Modifier.clickable { onToggleTodoLine(lineIdx) } else Modifier)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                contentDescription = null,
+                                tint = if (checked) colors.accent else colors.textMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = parseInlineMarkdown(label, colors.accent, colors.bgInset, highlightBg),
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                                ),
+                                color = if (checked) colors.textMuted else colors.textPrimary,
+                            )
+                        }
+                    } else if (textWithoutImages.startsWith("# ")) {
+                        Text(
+                            text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    } else if (textWithoutImages.startsWith("## ")) {
+                        Text(
+                            text = parseInlineMarkdown(textWithoutImages.drop(3), colors.accent, colors.bgInset, highlightBg),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    } else if (textWithoutImages.startsWith("### ")) {
+                        Text(
+                            text = parseInlineMarkdown(textWithoutImages.drop(4), colors.accent, colors.bgInset, highlightBg),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    } else if (textWithoutImages.startsWith("> ")) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.xs),
+                            color = colors.bgInset,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(modifier = Modifier.padding(10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(20.dp)
+                                        .background(colors.accent, RoundedCornerShape(999.dp)),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgSurface, highlightBg),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                        }
+                    } else if (textWithoutImages.startsWith("- ") || textWithoutImages.startsWith("* ")) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 4.dp),
+                        ) {
+                            Text("•", style = MaterialTheme.typography.bodyLarge, color = colors.accent)
+                            Text(
+                                text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    } else if (orderedMatch != null) {
+                        val num = orderedMatch.groupValues[1]
+                        val itemText = orderedMatch.groupValues[2]
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 4.dp),
+                        ) {
+                            Text(
+                                text = "$num.",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.accent,
+                            )
+                            Text(
+                                text = parseInlineMarkdown(itemText, colors.accent, colors.bgInset, highlightBg),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = parseInlineMarkdown(
+                                PREVIEW_INLINE_IMAGE_REGEX.replace(rawLine, "").trimEnd(),
+                                colors.accent,
+                                colors.bgInset,
+                                highlightBg,
+                            ),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.textPrimary,
+                        )
+                    }
+                }
+
+                if (textWithoutImages.isEmpty() && imgMatches.size == 1 && idx + 1 < lines.size) {
+                    val onlyMatch = imgMatches[0]
+                    val (_, imgW, imgWrap) = parseImageAltMeta(onlyMatch.groupValues[1])
+                    val onlyAid = onlyMatch.groupValues[2]
+                    val nextRaw = lines[idx + 1].trim()
+                    if (
+                        onlyAid.isNotBlank() &&
+                        (imgWrap == "left" || imgWrap == "right") &&
+                        nextRaw.isNotEmpty() &&
+                        !nextRaw.startsWith("```") &&
+                        !PREVIEW_HR_LINE_REGEX.matches(nextRaw) &&
+                        !PREVIEW_INLINE_IMAGE_REGEX.containsMatchIn(nextRaw) &&
+                        !(idx + 2 < lines.size && isGfmTableSeparator(lines[idx + 2]))
+                    ) {
+                        val imgFrac = (imgW.coerceIn(20, 65)) / 100f
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            if (imgWrap == "left") {
+                                InlineAssetImageBlock(
+                                    assetId = onlyAid,
+                                    vault = vault,
+                                    onClick = { onPreviewAsset(onlyAid) },
+                                    widthFraction = imgFrac,
+                                )
+                                Text(
+                                    text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Text(
+                                    text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                InlineAssetImageBlock(
+                                    assetId = onlyAid,
+                                    vault = vault,
+                                    onClick = { onPreviewAsset(onlyAid) },
+                                    widthFraction = imgFrac,
+                                )
+                            }
+                        }
+                        idx += 2
+                        continue
+                    }
+                }
+
+                for (match in imgMatches) {
+                    val (_, imgW, _) = parseImageAltMeta(match.groupValues[1])
+                    val assetId = match.groupValues[2]
+                    if (assetId.isNotBlank()) {
+                        InlineAssetImageBlock(
+                            assetId = assetId,
+                            vault = vault,
+                            onClick = { onPreviewAsset(assetId) },
+                            widthFraction = (imgW.coerceIn(20, 100)) / 100f,
+                        )
+                    }
+                }
+                for (vm in voiceMatches) {
+                    val vid = vm.groupValues[2]
+                    val targetClip = voiceClips.firstOrNull { it.id == vid }
+                    if (targetClip != null) {
+                        VoiceClipCard(
+                            clip = targetClip,
+                            voiceConfig = VoiceConfig(),
+                            vault = vault,
+                            compact = true,
+                            readOnly = true,
+                            onUpdateClip = { _, _ -> },
+                            onMessage = {},
+                        )
+                    }
+                }
+                for (dm in docMatches) {
+                    val did = dm.groupValues[2]
+                    val targetDoc = docAttachments.firstOrNull { it.id == did }
+                    if (targetDoc != null) {
+                        InlineDocAttachmentCard(
+                            doc = targetDoc,
+                            vault = vault,
+                            readOnly = readOnly || onUpdateDoc == null,
+                            onUpdateDoc = onUpdateDoc,
+                        )
+                    }
+                }
+                idx++
+            }
+        }
+        if (inCodeBlock && codeBuffer.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(RunNoteRadii.sm),
+                color = colors.bgInset,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = codeBuffer.joinToString("\n"),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.textPrimary,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    }
+}
+
+internal fun parseInlineMarkdown(
+    text: String,
+    accent: Color,
+    codeBg: Color,
+    highlightBg: Color,
+): AnnotatedString = buildAnnotatedString {
+    var i = 0
+    while (i < text.length) {
+        when {
+            text.startsWith("==", i) -> {
+                val end = text.indexOf("==", i + 2)
+                if (end > i + 2) {
+                    withStyle(SpanStyle(background = highlightBg)) {
+                        append(text.substring(i + 2, end))
+                    }
+                    i = end + 2
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text.startsWith("**", i) -> {
+                val end = text.indexOf("**", i + 2)
+                if (end > i + 2) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        append(text.substring(i + 2, end))
+                    }
+                    i = end + 2
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text[i] == '`' -> {
+                val end = text.indexOf('`', i + 1)
+                if (end > i + 1) {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, color = accent)) {
+                        append(text.substring(i + 1, end))
+                    }
+                    i = end + 1
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text[i] == '*' -> {
+                val end = text.indexOf('*', i + 1)
+                if (end > i + 1) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        append(text.substring(i + 1, end))
+                    }
+                    i = end + 1
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            else -> {
+                append(text[i])
+                i++
+            }
+        }
+    }
+}
