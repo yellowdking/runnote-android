@@ -77,6 +77,7 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
@@ -156,6 +157,7 @@ fun QrScannerDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
+        SyncDialogWindowSecureFlag()
         Surface(
             shape = RoundedCornerShape(RunNoteRadii.modal),
             color = colors.bgSurface,
@@ -453,7 +455,10 @@ internal fun SasResponderDisplayDialog(
     AlertDialog(
         onDismissRequest = {},
         containerColor = colors.bgSurface,
-        title = { Text("核验码", color = colors.textPrimary) },
+        title = {
+            SyncDialogWindowSecureFlag()
+            Text("核验码", color = colors.textPrimary)
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -491,7 +496,10 @@ internal fun SasInitiatorInputDialog(
     AlertDialog(
         onDismissRequest = {},
         containerColor = colors.bgSurface,
-        title = { Text("输入 6 位核验码", color = colors.textPrimary) },
+        title = {
+            SyncDialogWindowSecureFlag()
+            Text("输入 6 位核验码", color = colors.textPrimary)
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (retryHint.isNotBlank()) {

@@ -10,8 +10,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -86,6 +88,7 @@ import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.sync.RelayDeployGuideCard
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -94,7 +97,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     config: AppConfig,
@@ -302,6 +305,7 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -394,7 +398,7 @@ fun SettingsScreen(
                     value = newPassword,
                     onValueChange = { newPassword = it },
                     enabled = !passwordBusy,
-                    placeholder = { Text(if (isLocal) "设置主密码（至少 4 位）" else "新密码（至少 4 位）") },
+                    placeholder = { Text(if (isLocal) "设置主密码" else "新密码") },
                     singleLine = true,
                     visualTransformation = visTransform,
                     trailingIcon = if (isLocal) toggleVisibilityIcon else null,
@@ -1081,7 +1085,10 @@ fun SettingsScreen(
                 if (showCnRelayDialog) {
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = { showCnRelayDialog = false },
-                        title = { Text("口令验证") },
+                        title = {
+                            SyncDialogWindowSecureFlag()
+                            Text("口令验证")
+                        },
                         text = {
                             OutlinedTextField(
                                 value = cnRelayPassDraft,
@@ -1259,7 +1266,10 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showRemovePasswordConfirm = false },
             containerColor = colors.bgSurface,
-            title = { Text("关闭密码锁定", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("关闭密码锁定", color = colors.textPrimary)
+            },
             text = { Text("关闭后将取消密码与自动锁定。", color = colors.textSecondary) },
             confirmButton = {
                 TextButton(
