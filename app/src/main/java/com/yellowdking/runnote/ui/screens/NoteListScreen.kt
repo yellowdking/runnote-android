@@ -9,9 +9,11 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -101,11 +103,12 @@ import com.yellowdking.runnote.ui.components.formatRelativeTime
 import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import com.yellowdking.runnote.ui.theme.parseHexColor
 
 const val UNASSIGNED_NOTEBOOK_ID: String = "__unassigned__"
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun NoteListScreen(
     notes: List<NoteSummary>,
@@ -274,7 +277,9 @@ fun NoteListScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding(),
         ) {
             if (openingNote) {
                 LinearProgressIndicator(
@@ -590,6 +595,7 @@ fun NoteListScreen(
             containerColor = colors.bgSurface,
             shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
         ) {
+            SyncDialogWindowSecureFlag()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -645,6 +651,7 @@ fun NoteListScreen(
             containerColor = colors.bgSurface,
             shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
         ) {
+            SyncDialogWindowSecureFlag()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -717,7 +724,10 @@ fun NoteListScreen(
         AlertDialog(
             onDismissRequest = { pendingPurgeNote = null },
             containerColor = colors.bgSurface,
-            title = { Text("彻底删除", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("彻底删除", color = colors.textPrimary)
+            },
             text = {
                 Text(
                     text = "确定彻底删除「${target.title.ifBlank { "未命名笔记" }}」？删除后无法恢复。",
@@ -746,7 +756,10 @@ fun NoteListScreen(
         AlertDialog(
             onDismissRequest = { showEmptyTrashConfirm = false },
             containerColor = colors.bgSurface,
-            title = { Text("清空废纸篓", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("清空废纸篓", color = colors.textPrimary)
+            },
             text = {
                 Text(
                     text = "确定永久删除废纸篓中的全部 ${displayItems.size} 篇笔记？删除后无法恢复。",
@@ -805,6 +818,7 @@ private fun NotebookManageSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        SyncDialogWindowSecureFlag()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -917,7 +931,10 @@ private fun NotebookManageSheet(
         AlertDialog(
             onDismissRequest = { editingNotebook = null },
             containerColor = colors.bgSurface,
-            title = { Text("编辑笔记本", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("编辑笔记本", color = colors.textPrimary)
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedTextField(
@@ -966,7 +983,10 @@ private fun NotebookManageSheet(
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             containerColor = colors.bgSurface,
-            title = { Text("删除笔记本", color = colors.textPrimary) },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("删除笔记本", color = colors.textPrimary)
+            },
             text = { Text("删除「${target.name}」后，笔记将保留在未分类中。", color = colors.textSecondary) },
             confirmButton = {
                 TextButton(
