@@ -53,6 +53,7 @@ class FtsSearchEngine {
 
     private data class IndexedNoteDoc(
         val summary: NoteSummary,
+        val isLockedEffective: Boolean,
         val title: String,
         val tagsText: String,
         val bodyText: String,
@@ -605,18 +606,28 @@ class FtsSearchEngine {
         }
     }
 
+    @JvmOverloads
     fun upsertNote(
         summary: NoteSummary,
         note: Note?,
+        isLockedEffective: Boolean = summary.noteLocked,
         resolveAttachmentText: (DocAttachmentData) -> String = { "" },
     ) {
         if (summary.trashed) {
             removeNote(summary.id)
             return
         }
-        val (bodyText, attachmentText, voiceText) = extractStructuredFields(summary, note, resolveAttachmentText)
         val tagsText = summary.tags.joinToString(" ")
-        val ocrText = summary.ocrText.ifEmpty { note?.syncMeta?.ocrText.orEmpty() }
+        val (bodyText, attachmentText, voiceText) = if (isLockedEffective) {
+            Triple("", "", "")
+        } else {
+            extractStructuredFields(summary, note, resolveAttachmentText)
+        }
+        val ocrText = if (isLockedEffective) {
+            ""
+        } else {
+            summary.ocrText.ifEmpty { note?.syncMeta?.ocrText.orEmpty() }
+        }
 
         val titleTokList = tokenizeForFts(summary.title)
         val tagsTokList = tokenizeForFts(tagsText)
@@ -645,6 +656,7 @@ class FtsSearchEngine {
 
         val doc = IndexedNoteDoc(
             summary = summary,
+            isLockedEffective = isLockedEffective,
             title = summary.title,
             tagsText = tagsText,
             bodyText = bodyText,
@@ -685,7 +697,8 @@ class FtsSearchEngine {
         }
     }
 
-    fun updateSummaryAndOcr(summary: NoteSummary) {
+    @JvmOverloads
+    fun updateSummaryAndOcr(summary: NoteSummary, rawOcrOverride: String? = null) {
         if (summary.trashed) {
             removeNote(summary.id)
             return
@@ -693,14 +706,19 @@ class FtsSearchEngine {
         rwLock.write {
             val prev = docs[summary.id]
             if (prev == null) {
-                upsertNote(summary = summary, note = null)
+                upsertNote(summary = summary, note = null, isLockedEffective = summary.noteLocked)
                 return
             }
             removeFromInvertedLocked(summary.id)
             val tagsText = summary.tags.joinToString(" ")
             val titleTokList = tokenizeForFts(summary.title)
             val tagsTokList = tokenizeForFts(tagsText)
-            val ocrTokList = tokenizeForFts(summary.ocrText)
+            val lockedEff = prev.isLockedEffective
+            val effOcrText = if (lockedEff) "" else (rawOcrOverride ?: summary.ocrText.ifEmpty { prev.ocrText })
+            val ocrTokList = if (lockedEff) emptyList() else tokenizeForFts(effOcrText)
+            val effBodyTokens = if (lockedEff) emptySet() else prev.bodyTokens
+            val effAttachTokens = if (lockedEff) emptySet() else prev.attachmentTokens
+            val effVoiceTokens = if (lockedEff) emptySet() else prev.voiceTokens
 
             val titleSet = titleTokList.toSet()
             val tagsSet = tagsTokList.toSet()
@@ -708,19 +726,25 @@ class FtsSearchEngine {
             val unionSet = HashSet<String>().apply {
                 addAll(titleSet)
                 addAll(tagsSet)
-                addAll(prev.bodyTokens)
+                addAll(effBodyTokens)
                 addAll(ocrSet)
-                addAll(prev.attachmentTokens)
-                addAll(prev.voiceTokens)
+                addAll(effAttachTokens)
+                addAll(effVoiceTokens)
             }
             val nextDoc = prev.copy(
                 summary = summary,
                 title = summary.title,
                 tagsText = tagsText,
-                ocrText = summary.ocrText,
+                bodyText = if (lockedEff) "" else prev.bodyText,
+                ocrText = effOcrText,
+                attachmentText = if (lockedEff) "" else prev.attachmentText,
+                voiceText = if (lockedEff) "" else prev.voiceText,
                 titleTokens = titleSet,
                 tagsTokens = tagsSet,
+                bodyTokens = effBodyTokens,
                 ocrTokens = ocrSet,
+                attachmentTokens = effAttachTokens,
+                voiceTokens = effVoiceTokens,
                 allTokens = unionSet,
             )
             docs[summary.id] = nextDoc
@@ -734,10 +758,10 @@ class FtsSearchEngine {
                         put("note_id", summary.id)
                         put("title_tok", titleTokList.joinToString(" "))
                         put("tags_tok", tagsTokList.joinToString(" "))
-                        put("body_tok", prev.bodyTokens.joinToString(" "))
+                        put("body_tok", effBodyTokens.joinToString(" "))
                         put("ocr_tok", ocrTokList.joinToString(" "))
-                        put("attach_tok", prev.attachmentTokens.joinToString(" "))
-                        put("voice_tok", prev.voiceTokens.joinToString(" "))
+                        put("attach_tok", effAttachTokens.joinToString(" "))
+                        put("voice_tok", effVoiceTokens.joinToString(" "))
                     }
                     db.insert("notes_fts", null, cv)
                 }
@@ -798,7 +822,12 @@ class FtsSearchEngine {
                     else -> true
                 }
             }.take(20).map {
-                SearchResult(summary = it, snippet = it.excerpt, matchSource = "content")
+                val lockedEff = rwLock.read { docs[it.id]?.isLockedEffective ?: it.noteLocked }
+                SearchResult(
+                    summary = it,
+                    snippet = if (lockedEff || it.noteLocked) "已加锁" else it.excerpt,
+                    matchSource = "content",
+                )
             }
         }
 
@@ -1045,9 +1074,10 @@ class FtsSearchEngine {
             }
         }
 
+        val finalSnippet = if (doc.isLockedEffective) "已加锁" else snippet
         return score to SearchResult(
             summary = doc.summary,
-            snippet = snippet,
+            snippet = finalSnippet,
             matchSource = matchSource,
         )
     }
@@ -1077,7 +1107,11 @@ class FtsSearchEngine {
                 val lc = v.lowercase(Locale.ROOT)
                 rawTerms.any { it in lc }
             } ?: continue
-            val snip = buildContextualSnippet(matchedField.second, rawTerms, emptyList(), doc.summary.excerpt)
+            val snip = if (doc.isLockedEffective) {
+                "已加锁"
+            } else {
+                buildContextualSnippet(matchedField.second, rawTerms, emptyList(), doc.summary.excerpt)
+            }
             hits.add(1 to SearchResult(summary = doc.summary, snippet = snip, matchSource = matchedField.first))
         }
         return hits
@@ -1213,7 +1247,7 @@ class FtsSearchEngine {
                 }
                 bodyParts.joinToString(" ").replace(WS_RE, " ").trim()
             }
-            else -> summary.searchText
+            else -> summary.searchText.ifEmpty { NoteBlockRegistry.extractNoteSearchAndExcerpt(note).first }
         }
 
         return Triple(bodyText, attachmentText, voiceText)
