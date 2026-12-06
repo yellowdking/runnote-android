@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +44,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.yellowdking.runnote.core.export.NotePdfImageExporter
+import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.todo.TodoAggregator
 import com.yellowdking.runnote.core.todo.TodoItemEntry
@@ -70,6 +72,7 @@ import com.yellowdking.runnote.ui.editors.VoiceNoteEditor
 import com.yellowdking.runnote.ui.quick.QUICK_MODE_TEXT
 import com.yellowdking.runnote.ui.quick.QuickCapturePanel
 import com.yellowdking.runnote.ui.screens.AuthScreen
+import com.yellowdking.runnote.ui.screens.KnowledgeGraphScreen
 import com.yellowdking.runnote.ui.screens.NoteListScreen
 import com.yellowdking.runnote.ui.screens.SettingsScreen
 import com.yellowdking.runnote.ui.screens.TodoBoardScreen
@@ -95,6 +98,7 @@ import java.io.File
 private sealed interface AppRoute {
     data object List : AppRoute
     data object TodoBoard : AppRoute
+    data object KnowledgeGraph : AppRoute
     data class Editor(val note: Note) : AppRoute
     data object Settings : AppRoute
 }
@@ -311,6 +315,8 @@ private fun RunNoteApp(
     var savedRouteKind by rememberSaveable { mutableStateOf("list") }
     var savedNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var returnToTodoFromEditor by rememberSaveable { mutableStateOf(false) }
+    var returnToGraphFromEditor by rememberSaveable { mutableStateOf(false) }
+    val editorBackStack = remember { mutableStateListOf<String>() }
     var route by remember { mutableStateOf<AppRoute>(AppRoute.List) }
     var editorMountToken by remember { mutableIntStateOf(0) }
     var openingNote by remember { mutableStateOf(false) }
@@ -353,10 +359,18 @@ private fun RunNoteApp(
                 savedRouteKind = "list"
                 savedNoteId = null
                 returnToTodoFromEditor = false
+                returnToGraphFromEditor = false
+                editorBackStack.clear()
             }
             is AppRoute.TodoBoard -> {
                 savedRouteKind = "todo"
                 savedNoteId = null
+                editorBackStack.clear()
+            }
+            is AppRoute.KnowledgeGraph -> {
+                savedRouteKind = "graph"
+                savedNoteId = null
+                editorBackStack.clear()
             }
             is AppRoute.Editor -> {
                 savedRouteKind = "editor"
@@ -365,6 +379,7 @@ private fun RunNoteApp(
             is AppRoute.Settings -> {
                 savedRouteKind = "settings"
                 savedNoteId = null
+                editorBackStack.clear()
             }
         }
     }
@@ -518,7 +533,7 @@ private fun RunNoteApp(
         res.fold(
             onSuccess = { summary ->
                 scheduleAutoPushIfNeeded(summary)
-                if (route is AppRoute.List || route is AppRoute.TodoBoard) {
+                if (route is AppRoute.List || route is AppRoute.TodoBoard || route is AppRoute.KnowledgeGraph) {
                     latestEditedNotes.remove(updated.id)
                     refreshData()
                 } else {
@@ -774,6 +789,7 @@ private fun RunNoteApp(
                         navigateTo(AppRoute.TodoBoard)
                     }
                     savedRouteKind == "todo" -> navigateTo(AppRoute.TodoBoard)
+                    savedRouteKind == "graph" -> navigateTo(AppRoute.KnowledgeGraph)
                     savedRouteKind == "settings" -> navigateTo(AppRoute.Settings)
                     savedRouteKind == "editor" && !savedNoteId.isNullOrBlank() -> {
                         val restoredNote = withContext(Dispatchers.IO) {
@@ -962,27 +978,69 @@ private fun RunNoteApp(
             )
             } else {
 
+        fun navigateBackFromEditor(closingId: String) {
+            if (editorBackStack.isNotEmpty()) {
+                val prevId = editorBackStack.removeAt(editorBackStack.lastIndex)
+                scope.launch {
+                    saveCoordinator.awaitIdle()
+                    val prevNote = latestEditedNotes[prevId]
+                        ?: withContext(Dispatchers.IO) { runCatching { vault.getNote(prevId) }.getOrNull() }
+                    if ((route as? AppRoute.Editor)?.note?.id != closingId) {
+                        latestEditedNotes.remove(closingId)
+                    }
+                    if (prevNote != null && !prevNote.trashed) {
+                        latestEditedNotes[prevNote.id] = prevNote
+                        editorMountToken++
+                        navigateTo(AppRoute.Editor(prevNote))
+                        refreshData()
+                    } else {
+                        val fallbackDest = when {
+                            returnToGraphFromEditor -> {
+                                returnToGraphFromEditor = false
+                                AppRoute.KnowledgeGraph
+                            }
+                            returnToTodoFromEditor -> {
+                                returnToTodoFromEditor = false
+                                AppRoute.TodoBoard
+                            }
+                            else -> AppRoute.List
+                        }
+                        latestEditedNotes.remove(closingId)
+                        navigateTo(fallbackDest)
+                        refreshData()
+                    }
+                }
+                return
+            }
+
+            val dest = when {
+                returnToGraphFromEditor -> {
+                    returnToGraphFromEditor = false
+                    AppRoute.KnowledgeGraph
+                }
+                returnToTodoFromEditor -> {
+                    returnToTodoFromEditor = false
+                    AppRoute.TodoBoard
+                }
+                else -> AppRoute.List
+            }
+            navigateTo(dest)
+            scope.launch {
+                saveCoordinator.awaitIdle()
+                if ((route as? AppRoute.Editor)?.note?.id != closingId) {
+                    latestEditedNotes.remove(closingId)
+                }
+                refreshData()
+            }
+        }
+
         BackHandler(enabled = route !is AppRoute.List) {
             val prevRoute = route
             if (prevRoute is AppRoute.Editor) {
                 currentEditorFlushRegistry?.flushAll()
-            }
-            val nextDest = if (prevRoute is AppRoute.Editor && returnToTodoFromEditor) {
-                returnToTodoFromEditor = false
-                AppRoute.TodoBoard
+                navigateBackFromEditor(prevRoute.note.id)
             } else {
-                AppRoute.List
-            }
-            navigateTo(nextDest)
-            if (prevRoute is AppRoute.Editor) {
-                val closingId = prevRoute.note.id
-                scope.launch {
-                    saveCoordinator.awaitIdle()
-                    if ((route as? AppRoute.Editor)?.note?.id != closingId) {
-                        latestEditedNotes.remove(closingId)
-                    }
-                    refreshData()
-                }
+                navigateTo(AppRoute.List)
             }
         }
 
@@ -1206,6 +1264,9 @@ private fun RunNoteApp(
                     onOpenTodoBoard = {
                         navigateTo(AppRoute.TodoBoard)
                     },
+                    onOpenKnowledgeGraph = {
+                        navigateTo(AppRoute.KnowledgeGraph)
+                    },
                     onOpenQuickCapture = {
                         quickCaptureToken++
                         showQuickCaptureSheet = true
@@ -1301,7 +1362,37 @@ private fun RunNoteApp(
                             }
                             openingNote = false
                             res.onSuccess { full ->
+                                editorBackStack.clear()
+                                returnToGraphFromEditor = false
                                 returnToTodoFromEditor = true
+                                latestEditedNotes[full.id] = full
+                                editorMountToken++
+                                navigateTo(AppRoute.Editor(full))
+                            }.onFailure { err ->
+                                showError(err.message ?: "打开笔记失败")
+                            }
+                        }
+                    },
+                )
+            }
+
+            is AppRoute.KnowledgeGraph -> {
+                KnowledgeGraphScreen(
+                    vault = vault,
+                    onBack = { navigateTo(AppRoute.List) },
+                    onOpenNote = { targetNoteId ->
+                        if (openingNote) return@KnowledgeGraphScreen
+                        scope.launch {
+                            openingNote = true
+                            saveCoordinator.awaitIdle()
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { vault.getNote(targetNoteId) }
+                            }
+                            openingNote = false
+                            res.onSuccess { full ->
+                                editorBackStack.clear()
+                                returnToTodoFromEditor = false
+                                returnToGraphFromEditor = true
                                 latestEditedNotes[full.id] = full
                                 editorMountToken++
                                 navigateTo(AppRoute.Editor(full))
@@ -1424,19 +1515,65 @@ private fun RunNoteApp(
                     val onBackToList: () -> Unit = {
                         val nid = activeNote.id
                         editorFlushRegistry.flushAll()
-                        val dest = if (returnToTodoFromEditor) {
-                            returnToTodoFromEditor = false
-                            AppRoute.TodoBoard
-                        } else {
-                            AppRoute.List
-                        }
-                        navigateTo(dest)
-                        scope.launch {
-                            saveCoordinator.awaitIdle()
-                            if ((route as? AppRoute.Editor)?.note?.id != nid) {
-                                latestEditedNotes.remove(nid)
+                        navigateBackFromEditor(nid)
+                    }
+
+                    val openLinkedNoteFromActive: (String) -> Unit = { targetNoteId ->
+                        if (!openingNote && targetNoteId.isNotBlank() && targetNoteId != activeNote.id) {
+                            editorFlushRegistry.flushAll()
+                            scope.launch {
+                                openingNote = true
+                                saveCoordinator.awaitIdle()
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching { vault.getNote(targetNoteId) }
+                                }
+                                openingNote = false
+                                res.onSuccess { target ->
+                                    if (editorBackStack.lastOrNull() != activeNote.id) {
+                                        editorBackStack.add(activeNote.id)
+                                    }
+                                    latestEditedNotes[target.id] = target
+                                    editorMountToken++
+                                    navigateTo(AppRoute.Editor(target))
+                                }.onFailure {
+                                    showError("未找到关联笔记")
+                                }
                             }
-                            refreshData()
+                        }
+                    }
+
+                    val openOrCreateWikiLinkFromActive: (String) -> Unit = { rawTarget ->
+                        if (!openingNote && rawTarget.isNotBlank()) {
+                            editorFlushRegistry.flushAll()
+                            scope.launch {
+                                openingNote = true
+                                saveCoordinator.awaitIdle()
+                                val res = saveCoordinator.mutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            NoteLinkGraphEngine.resolveOrCreateWikiLink(
+                                                vault = vault,
+                                                rawTarget = rawTarget,
+                                                notebookId = activeNote.notebookId,
+                                            )
+                                        }
+                                    }
+                                }
+                                openingNote = false
+                                res.onSuccess { target ->
+                                    if (target.id != activeNote.id) {
+                                        if (editorBackStack.lastOrNull() != activeNote.id) {
+                                            editorBackStack.add(activeNote.id)
+                                        }
+                                        latestEditedNotes[target.id] = target
+                                        editorMountToken++
+                                        refreshData()
+                                        navigateTo(AppRoute.Editor(target))
+                                    }
+                                }.onFailure { err ->
+                                    showError(err.message ?: "无法打开关联笔记")
+                                }
+                            }
                         }
                     }
 
@@ -1458,6 +1595,8 @@ private fun RunNoteApp(
                         },
                         onRestoreFromTrash = onRestoreActiveFromTrash,
                         onPermanentDelete = onPermanentDeleteActive,
+                        onOpenNoteById = openLinkedNoteFromActive,
+                        onOpenOrCreateWikiLink = openOrCreateWikiLinkFromActive,
                     )
 
                     ProvideEditorChromeHost(hostCallbacks) {
@@ -1545,23 +1684,7 @@ private fun RunNoteApp(
                                     config = config.copy(voice = updatedVoice)
                                 },
                                 onOpenLinkedNote = { targetNoteId ->
-                                    if (openingNote) return@TextNoteEditor
-                                    editorFlushRegistry.flushAll()
-                                    scope.launch {
-                                        openingNote = true
-                                        saveCoordinator.awaitIdle()
-                                        val res = withContext(Dispatchers.IO) {
-                                            runCatching { vault.getNote(targetNoteId) }
-                                        }
-                                        openingNote = false
-                                        res.onSuccess { target ->
-                                            latestEditedNotes[target.id] = target
-                                            editorMountToken++
-                                            navigateTo(AppRoute.Editor(target))
-                                        }.onFailure {
-                                            showError("未找到关联图示")
-                                        }
-                                    }
+                                    openLinkedNoteFromActive(targetNoteId)
                                 },
                                 onReplaceNoteAsset = { oldAssetId, newBytes, mime ->
                                     saveCoordinator.awaitIdle()

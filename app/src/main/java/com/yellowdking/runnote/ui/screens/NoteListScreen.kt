@@ -147,6 +147,7 @@ fun NoteListScreen(
     onRestoreNote: (NoteSummary) -> Unit,
     onEmptyTrash: () -> Unit = {},
     onOpenTodoBoard: () -> Unit = {},
+    onOpenKnowledgeGraph: () -> Unit = {},
     onOpenQuickCapture: () -> Unit = {},
     onOpenSync: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -188,12 +189,12 @@ fun NoteListScreen(
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         color = colors.bgSurface,
                         border = BorderStroke(1.dp, colors.border),
-                        modifier = Modifier.padding(end = 6.dp),
+                        modifier = Modifier.padding(end = 4.dp),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckBox,
@@ -221,10 +222,40 @@ fun NoteListScreen(
                                         color = colors.accent,
                                         maxLines = 1,
                                         softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onOpenKnowledgeGraph,
+                        enabled = !openingNote,
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.bgSurface,
+                        border = BorderStroke(1.dp, colors.border),
+                        modifier = Modifier.padding(end = 4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Hub,
+                                contentDescription = "图谱",
+                                tint = colors.info,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "图谱",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
 
@@ -234,12 +265,12 @@ fun NoteListScreen(
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         color = colors.accentSoft,
                         border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.32f)),
-                        modifier = Modifier.padding(end = 4.dp),
+                        modifier = Modifier.padding(end = 2.dp),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Edit,
@@ -259,7 +290,11 @@ fun NoteListScreen(
                     }
 
                     Box {
-                        IconButton(onClick = { showSortMenu = true }, enabled = !openingNote) {
+                        IconButton(
+                            onClick = { showSortMenu = true },
+                            enabled = !openingNote,
+                            modifier = Modifier.size(38.dp),
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.SwapVert,
                                 contentDescription = "排序",
@@ -302,7 +337,11 @@ fun NoteListScreen(
                         }
                     }
 
-                    IconButton(onClick = onOpenSync, enabled = !openingNote) {
+                    IconButton(
+                        onClick = onOpenSync,
+                        enabled = !openingNote,
+                        modifier = Modifier.size(38.dp),
+                    ) {
                         Box {
                             Icon(
                                 imageVector = Icons.Rounded.Sync,
@@ -328,7 +367,11 @@ fun NoteListScreen(
                             }
                         }
                     }
-                    IconButton(onClick = onOpenSettings, enabled = !openingNote) {
+                    IconButton(
+                        onClick = onOpenSettings,
+                        enabled = !openingNote,
+                        modifier = Modifier.size(38.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
                             contentDescription = "设置",
