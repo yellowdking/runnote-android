@@ -2,12 +2,9 @@ package com.yellowdking.runnote.ui.editors
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,25 +25,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,26 +45,6 @@ import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 
-private data class PresenterInkStroke(
-    val kind: String, // "pen" | "highlighter"
-    val color: Color,
-    val widthDp: Float,
-    val points: List<Offset>,
-)
-
-private data class PresenterLaserSample(
-    val pt: Offset,
-    val timeMs: Long,
-)
-
-private val PRESENTER_COLORS = listOf(
-    Color(0xFFD94B4B),
-    Color(0xFFE08A2E),
-    Color(0xFF4B8B78),
-    Color(0xFF3B7DD8),
-    Color(0xFF232B27),
-)
-
 @Composable
 internal fun NotePresentationModal(
     note: Note,
@@ -86,37 +53,9 @@ internal fun NotePresentationModal(
 ) {
     val colors = RunNoteTheme.colors
     var activeTool by remember { mutableStateOf("pen") } // "browse" | "pen" | "highlighter" | "laser" | "eraser"
-    var activeColor by remember { mutableStateOf(PRESENTER_COLORS[0]) }
-    val strokes = remember { mutableStateListOf<PresenterInkStroke>() }
-    var activeStrokePoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
-    val laserTrail = remember { mutableStateListOf<PresenterLaserSample>() }
-    var frameNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-    val latestTool by rememberUpdatedState(activeTool)
-    val latestColor by rememberUpdatedState(activeColor)
-
-    LaunchedEffect(laserTrail.size) {
-        if (laserTrail.isEmpty()) return@LaunchedEffect
-        while (laserTrail.isNotEmpty()) {
-            withFrameMillis {
-                val now = System.currentTimeMillis()
-                frameNowMs = now
-                laserTrail.removeAll { now - it.timeMs > 820L }
-            }
-        }
-    }
-
-    fun eraseNear(pt: Offset) {
-        val radiusSq = 56f * 56f
-        for (i in strokes.indices.reversed()) {
-            val hit = strokes[i].points.any { p ->
-                val dx = p.x - pt.x
-                val dy = p.y - pt.y
-                dx * dx + dy * dy <= radiusSq
-            }
-            if (hit) strokes.removeAt(i)
-        }
-    }
+    var activeColor by remember { mutableStateOf(TEXT_INK_PALETTE[0]) }
+    val strokes = remember { mutableStateListOf<TextInkStroke>() }
+    val laserTrail = remember { mutableStateListOf<TextLaserSample>() }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -177,129 +116,14 @@ internal fun NotePresentationModal(
                     else -> HistoryTextPreviewPane(note = note, vault = vault)
                 }
 
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (activeTool != "browse") {
-                                Modifier.pointerInput(activeTool) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        down.consume()
-                                        val tool = latestTool
-                                        val col = latestColor
-                                        var pts = listOf(down.position)
-                                        when (tool) {
-                                            "eraser" -> eraseNear(down.position)
-                                            "laser" -> laserTrail.add(PresenterLaserSample(down.position, System.currentTimeMillis()))
-                                            "pen", "highlighter" -> activeStrokePoints = pts
-                                        }
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (!change.pressed) {
-                                                change.consume()
-                                                break
-                                            }
-                                            change.consume()
-                                            val pos = change.position
-                                            when (tool) {
-                                                "eraser" -> eraseNear(pos)
-                                                "laser" -> laserTrail.add(PresenterLaserSample(pos, System.currentTimeMillis()))
-                                                "pen", "highlighter" -> {
-                                                    pts = pts + pos
-                                                    activeStrokePoints = pts
-                                                }
-                                            }
-                                        }
-                                        if ((tool == "pen" || tool == "highlighter") && pts.isNotEmpty()) {
-                                            strokes.add(
-                                                PresenterInkStroke(
-                                                    kind = tool,
-                                                    color = col,
-                                                    widthDp = if (tool == "highlighter") 18f else 3.5f,
-                                                    points = pts,
-                                                )
-                                            )
-                                            activeStrokePoints = emptyList()
-                                        }
-                                    }
-                                }
-                            } else {
-                                Modifier
-                            }
-                        ),
-                ) {
-                    fun drawSmooth(pts: List<Offset>, color: Color, widthPx: Float, alpha: Float) {
-                        if (pts.isEmpty()) return
-                        if (pts.size == 1) {
-                            drawCircle(color = color, radius = widthPx * 0.5f, center = pts[0], alpha = alpha)
-                            return
-                        }
-                        val path = Path().apply {
-                            moveTo(pts[0].x, pts[0].y)
-                            for (i in 1 until pts.size - 1) {
-                                val mx = (pts[i].x + pts[i + 1].x) * 0.5f
-                                val my = (pts[i].y + pts[i + 1].y) * 0.5f
-                                quadraticBezierTo(pts[i].x, pts[i].y, mx, my)
-                            }
-                            lineTo(pts.last().x, pts.last().y)
-                        }
-                        drawPath(
-                            path = path,
-                            color = color,
-                            alpha = alpha,
-                            style = Stroke(width = widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                        )
-                    }
+                InkAnnotationOverlayCanvas(
+                    activeTool = activeTool,
+                    activeColor = activeColor,
+                    strokes = strokes,
+                    laserTrail = laserTrail,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-                    for (s in strokes) {
-                        drawSmooth(
-                            pts = s.points,
-                            color = s.color,
-                            widthPx = s.widthDp.dp.toPx(),
-                            alpha = if (s.kind == "highlighter") 0.36f else 0.96f,
-                        )
-                    }
-
-                    if (activeStrokePoints.isNotEmpty() && (activeTool == "pen" || activeTool == "highlighter")) {
-                        drawSmooth(
-                            pts = activeStrokePoints,
-                            color = activeColor,
-                            widthPx = (if (activeTool == "highlighter") 18f else 3.5f).dp.toPx(),
-                            alpha = if (activeTool == "highlighter") 0.36f else 0.96f,
-                        )
-                    }
-
-                    val now = frameNowMs
-                    if (laserTrail.size >= 2) {
-                        for (i in 1 until laserTrail.size) {
-                            val p0 = laserTrail[i - 1]
-                            val p1 = laserTrail[i]
-                            val age = ((now - p1.timeMs).coerceAtLeast(0L)) / 820f
-                            val a = (1f - age).coerceIn(0f, 1f)
-                            if (a > 0f) {
-                                drawLine(
-                                    color = Color(0xFFFF3B30),
-                                    start = p0.pt,
-                                    end = p1.pt,
-                                    strokeWidth = (5f * (1f - age * 0.4f)).dp.toPx(),
-                                    cap = StrokeCap.Round,
-                                    alpha = a * 0.85f,
-                                )
-                            }
-                        }
-                    }
-                    laserTrail.lastOrNull()?.let { tip ->
-                        val age = ((now - tip.timeMs).coerceAtLeast(0L)) / 820f
-                        val a = (1f - age).coerceIn(0f, 1f)
-                        if (a > 0f) {
-                            drawCircle(color = Color(0xFFFF3B30), radius = 6.dp.toPx(), center = tip.pt, alpha = a)
-                        }
-                    }
-                }
-
-                // Floating minimalist bottom dock
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.pill),
                     color = colors.bgSurface.copy(alpha = 0.96f),
@@ -344,7 +168,7 @@ internal fun NotePresentationModal(
                             }
                         }
 
-                        PRESENTER_COLORS.forEach { c ->
+                        TEXT_INK_PALETTE.forEach { c ->
                             val selected = activeColor == c
                             Box(
                                 modifier = Modifier

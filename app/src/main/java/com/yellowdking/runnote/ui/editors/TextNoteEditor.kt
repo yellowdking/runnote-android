@@ -5,74 +5,29 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
-import androidx.compose.material.icons.automirrored.rounded.Redo
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AddPhotoAlternate
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.CheckBox
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.DocumentScanner
-import androidx.compose.material.icons.rounded.FormatBold
-import androidx.compose.material.icons.rounded.FormatItalic
-import androidx.compose.material.icons.rounded.FormatQuote
-import androidx.compose.material.icons.rounded.HorizontalRule
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Translate
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -89,16 +44,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -107,6 +58,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
 import com.yellowdking.runnote.data.Note
@@ -114,54 +66,37 @@ import com.yellowdking.runnote.data.NoteBodyBlock
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
-import com.yellowdking.runnote.data.OcrRecognizeResult
-import com.yellowdking.runnote.data.OfficeCodec
 import com.yellowdking.runnote.data.PdfPreviewSession
 import com.yellowdking.runnote.data.ReplacedAssetResult
-import com.yellowdking.runnote.data.encodeDocAttachmentJson
-import com.yellowdking.runnote.data.parseTextDocAttachments
 import com.yellowdking.runnote.data.VaultManager
-import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
-import com.yellowdking.runnote.data.VoiceSegment
 import com.yellowdking.runnote.data.convertVideoUriToGifBytes
 import com.yellowdking.runnote.data.countVisibleBodyChars
-import com.yellowdking.runnote.data.encodeVoiceNoteContent
 import com.yellowdking.runnote.data.htmlToMarkdown
-import com.yellowdking.runnote.data.isGfmTableSeparator
-import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseNoteBodyBlocks
+import com.yellowdking.runnote.data.parseTextDocAttachments
 import com.yellowdking.runnote.data.parseTextVoiceClips
 import com.yellowdking.runnote.data.serializeNoteBodyBlocks
 import com.yellowdking.runnote.data.stripLegacyDiagramFooterMarkdown
-import com.yellowdking.runnote.data.utcNowIso
-import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
-import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
-import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-import java.io.File
-import java.util.UUID
 
 private const val MAX_TEXT_HISTORY = 50
 private const val TEXT_UNDO_COALESCE_MS = 800L
-private val MD_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
+internal val MD_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
 
 private data class TextUndoEntry(
     val title: String,
@@ -174,85 +109,6 @@ private data class TextUndoEntry(
     val focusedBlockIndex: Int = -1,
 )
 
-private sealed interface EditableNoteSegment {
-    val uid: Long
-    data class Text(override val uid: Long, val field: TextFieldValue) : EditableNoteSegment
-    data class Image(
-        override val uid: Long,
-        val assetId: String,
-        val alt: String = "图片",
-        val widthPercent: Int = 100,
-        val wrapMode: String = "none",
-    ) : EditableNoteSegment
-    data class Voice(
-        override val uid: Long,
-        val voiceId: String,
-    ) : EditableNoteSegment
-    data class Doc(
-        override val uid: Long,
-        val docId: String,
-    ) : EditableNoteSegment
-}
-
-private var nextEditableSegmentUid: Long = 1L
-private fun allocateSegmentUid(): Long = nextEditableSegmentUid++
-
-private fun buildEditableSegments(
-    markdown: String,
-    embeds: List<TextEmbedItem>,
-    voiceClips: List<VoiceClipData> = emptyList(),
-    docAttachments: List<DocAttachmentData> = emptyList(),
-    targetBlockIndex: Int = -1,
-    targetSelection: TextRange? = null,
-): List<EditableNoteSegment> {
-    val parsed = parseNoteBodyBlocks(
-        markdown = markdown,
-        knownAssetIds = embeds.map { it.assetId },
-        knownVoiceIds = voiceClips.map { it.id },
-        knownDocIds = docAttachments.map { it.id },
-    )
-    return parsed.mapIndexed { idx, block ->
-        when (block) {
-            is NoteBodyBlock.Text -> {
-                val sel = if (targetSelection != null && (idx == targetBlockIndex || (targetBlockIndex < 0 && idx == parsed.lastIndex))) {
-                    TextRange(
-                        targetSelection.start.coerceIn(0, block.text.length),
-                        targetSelection.end.coerceIn(0, block.text.length),
-                    )
-                } else {
-                    TextRange(block.text.length)
-                }
-                EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(block.text, sel))
-            }
-            is NoteBodyBlock.Image -> EditableNoteSegment.Image(
-                allocateSegmentUid(),
-                block.assetId,
-                block.alt,
-                block.widthPercent,
-                block.wrapMode,
-            )
-            is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(
-                allocateSegmentUid(),
-                block.voiceId,
-            )
-            is NoteBodyBlock.Doc -> EditableNoteSegment.Doc(
-                allocateSegmentUid(),
-                block.docId,
-            )
-        }
-    }
-}
-
-private fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBodyBlock> = segments.map {
-    when (it) {
-        is EditableNoteSegment.Text -> NoteBodyBlock.Text(it.field.text)
-        is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt, it.widthPercent, it.wrapMode)
-        is EditableNoteSegment.Voice -> NoteBodyBlock.Voice(it.voiceId)
-        is EditableNoteSegment.Doc -> NoteBodyBlock.Doc(it.docId)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextNoteEditor(
     note: Note,
@@ -267,13 +123,13 @@ fun TextNoteEditor(
     onOpenLinkedNote: ((String) -> Unit)? = null,
     onReplaceNoteAsset: (suspend (oldAssetId: String, newBytes: ByteArray, mime: String) -> ReplacedAssetResult)? = null,
     backgroundScope: CoroutineScope? = null,
+    onVoiceConfigUpdated: ((VoiceConfig) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
     val notifyUserActivity = LocalNotifyUserActivity.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val bgScope = backgroundScope ?: scope
     val snackbarHostState = remember { SnackbarHostState() }
@@ -352,8 +208,6 @@ fun TextNoteEditor(
     var cropRequest by remember { mutableStateOf<PerspectiveCropRequest?>(null) }
     var activePdfSession by remember { mutableStateOf<PdfPreviewSession?>(null) }
     var showTableDialog by remember { mutableStateOf(false) }
-    var showVoiceMenu by remember { mutableStateOf(false) }
-    var showDocMenu by remember { mutableStateOf(false) }
     var autoOpenDocId by remember { mutableStateOf<String?>(null) }
     var showVoicePickerSheet by remember { mutableStateOf(false) }
     var showTranslateSheet by remember { mutableStateOf(false) }
@@ -451,50 +305,15 @@ fun TextNoteEditor(
         newVoiceClips: List<VoiceClipData> = voiceClips,
         newDocAttachments: List<DocAttachmentData> = docAttachments,
         base: Note = currentMetaNote,
-    ): Note {
-        val inlineIds = MD_INLINE_IMAGE_REGEX.findAll(newBody).map { it.groupValues[2].lowercase() }.toSet()
-        val bodyWithAllPhotos = buildString {
-            append(newBody)
-            for (img in newEmbeds) {
-                val cleanAid = img.assetId.trim().lowercase()
-                if (cleanAid.isNotEmpty() && cleanAid !in inlineIds) {
-                    if (isNotEmpty() && !endsWith("\n")) append("\n")
-                    append("![图片](asset://$cleanAid)\n")
-                }
-            }
-        }
-        val newContent = buildJsonObject {
-            put("html", markdownToHtml(bodyWithAllPhotos))
-            put("markdown", bodyWithAllPhotos)
-            put("embeds", buildJsonArray {
-                for (diag in newDiagrams) {
-                    add(buildJsonObject {
-                        if (diag.id.isNotEmpty()) put("id", diag.id)
-                        put("sourceNoteId", diag.sourceNoteId)
-                        put("type", diag.type)
-                        put("title", diag.title)
-                        put("assetId", diag.assetId)
-                        if (diag.updatedAt.isNotEmpty()) put("updatedAt", diag.updatedAt)
-                    })
-                }
-            })
-            if (newVoiceClips.isNotEmpty()) {
-                put("voiceClips", buildJsonArray {
-                    for (vc in newVoiceClips) {
-                        add(encodeVoiceNoteContent(vc, includeClipMeta = true))
-                    }
-                })
-            }
-            if (newDocAttachments.isNotEmpty()) {
-                put("docAttachments", buildJsonArray {
-                    for (da in newDocAttachments) {
-                        add(encodeDocAttachmentJson(da))
-                    }
-                })
-            }
-        }
-        return base.copy(title = newTitle, content = newContent)
-    }
+    ): Note = buildSerializedTextNote(
+        newTitle = newTitle,
+        newBody = newBody,
+        newEmbeds = newEmbeds,
+        newDiagrams = newDiagrams,
+        newVoiceClips = newVoiceClips,
+        newDocAttachments = newDocAttachments,
+        base = base,
+    )
 
     fun commitSave(
         newTitle: String = title,
@@ -611,14 +430,8 @@ fun TextNoteEditor(
                         b.widthPercent,
                         b.wrapMode,
                     )
-                    is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(
-                        allocateSegmentUid(),
-                        b.voiceId,
-                    )
-                    is NoteBodyBlock.Doc -> EditableNoteSegment.Doc(
-                        allocateSegmentUid(),
-                        b.docId,
-                    )
+                    is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(allocateSegmentUid(), b.voiceId)
+                    is NoteBodyBlock.Doc -> EditableNoteSegment.Doc(allocateSegmentUid(), b.docId)
                 }
             }
             updatedList.removeAt(segIndex)
@@ -660,335 +473,130 @@ fun TextNoteEditor(
     fun applyLinePrefix(prefix: String) {
         val idx = activeTextIndex()
         val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text ?: return
-        val text = seg.field.text
-        val selStart = seg.field.selection.start.coerceIn(0, text.length)
-        val lineStart = text.lastIndexOf('\n', (selStart - 1).coerceAtLeast(0)).let {
-            if (selStart == 0 || it < 0) 0 else it + 1
-        }
-        val lineEnd = text.indexOf('\n', selStart).let { if (it < 0) text.length else it }
-        val line = text.substring(lineStart, lineEnd)
-        val updatedLine = if (prefix == "- [ ] ") {
-            when {
-                line.startsWith("- [ ] ") -> "- [x] " + line.removePrefix("- [ ] ")
-                line.startsWith("- [x] ", ignoreCase = true) -> line.replaceFirst(Regex("^- \\[[xX]\\] "), "")
-                else -> "- [ ] $line"
-            }
-        } else {
-            if (line.startsWith(prefix)) line.removePrefix(prefix) else prefix + line
-        }
-        val nextText = text.substring(0, lineStart) + updatedLine + text.substring(lineEnd)
-        val delta = updatedLine.length - line.length
-        val nextCursor = (selStart + delta).coerceIn(0, nextText.length)
-        updateSegmentText(idx, TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
+        updateSegmentText(idx, computeLinePrefixedTextField(seg, prefix), discreteAction = true)
     }
 
     fun wrapSelection(left: String, right: String, placeholder: String) {
         val idx = activeTextIndex()
         val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text ?: return
-        val text = seg.field.text
-        val start = seg.field.selection.min.coerceIn(0, text.length)
-        val end = seg.field.selection.max.coerceIn(0, text.length)
-        val selected = text.substring(start, end)
-        val insert = if (selected.isNotEmpty()) "$left$selected$right" else "$left$placeholder$right"
-        val nextText = text.substring(0, start) + insert + text.substring(end)
-        val cursorStart = start + left.length
-        val cursorEnd = if (selected.isNotEmpty()) cursorStart + selected.length else cursorStart + placeholder.length
-        updateSegmentText(idx, TextFieldValue(nextText, TextRange(cursorStart, cursorEnd)), discreteAction = true)
+        updateSegmentText(idx, computeWrappedSelectionTextField(seg, left, right, placeholder), discreteAction = true)
     }
 
     fun insertBlockAtCursor(snippet: String) {
         val idx = activeTextIndex()
         val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text ?: return
-        val text = seg.field.text
-        val pos = seg.field.selection.max.coerceIn(0, text.length)
-        val prefix = if (pos > 0 && text[pos - 1] != '\n') "\n" else ""
-        val suffix = if (pos < text.length && text[pos] != '\n') "\n" else ""
-        val insert = "$prefix$snippet$suffix"
-        val nextText = text.substring(0, pos) + insert + text.substring(pos)
-        val nextCursor = (pos + insert.length).coerceIn(0, nextText.length)
-        updateSegmentText(idx, TextFieldValue(nextText, TextRange(nextCursor)), discreteAction = true)
+        updateSegmentText(idx, computeInsertedBlockTextField(seg, snippet), discreteAction = true)
     }
 
     fun insertImageSegmentAtCursor(item: TextEmbedItem) {
-        val prevMd = serializedMarkdown
         val idx = activeTextIndex()
-        val prevSel = activeSelection()
-        pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, idx)
-
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), idx)
         val nextEmbeds = if (embeds.any { it.assetId.equals(item.assetId, ignoreCase = true) }) embeds else embeds + item
         embeds = nextEmbeds
-
-        val mutable = editSegments.toMutableList()
-        val targetSeg = mutable.getOrNull(idx) as? EditableNoteSegment.Text
-        val afterUid = allocateSegmentUid()
-        if (targetSeg != null) {
-            val raw = targetSeg.field.text
-            val splitPos = targetSeg.field.selection.max.coerceIn(0, raw.length)
-            var before = raw.substring(0, splitPos)
-            if (before.endsWith("\n")) before = before.dropLast(1)
-            var after = raw.substring(splitPos)
-            if (after.startsWith("\n")) after = after.substring(1)
-            mutable[idx] = EditableNoteSegment.Text(targetSeg.uid, TextFieldValue(before, TextRange(before.length)))
-            mutable.add(idx + 1, EditableNoteSegment.Image(allocateSegmentUid(), item.assetId, "图片"))
-            mutable.add(idx + 2, EditableNoteSegment.Text(afterUid, TextFieldValue(after, TextRange(0))))
-        } else {
-            mutable.add(EditableNoteSegment.Image(allocateSegmentUid(), item.assetId, "图片"))
-            mutable.add(EditableNoteSegment.Text(afterUid, TextFieldValue("", TextRange.Zero)))
-        }
+        val (mutable, afterUid) = splitAndInsertMediaSegment(
+            segments = editSegments,
+            activeIdx = idx,
+            mediaSegment = EditableNoteSegment.Image(allocateSegmentUid(), item.assetId, "图片"),
+        )
         editSegments = mutable
         focusedSegUid = afterUid
         pendingFocusUid = afterUid
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd, newEmbeds = nextEmbeds)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newEmbeds = nextEmbeds)
     }
 
     fun updateImageSegmentLayout(segIndex: Int, nextWidth: Int? = null, nextWrap: String? = null) {
-        val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
-        val resolvedWrap = nextWrap ?: imgSeg.wrapMode
-        val resolvedWidth = when {
-            nextWidth != null -> nextWidth.coerceIn(20, 100)
-            nextWrap != null && nextWrap != "none" && imgSeg.wrapMode == "none" && imgSeg.widthPercent > 65 -> 45
-            else -> imgSeg.widthPercent.coerceIn(20, 100)
-        }
-        if (resolvedWidth == imgSeg.widthPercent && resolvedWrap == imgSeg.wrapMode) return
-        val mutable = editSegments.toMutableList()
-        mutable[segIndex] = imgSeg.copy(widthPercent = resolvedWidth, wrapMode = resolvedWrap)
-        editSegments = mutable
+        val updated = applyImageLayoutUpdate(editSegments, segIndex, nextWidth, nextWrap) ?: return
+        editSegments = updated
         bodyRevision++
         hasDirtyChanges = true
         saveStatus = "未保存"
     }
 
     fun moveImageSegment(segIndex: Int, direction: Int) {
-        val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
+        if (editSegments.getOrNull(segIndex) !is EditableNoteSegment.Image) return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-        val mutable = editSegments.toMutableList()
-        if (direction < 0 && segIndex - 1 in mutable.indices) {
-            val prev = mutable[segIndex - 1]
-            if (prev is EditableNoteSegment.Text && prev.field.text.isNotEmpty()) {
-                val lines = prev.field.text.split('\n')
-                val movedLine = lines.last()
-                val remain = lines.dropLast(1).joinToString("\n")
-                mutable[segIndex - 1] = prev.copy(field = TextFieldValue(remain, TextRange(remain.length)))
-                val nextSeg = mutable.getOrNull(segIndex + 1) as? EditableNoteSegment.Text
-                if (nextSeg != null) {
-                    val joined = if (nextSeg.field.text.isEmpty()) movedLine else "$movedLine\n${nextSeg.field.text}"
-                    mutable[segIndex + 1] = nextSeg.copy(field = TextFieldValue(joined, TextRange(0)))
-                } else {
-                    mutable.add(segIndex + 1, EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(movedLine)))
-                }
-            } else if (segIndex - 2 in mutable.indices) {
-                val prev2 = mutable.removeAt(segIndex)
-                mutable.add(segIndex - 2, prev2)
-            }
-        } else if (direction > 0 && segIndex + 1 in mutable.indices) {
-            val next = mutable[segIndex + 1]
-            if (next is EditableNoteSegment.Text && next.field.text.isNotEmpty()) {
-                val lines = next.field.text.split('\n')
-                val movedLine = lines.first()
-                val remain = lines.drop(1).joinToString("\n")
-                mutable[segIndex + 1] = next.copy(field = TextFieldValue(remain, TextRange(0)))
-                val prevSeg = mutable.getOrNull(segIndex - 1) as? EditableNoteSegment.Text
-                if (prevSeg != null) {
-                    val joined = if (prevSeg.field.text.isEmpty()) movedLine else "${prevSeg.field.text}\n$movedLine"
-                    mutable[segIndex - 1] = prevSeg.copy(field = TextFieldValue(joined, TextRange(joined.length)))
-                } else {
-                    mutable.add(segIndex, EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(movedLine)))
-                }
-            } else if (segIndex + 2 < mutable.size) {
-                val movedImg = mutable.removeAt(segIndex)
-                mutable.add((segIndex + 2).coerceAtMost(mutable.size), movedImg)
-            }
-        }
-        editSegments = mutable
+        val updated = moveImageSegmentInList(editSegments, segIndex, direction) ?: return
+        editSegments = updated
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(updated)))
     }
 
     fun removeImageSegmentAt(segIndex: Int) {
         val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-
-        val mutable = editSegments.toMutableList()
-        mutable.removeAt(segIndex)
-
-        // Merge neighboring Text segments around the removed image
-        if (segIndex - 1 in mutable.indices && segIndex in mutable.indices) {
-            val prevText = mutable[segIndex - 1] as? EditableNoteSegment.Text
-            val nextText = mutable[segIndex] as? EditableNoteSegment.Text
-            if (prevText != null && nextText != null) {
-                val mergedStr = when {
-                    prevText.field.text.isEmpty() -> nextText.field.text
-                    nextText.field.text.isEmpty() -> prevText.field.text
-                    else -> "${prevText.field.text}\n${nextText.field.text}"
-                }
-                val cursor = prevText.field.text.length.coerceIn(0, mergedStr.length)
-                mutable[segIndex - 1] = EditableNoteSegment.Text(prevText.uid, TextFieldValue(mergedStr, TextRange(cursor)))
-                mutable.removeAt(segIndex)
-                focusedSegUid = prevText.uid
-            }
-        }
-        if (mutable.none { it is EditableNoteSegment.Text }) {
-            val fallbackUid = allocateSegmentUid()
-            mutable.add(EditableNoteSegment.Text(fallbackUid, TextFieldValue("")))
-            focusedSegUid = fallbackUid
-        }
-
+        val (mutable, nextFocus) = removeMediaSegmentAndMergeNeighbors(editSegments, segIndex, focusedSegUid)
+        focusedSegUid = nextFocus
         val stillReferenced = mutable.any {
             it is EditableNoteSegment.Image && it.assetId.equals(imgSeg.assetId, ignoreCase = true)
         }
-        val nextEmbeds = if (stillReferenced) {
-            embeds
-        } else {
-            embeds.filterNot { it.assetId.equals(imgSeg.assetId, ignoreCase = true) }
-        }
+        val nextEmbeds = if (stillReferenced) embeds else embeds.filterNot { it.assetId.equals(imgSeg.assetId, ignoreCase = true) }
         embeds = nextEmbeds
         editSegments = mutable
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd, newEmbeds = nextEmbeds)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newEmbeds = nextEmbeds)
     }
 
     fun insertVoiceClipAtCursor(clip: VoiceClipData, autoStart: Boolean = false) {
-        val prevMd = serializedMarkdown
         val idx = activeTextIndex()
-        val prevSel = activeSelection()
-        pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, idx)
-
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), idx)
         val nextVoice = voiceClips.filterNot { it.id == clip.id } + clip
         voiceClips = nextVoice
         if (autoStart) autoRecordClipId = clip.id
-
-        val mutable = editSegments.toMutableList()
-        val targetSeg = mutable.getOrNull(idx) as? EditableNoteSegment.Text
-        val afterUid = allocateSegmentUid()
-        if (targetSeg != null) {
-            val raw = targetSeg.field.text
-            val splitPos = targetSeg.field.selection.max.coerceIn(0, raw.length)
-            var before = raw.substring(0, splitPos)
-            if (before.endsWith("\n")) before = before.dropLast(1)
-            var after = raw.substring(splitPos)
-            if (after.startsWith("\n")) after = after.substring(1)
-            mutable[idx] = EditableNoteSegment.Text(targetSeg.uid, TextFieldValue(before, TextRange(before.length)))
-            mutable.add(idx + 1, EditableNoteSegment.Voice(allocateSegmentUid(), clip.id))
-            mutable.add(idx + 2, EditableNoteSegment.Text(afterUid, TextFieldValue(after, TextRange(0))))
-        } else {
-            mutable.add(EditableNoteSegment.Voice(allocateSegmentUid(), clip.id))
-            mutable.add(EditableNoteSegment.Text(afterUid, TextFieldValue("", TextRange.Zero)))
-        }
+        val (mutable, afterUid) = splitAndInsertMediaSegment(
+            segments = editSegments,
+            activeIdx = idx,
+            mediaSegment = EditableNoteSegment.Voice(allocateSegmentUid(), clip.id),
+        )
         editSegments = mutable
         focusedSegUid = afterUid
         pendingFocusUid = afterUid
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd, newVoiceClips = nextVoice)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newVoiceClips = nextVoice)
     }
 
     fun removeVoiceSegmentAt(segIndex: Int) {
         val vSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Voice ?: return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-
-        val mutable = editSegments.toMutableList()
-        mutable.removeAt(segIndex)
-        if (segIndex - 1 in mutable.indices && segIndex in mutable.indices) {
-            val prevText = mutable[segIndex - 1] as? EditableNoteSegment.Text
-            val nextText = mutable[segIndex] as? EditableNoteSegment.Text
-            if (prevText != null && nextText != null) {
-                val mergedStr = when {
-                    prevText.field.text.isEmpty() -> nextText.field.text
-                    nextText.field.text.isEmpty() -> prevText.field.text
-                    else -> "${prevText.field.text}\n${nextText.field.text}"
-                }
-                val cursor = prevText.field.text.length.coerceIn(0, mergedStr.length)
-                mutable[segIndex - 1] = EditableNoteSegment.Text(prevText.uid, TextFieldValue(mergedStr, TextRange(cursor)))
-                mutable.removeAt(segIndex)
-                focusedSegUid = prevText.uid
-            }
-        }
-        if (mutable.none { it is EditableNoteSegment.Text }) {
-            val fallbackUid = allocateSegmentUid()
-            mutable.add(EditableNoteSegment.Text(fallbackUid, TextFieldValue("")))
-            focusedSegUid = fallbackUid
-        }
+        val (mutable, nextFocus) = removeMediaSegmentAndMergeNeighbors(editSegments, segIndex, focusedSegUid)
+        focusedSegUid = nextFocus
         val stillUsed = mutable.any { it is EditableNoteSegment.Voice && it.voiceId == vSeg.voiceId }
         val nextVoice = if (stillUsed) voiceClips else voiceClips.filterNot { it.id == vSeg.voiceId }
         voiceClips = nextVoice
         editSegments = mutable
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd, newVoiceClips = nextVoice)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newVoiceClips = nextVoice)
     }
 
     fun insertDocAttachmentAtCursor(doc: DocAttachmentData, openEditorNow: Boolean = false) {
-        val prevMd = serializedMarkdown
         val idx = activeTextIndex()
-        val prevSel = activeSelection()
-        pushUndo(title, prevMd, embeds, linkedDiagrams, voiceClips, prevSel, idx, docAttachments)
-
+        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), idx, docAttachments)
         val nextDocs = docAttachments.filterNot { it.id == doc.id } + doc
         docAttachments = nextDocs
         if (openEditorNow) autoOpenDocId = doc.id
-
-        val mutable = editSegments.toMutableList()
-        val targetSeg = mutable.getOrNull(idx) as? EditableNoteSegment.Text
-        val afterUid = allocateSegmentUid()
-        if (targetSeg != null) {
-            val raw = targetSeg.field.text
-            val splitPos = targetSeg.field.selection.max.coerceIn(0, raw.length)
-            var before = raw.substring(0, splitPos)
-            if (before.endsWith("\n")) before = before.dropLast(1)
-            var after = raw.substring(splitPos)
-            if (after.startsWith("\n")) after = after.substring(1)
-            mutable[idx] = EditableNoteSegment.Text(targetSeg.uid, TextFieldValue(before, TextRange(before.length)))
-            mutable.add(idx + 1, EditableNoteSegment.Doc(allocateSegmentUid(), doc.id))
-            mutable.add(idx + 2, EditableNoteSegment.Text(afterUid, TextFieldValue(after, TextRange(0))))
-        } else {
-            mutable.add(EditableNoteSegment.Doc(allocateSegmentUid(), doc.id))
-            mutable.add(EditableNoteSegment.Text(afterUid, TextFieldValue("", TextRange.Zero)))
-        }
+        val (mutable, afterUid) = splitAndInsertMediaSegment(
+            segments = editSegments,
+            activeIdx = idx,
+            mediaSegment = EditableNoteSegment.Doc(allocateSegmentUid(), doc.id),
+        )
         editSegments = mutable
         focusedSegUid = afterUid
         pendingFocusUid = afterUid
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd, newDocAttachments = nextDocs)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newDocAttachments = nextDocs)
     }
 
     fun removeDocSegmentAt(segIndex: Int) {
         val dSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Doc ?: return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex(), docAttachments)
-
-        val mutable = editSegments.toMutableList()
-        mutable.removeAt(segIndex)
-        if (segIndex - 1 in mutable.indices && segIndex in mutable.indices) {
-            val prevText = mutable[segIndex - 1] as? EditableNoteSegment.Text
-            val nextText = mutable[segIndex] as? EditableNoteSegment.Text
-            if (prevText != null && nextText != null) {
-                val mergedStr = when {
-                    prevText.field.text.isEmpty() -> nextText.field.text
-                    nextText.field.text.isEmpty() -> prevText.field.text
-                    else -> "${prevText.field.text}\n${nextText.field.text}"
-                }
-                val cursor = prevText.field.text.length.coerceIn(0, mergedStr.length)
-                mutable[segIndex - 1] = EditableNoteSegment.Text(prevText.uid, TextFieldValue(mergedStr, TextRange(cursor)))
-                mutable.removeAt(segIndex)
-                focusedSegUid = prevText.uid
-            }
-        }
-        if (mutable.none { it is EditableNoteSegment.Text }) {
-            val fallbackUid = allocateSegmentUid()
-            mutable.add(EditableNoteSegment.Text(fallbackUid, TextFieldValue("")))
-            focusedSegUid = fallbackUid
-        }
+        val (mutable, nextFocus) = removeMediaSegmentAndMergeNeighbors(editSegments, segIndex, focusedSegUid)
+        focusedSegUid = nextFocus
         val stillUsed = mutable.any { it is EditableNoteSegment.Doc && it.docId == dSeg.docId }
         val nextDocs = if (stillUsed) docAttachments else docAttachments.filterNot { it.id == dSeg.docId }
         docAttachments = nextDocs
         editSegments = mutable
         bodyRevision++
-        val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(mutable))
-        commitSave(newBody = nextMd, newDocAttachments = nextDocs)
+        commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newDocAttachments = nextDocs)
     }
 
     val inlineDocPicker = rememberLauncherForActivityResult(
@@ -997,39 +605,12 @@ fun TextNoteEditor(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                runCatching {
-                    var displayName = ""
-                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            val colIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (colIdx >= 0 && !c.isNull(colIdx)) {
-                                displayName = c.getString(colIdx).orEmpty().trim()
-                            }
-                        }
-                    }
-                    val rawMime = context.contentResolver.getType(uri)?.trim().orEmpty()
-                    val (normMime, ext) = OfficeCodec.normalizeMimeAndExt(displayName, rawMime)
-                    val finalName = displayName.ifEmpty { "文档$ext" }
-                    val bytes = context.contentResolver.openInputStream(uri)?.use {
-                        readStreamBounded(it, 40 * 1024 * 1024)
-                    } ?: error("文档体积超出上限")
-                    if (bytes.isEmpty()) error("文档内容为空")
-                    val (aid, savedMime) = vault.saveAsset(bytes, normMime)
-                    val docId = "doc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
-                    DocAttachmentData(
-                        id = docId,
-                        assetId = aid,
-                        fileName = finalName,
-                        mime = savedMime,
-                        docKind = OfficeCodec.classifyDocKind(finalName, savedMime),
-                        sizeBytes = bytes.size.toLong(),
-                        updatedAt = utcNowIso(),
-                    )
-                }
+                runCatching { importDocAttachmentFromUri(context, uri, vault) }
             }
             loaded.onSuccess { newDoc ->
                 insertDocAttachmentAtCursor(newDoc, openEditorNow = false)
             }.onFailure { err ->
+                DiagLogger.recordError("DOC-IMPORT-FAIL", "导入文档失败", err)
                 snackbarHostState.showSnackbar(err.message ?: "导入文档失败")
             }
         }
@@ -1041,35 +622,12 @@ fun TextNoteEditor(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                runCatching {
-                    val rawMime = context.contentResolver.getType(uri)?.trim()?.lowercase().orEmpty()
-                    val cleanMime = if (rawMime.startsWith("audio/")) rawMime else "audio/mp4"
-                    val bytes = context.contentResolver.openInputStream(uri)?.use {
-                        readStreamBounded(it, VoiceClient.MAX_AUDIO_UPLOAD_BYTES)
-                    } ?: error("音频文件过大（单段上限 50MB）")
-                    if (bytes.isEmpty()) error("音频文件为空")
-                    val ext = ParcelCodec.mimeToExt(cleanMime).takeIf { it != ".bin" } ?: ".m4a"
-                    val tmpDir = File(context.cacheDir, "shared_media").apply { mkdirs() }
-                    val tmp = File(tmpDir, "probe_${System.nanoTime()}$ext")
-                    val durMs = try {
-                        tmp.writeBytes(bytes)
-                        probeAudioDurationMs(tmp)
-                    } finally {
-                        runCatching { tmp.delete() }
-                    }
-                    val (aid, savedMime) = vault.saveAsset(bytes, cleanMime)
-                    val clipId = "vc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
-                    VoiceClipData(
-                        id = clipId,
-                        title = "语音片段",
-                        segments = listOf(VoiceSegment(assetId = aid, mime = savedMime, durationMs = durMs.coerceAtLeast(1000L), createdAt = utcNowIso())),
-                        durationMs = durMs.coerceAtLeast(1000L),
-                    )
-                }
+                runCatching { importInlineAudioFromUri(context, uri, vault) }
             }
             loaded.onSuccess { newClip ->
                 insertVoiceClipAtCursor(newClip, autoStart = false)
             }.onFailure { err ->
+                DiagLogger.recordError("VOICE-IMPORT-FAIL", "导入音频失败", err)
                 snackbarHostState.showSnackbar(err.message ?: "导入音频失败")
             }
         }
@@ -1088,62 +646,18 @@ fun TextNoteEditor(
         if (ocrBusyId != null) return
         ocrBusyId = busyTag
         scope.launch {
-            val hasPdf = payloads.any { OcrClient.isPdfPayload(it.bytes, it.mime) }
-            val fetchFmt = if (hasPdf) "markdown" else "text"
-            val texts = mutableListOf<String>()
-            var lastError = ""
-            var allLong = payloads.isNotEmpty()
-            withContext(Dispatchers.IO) {
-                for (item in payloads) {
-                    if (!OcrClient.isLongScreenshot(item.bytes)) {
-                        allLong = false
-                    }
-                    val reqFmt = if (fetchFmt == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
-                        "text"
-                    } else {
-                        fetchFmt
-                    }
-                    val res = runCatching {
-                        OcrClient.recognizeBytes(
-                            imageBytes = item.bytes,
-                            mime = item.mime,
-                            config = ocrConfig,
-                            format = reqFmt,
-                        )
-                    }.getOrElse {
-                        OcrRecognizeResult(ok = false, error = it.message ?: "识别失败")
-                    }
-                    if (res.ok && res.text.isNotBlank()) {
-                        texts.add(res.text.trim())
-                    } else if (res.error.isNotBlank()) {
-                        lastError = res.error
-                    }
-                }
-                if (indexToVaultOnSuccess && texts.isNotEmpty()) {
-                    val indexedText = texts.joinToString("\n\n")
-                    runCatching {
-                        vault.updateNoteOcrText(currentMetaNote.id, indexedText, append = true)
-                        for (item in payloads) {
-                            item.assetId?.let { vault.recordNoteOcrAsset(currentMetaNote.id, it) }
-                        }
-                    }
-                }
-            }
+            val (session, errMsg) = recognizeBatchPayloads(
+                payloads = payloads,
+                ocrConfig = ocrConfig,
+                noteId = currentMetaNote.id,
+                vault = vault,
+                indexToVaultOnSuccess = indexToVaultOnSuccess,
+            )
             ocrBusyId = null
-            if (texts.isNotEmpty()) {
-                val joined = texts.joinToString("\n\n")
-                val hasTable = hasPdf && joined.lineSequence().any { isGfmTableSeparator(it) }
-                val uiInitFmt = if (hasTable) "markdown" else "text"
-                ocrSession = OcrSheetSession(
-                    sessionId = System.currentTimeMillis(),
-                    payloads = payloads,
-                    initialFormat = uiInitFmt,
-                    initialTextResult = if (uiInitFmt == "text") joined else null,
-                    initialMarkdownResult = if (fetchFmt == "markdown") joined else null,
-                    allLongImages = allLong,
-                )
+            if (session != null) {
+                ocrSession = session
             } else {
-                snackbarHostState.showSnackbar(lastError.ifBlank { "未识别到文字" })
+                snackbarHostState.showSnackbar(errMsg)
             }
         }
     }
@@ -1184,15 +698,10 @@ fun TextNoteEditor(
                 if (!notifyMessage.isNullOrBlank()) {
                     snackbarHostState.showSnackbar(notifyMessage)
                 }
-
                 if (!item.mime.equals("image/gif", ignoreCase = true) && ocrConfig.autoIndex && ocrConfig.configured) {
                     bgScope.launch(Dispatchers.IO) {
                         runCatching {
-                            val res = OcrClient.enqueueAutoIndex(
-                                imageBytes = bytes,
-                                mime = item.mime,
-                                config = ocrConfig,
-                            )
+                            val res = OcrClient.enqueueAutoIndex(imageBytes = bytes, mime = item.mime, config = ocrConfig)
                             if (res.ok && res.text.isNotBlank()) {
                                 vault.updateNoteOcrText(note.id, res.text.trim(), append = true)
                                 vault.recordNoteOcrAsset(note.id, item.assetId)
@@ -1201,6 +710,7 @@ fun TextNoteEditor(
                     }
                 }
             }.onFailure { err ->
+                DiagLogger.recordError("NOTE-IMG-SAVE", "保存图片资源失败", err)
                 snackbarHostState.showSnackbar(err.message ?: "添加图片失败")
             }
         }
@@ -1212,15 +722,7 @@ fun TextNoteEditor(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val rawMime = context.contentResolver.getType(uri)?.trim()?.lowercase().orEmpty()
-            val pathLc = uri.toString().substringBefore('?').lowercase()
-            val isVideo = rawMime.startsWith("video/") ||
-                pathLc.endsWith(".mp4") ||
-                pathLc.endsWith(".mov") ||
-                pathLc.endsWith(".webm") ||
-                pathLc.endsWith(".m4v") ||
-                pathLc.endsWith(".mkv") ||
-                pathLc.endsWith(".avi")
-            if (isVideo) {
+            if (isVideoDocumentUri(rawMime, uri)) {
                 saveStatus = "正在转换动图…"
                 val gifRes = withContext(Dispatchers.Default) {
                     runCatching { convertVideoUriToGifBytes(context, uri) }
@@ -1253,9 +755,7 @@ fun TextNoteEditor(
 
     fun openCropForAsset(assetId: String) {
         scope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching { vault.getAssetBytes(assetId) }
-            }
+            val loaded = withContext(Dispatchers.IO) { runCatching { vault.getAssetBytes(assetId) } }
             loaded.onSuccess { (bytes, mime) ->
                 cropRequest = PerspectiveCropRequest(
                     requestId = System.currentTimeMillis(),
@@ -1289,7 +789,6 @@ fun TextNoteEditor(
                 uri.toString().substringBefore('?').endsWith(".pdf", ignoreCase = true)
 
             if (isPdf) {
-                // Open PDF via seekable ParcelFileDescriptor (no 15 MiB upfront cap — supports 100+ MB books!)
                 runCatching { PdfPreviewSession.openUri(context, uri) }
                     .onSuccess { session -> activePdfSession = session }
                     .onFailure { err -> snackbarHostState.showSnackbar(err.message ?: "无法打开 PDF") }
@@ -1299,8 +798,7 @@ fun TextNoteEditor(
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
                     val stream = context.contentResolver.openInputStream(uri) ?: error("无法读取文件")
-                    val bytes = stream.use { readStreamBounded(it, OcrClient.MAX_RAW_UPLOAD_BYTES) }
-                        ?: error("文件体积过大")
+                    val bytes = stream.use { readStreamBounded(it, OcrClient.MAX_RAW_UPLOAD_BYTES) } ?: error("文件体积过大")
                     if (bytes.isEmpty()) error("文件为空")
                     OcrSourcePayload(bytes = bytes, mime = crMime.ifBlank { "image/png" }, assetId = null)
                 }
@@ -1354,7 +852,8 @@ fun TextNoteEditor(
             pendingCameraFilePath = file.absolutePath
             pendingCameraIsRectify = rectifyAfterCapture
             takePictureLauncher.launch(uri)
-        }.onFailure {
+        }.onFailure { err ->
+            DiagLogger.recordError("UI-CAMERA-LAUNCH", "无法启动相机", err)
             pendingCameraFilePath = null
             pendingCameraIsRectify = false
             scope.launch { snackbarHostState.showSnackbar("无法启动相机") }
@@ -1417,9 +916,7 @@ fun TextNoteEditor(
                     flushPendingIfDirty()
                     onShare()
                 },
-                onUpdateNoteMeta = { updatedMeta ->
-                    commitSave(base = updatedMeta)
-                },
+                onUpdateNoteMeta = { updatedMeta -> commitSave(base = updatedMeta) },
                 onDeleteNote = onDeleteNote,
                 onFlushPending = {
                     host.flushRegistry.finalizeActiveRecordings()
@@ -1428,320 +925,100 @@ fun TextNoteEditor(
             )
         },
         bottomBar = {
-            Surface(
-                color = colors.bgSurface,
-                border = BorderStroke(1.dp, colors.borderSubtle),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .bottomEditorSafePadding(),
-                ) {
-                    if (editorMode == "edit") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .systemGestureExclusion()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            val canUndo = undoStack.isNotEmpty() || pendingUndoCheckpoint != null
-                            IconButton(
-                                onClick = {
-                                    flushPendingUndoCheckpoint()
-                                    if (undoStack.isNotEmpty()) {
-                                        redoStack.add(
-                                            TextUndoEntry(
-                                                title = title,
-                                                body = serializedMarkdown,
-                                                selection = activeSelection(),
-                                                embeds = embeds,
-                                                diagrams = linkedDiagrams,
-                                                voiceClips = voiceClips,
-                                                docAttachments = docAttachments,
-                                                focusedBlockIndex = activeTextIndex(),
-                                            )
-                                        )
-                                        val prev = undoStack.removeAt(undoStack.lastIndex)
-                                        title = prev.title
-                                        embeds = prev.embeds
-                                        linkedDiagrams = prev.diagrams
-                                        voiceClips = prev.voiceClips
-                                        docAttachments = prev.docAttachments
-                                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.voiceClips, prev.docAttachments, prev.focusedBlockIndex, prev.selection)
-                                        hasDirtyChanges = true
-                                        saveStatus = "未保存"
-                                    }
-                                },
-                                enabled = canUndo,
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.Undo,
-                                    contentDescription = "撤销",
-                                    tint = if (canUndo) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    flushPendingUndoCheckpoint()
-                                    if (redoStack.isNotEmpty()) {
-                                        undoStack.add(
-                                            TextUndoEntry(
-                                                title = title,
-                                                body = serializedMarkdown,
-                                                selection = activeSelection(),
-                                                embeds = embeds,
-                                                diagrams = linkedDiagrams,
-                                                voiceClips = voiceClips,
-                                                docAttachments = docAttachments,
-                                                focusedBlockIndex = activeTextIndex(),
-                                            )
-                                        )
-                                        val next = redoStack.removeAt(redoStack.lastIndex)
-                                        title = next.title
-                                        embeds = next.embeds
-                                        linkedDiagrams = next.diagrams
-                                        voiceClips = next.voiceClips
-                                        docAttachments = next.docAttachments
-                                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.voiceClips, next.docAttachments, next.focusedBlockIndex, next.selection)
-                                        hasDirtyChanges = true
-                                        saveStatus = "未保存"
-                                    }
-                                },
-                                enabled = redoStack.isNotEmpty(),
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.Redo,
-                                    contentDescription = "重做",
-                                    tint = if (redoStack.isNotEmpty()) colors.textPrimary else colors.textMuted.copy(alpha = 0.4f),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            FormatLabelButton("H1") { applyLinePrefix("# ") }
-                            FormatLabelButton("H2") { applyLinePrefix("## ") }
-                            FormatIconButton(Icons.Rounded.FormatBold, "粗体") { wrapSelection("**", "**", "粗体") }
-                            FormatIconButton(Icons.Rounded.FormatItalic, "斜体") { wrapSelection("*", "*", "斜体") }
-                            FormatLabelButton("高亮") { wrapSelection("==", "==", "重点") }
-                            FormatIconButton(Icons.Rounded.CheckBox, "待办") { applyLinePrefix("- [ ] ") }
-                            FormatIconButton(Icons.AutoMirrored.Rounded.FormatListBulleted, "列表") { applyLinePrefix("- ") }
-                            FormatLabelButton("1.") { applyLinePrefix("1. ") }
-                            FormatIconButton(Icons.Rounded.FormatQuote, "引用") { applyLinePrefix("> ") }
-                            FormatIconButton(Icons.Rounded.Code, "代码") { wrapSelection("`", "`", "代码") }
-                            FormatLabelButton("代码块") { wrapSelection("\n```\n", "\n```\n", "代码") }
-                            FormatLabelButton("表格") { showTableDialog = true }
-                            FormatLabelButton("翻译") { showTranslateSheet = true }
-                            FormatIconButton(Icons.Rounded.HorizontalRule, "分割线") { insertBlockAtCursor("---") }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .systemGestureExclusion()
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
-                        ) {
-                            TextButton(onClick = { requestCameraAndCapture() }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CameraAlt,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("拍照", color = colors.textPrimary)
-                            }
-                            TextButton(onClick = { imagePicker.launch(arrayOf("image/*", "video/*")) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AddPhotoAlternate,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("相册", color = colors.textPrimary)
-                            }
-                            Box {
-                                TextButton(onClick = { showDocMenu = true }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Description,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("文档", color = colors.textPrimary)
-                                }
-                                DropdownMenu(
-                                    expanded = showDocMenu,
-                                    onDismissRequest = { showDocMenu = false },
-                                    containerColor = colors.bgSurface,
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("导入文件", color = colors.textPrimary) },
-                                        onClick = {
-                                            showDocMenu = false
-                                            inlineDocPicker.launch(
-                                                arrayOf(
-                                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                                    "application/msword",
-                                                    "application/rtf",
-                                                    "text/rtf",
-                                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                                    "application/vnd.ms-excel",
-                                                    "text/csv",
-                                                    "text/comma-separated-values",
-                                                    "text/tab-separated-values",
-                                                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                                                    "application/vnd.ms-powerpoint",
-                                                    "application/pdf",
-                                                    "text/plain",
-                                                    "text/markdown",
-                                                    "*/*",
-                                                )
-                                            )
-                                        },
-                                    )
-                                    for ((kKey, kLabel) in listOf("doc" to "新建文档", "sheet" to "新建表格", "ppt" to "新建演示")) {
-                                        DropdownMenuItem(
-                                            text = { Text(kLabel, color = colors.textPrimary) },
-                                            onClick = {
-                                                showDocMenu = false
-                                                scope.launch {
-                                                    val created = withContext(Dispatchers.IO) {
-                                                        runCatching {
-                                                            val (bytes, fname, mime) = OfficeCodec.createBlank(kKey)
-                                                            val (aid, savedMime) = vault.saveAsset(bytes, mime)
-                                                            val docId = "doc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
-                                                            DocAttachmentData(
-                                                                id = docId,
-                                                                assetId = aid,
-                                                                fileName = fname,
-                                                                mime = savedMime,
-                                                                docKind = kKey,
-                                                                sizeBytes = bytes.size.toLong(),
-                                                                updatedAt = utcNowIso(),
-                                                            )
-                                                        }
-                                                    }
-                                                    created.onSuccess { d ->
-                                                        insertDocAttachmentAtCursor(d, openEditorNow = true)
-                                                    }.onFailure { err ->
-                                                        snackbarHostState.showSnackbar(err.message ?: "创建失败")
-                                                    }
-                                                }
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                            Box {
-                                TextButton(onClick = { showVoiceMenu = true }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Mic,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("语音", color = colors.textPrimary)
-                                }
-                                DropdownMenu(
-                                    expanded = showVoiceMenu,
-                                    onDismissRequest = { showVoiceMenu = false },
-                                    containerColor = colors.bgSurface,
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("立即录音", color = colors.textPrimary) },
-                                        onClick = {
-                                            showVoiceMenu = false
-                                            val clipId = "vc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
-                                            insertVoiceClipAtCursor(
-                                                VoiceClipData(id = clipId, title = "语音片段"),
-                                                autoStart = true,
-                                            )
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("插入语音笔记", color = colors.textPrimary) },
-                                        onClick = {
-                                            showVoiceMenu = false
-                                            showVoicePickerSheet = true
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("导入音频", color = colors.textPrimary) },
-                                        onClick = {
-                                            showVoiceMenu = false
-                                            inlineAudioPicker.launch("audio/*")
-                                        },
-                                    )
-                                }
-                            }
-                            TextButton(
-                                onClick = {
-                                    if (!ocrConfig.configured) {
-                                        scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-                                    } else {
-                                        showOcrPickerSheet = true
-                                    }
-                                },
-                                enabled = ocrBusyId == null,
-                            ) {
-                                if (ocrBusyId != null) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = colors.accent,
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DocumentScanner,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                Spacer(Modifier.width(4.dp))
-                                Text("识图", color = colors.textPrimary)
-                            }
-                            TextButton(onClick = { showTranslateSheet = true }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Translate,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("翻译", color = colors.textPrimary)
-                            }
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "$visibleCharCount 字",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textMuted,
+            TextEditorBottomBar(
+                isEditMode = editorMode == "edit",
+                canUndo = undoStack.isNotEmpty() || pendingUndoCheckpoint != null,
+                canRedo = redoStack.isNotEmpty(),
+                ocrBusy = ocrBusyId != null,
+                visibleCharCount = visibleCharCount,
+                onUndo = {
+                    flushPendingUndoCheckpoint()
+                    if (undoStack.isNotEmpty()) {
+                        redoStack.add(
+                            TextUndoEntry(
+                                title = title,
+                                body = serializedMarkdown,
+                                selection = activeSelection(),
+                                embeds = embeds,
+                                diagrams = linkedDiagrams,
+                                voiceClips = voiceClips,
+                                docAttachments = docAttachments,
+                                focusedBlockIndex = activeTextIndex(),
                             )
-                            TextButton(onClick = { commitSave() }) {
-                                Text("保存", color = colors.accent, fontWeight = FontWeight.Medium)
-                            }
+                        )
+                        val prev = undoStack.removeAt(undoStack.lastIndex)
+                        title = prev.title
+                        embeds = prev.embeds
+                        linkedDiagrams = prev.diagrams
+                        voiceClips = prev.voiceClips
+                        docAttachments = prev.docAttachments
+                        replaceSegmentsFromMarkdown(prev.body, prev.embeds, prev.voiceClips, prev.docAttachments, prev.focusedBlockIndex, prev.selection)
+                        hasDirtyChanges = true
+                        saveStatus = "未保存"
+                    }
+                },
+                onRedo = {
+                    flushPendingUndoCheckpoint()
+                    if (redoStack.isNotEmpty()) {
+                        undoStack.add(
+                            TextUndoEntry(
+                                title = title,
+                                body = serializedMarkdown,
+                                selection = activeSelection(),
+                                embeds = embeds,
+                                diagrams = linkedDiagrams,
+                                voiceClips = voiceClips,
+                                docAttachments = docAttachments,
+                                focusedBlockIndex = activeTextIndex(),
+                            )
+                        )
+                        val next = redoStack.removeAt(redoStack.lastIndex)
+                        title = next.title
+                        embeds = next.embeds
+                        linkedDiagrams = next.diagrams
+                        voiceClips = next.voiceClips
+                        docAttachments = next.docAttachments
+                        replaceSegmentsFromMarkdown(next.body, next.embeds, next.voiceClips, next.docAttachments, next.focusedBlockIndex, next.selection)
+                        hasDirtyChanges = true
+                        saveStatus = "未保存"
+                    }
+                },
+                onApplyLinePrefix = { applyLinePrefix(it) },
+                onWrapSelection = { l, r, p -> wrapSelection(l, r, p) },
+                onInsertHorizontalRule = { insertBlockAtCursor("---") },
+                onOpenTableDialog = { showTableDialog = true },
+                onOpenTranslateSheet = { showTranslateSheet = true },
+                onCameraCapture = { requestCameraAndCapture() },
+                onPickAlbumMedia = { imagePicker.launch(arrayOf("image/*", "video/*")) },
+                onImportDocFile = { inlineDocPicker.launch(DOC_PICKER_MIME_TYPES) },
+                onCreateBlankDoc = { kKey ->
+                    scope.launch {
+                        val created = withContext(Dispatchers.IO) {
+                            runCatching { createBlankDocAttachment(kKey, vault) }
+                        }
+                        created.onSuccess { d ->
+                            insertDocAttachmentAtCursor(d, openEditorNow = true)
+                        }.onFailure { err ->
+                            DiagLogger.recordError("DOC-CREATE-FAIL", "新建文档失败", err)
+                            snackbarHostState.showSnackbar(err.message ?: "创建失败")
                         }
                     }
-                }
-            }
+                },
+                onStartInlineVoiceRecord = {
+                    val clipId = "vc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                    insertVoiceClipAtCursor(VoiceClipData(id = clipId, title = "语音片段"), autoStart = true)
+                },
+                onOpenVoicePickerSheet = { showVoicePickerSheet = true },
+                onImportInlineAudio = { inlineAudioPicker.launch("audio/*") },
+                onOpenOcrSheet = {
+                    if (!ocrConfig.configured) {
+                        scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
+                    } else {
+                        showOcrPickerSheet = true
+                    }
+                },
+                onSaveClick = { commitSave() },
+            )
         },
     ) { innerPadding ->
         Column(
@@ -1837,70 +1114,25 @@ fun TextNoteEditor(
                             val txtIdx = segIdx + 1
                             val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
                                 ?: TextEmbedItem(seg.assetId, "image/png", "image")
-                            val imgWeight = (seg.widthPercent.coerceIn(20, 65)) / 100f
-                            val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
                             key(seg.uid) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.Top,
-                                ) {
-                                    @Composable
-                                    fun WrappedImgBox(mod: Modifier) {
-                                        Column(modifier = mod) {
-                                            EditorInlineImageCard(
-                                                assetId = seg.assetId,
-                                                vault = vault,
-                                                ocrBusy = ocrBusyId == seg.assetId,
-                                                widthPercent = seg.widthPercent,
-                                                wrapMode = seg.wrapMode,
-                                                fillContainerWidth = true,
-                                                canMoveUp = imgIdx > 0,
-                                                canMoveDown = txtIdx < editSegments.lastIndex || nextWrappedText.field.text.isNotEmpty(),
-                                                onPreview = { previewImageItem = item },
-                                                onOcr = { runOcrForAssets(listOf(seg.assetId)) },
-                                                onRectify = { openCropForAsset(seg.assetId) },
-                                                onRemove = { removeImageSegmentAt(imgIdx) },
-                                                onResizeChange = { w -> updateImageSegmentLayout(imgIdx, nextWidth = w) },
-                                                onWrapChange = { wr -> updateImageSegmentLayout(imgIdx, nextWrap = wr) },
-                                                onMoveUp = { moveImageSegment(imgIdx, -1) },
-                                                onMoveDown = { moveImageSegment(imgIdx, 1) },
-                                            )
-                                        }
-                                    }
-
-                                    @Composable
-                                    fun WrappedTxtBox(mod: Modifier) {
-                                        BasicTextField(
-                                            value = nextWrappedText.field,
-                                            onValueChange = { nextVal -> updateSegmentText(txtIdx, nextVal) },
-                                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                                color = colors.textPrimary,
-                                                lineHeight = 24.sp,
-                                            ),
-                                            cursorBrush = SolidColor(colors.accent),
-                                            decorationBox = { inner ->
-                                                if (nextWrappedText.field.text.isEmpty()) {
-                                                    Text("输入环绕文字…", style = MaterialTheme.typography.bodyLarge, color = colors.textMuted)
-                                                }
-                                                inner()
-                                            },
-                                            modifier = mod
-                                                .heightIn(min = 120.dp)
-                                                .onFocusChanged { fs ->
-                                                    if (fs.isFocused) focusedSegUid = nextWrappedText.uid
-                                                },
-                                        )
-                                    }
-
-                                    if (seg.wrapMode == "left") {
-                                        WrappedImgBox(Modifier.weight(imgWeight))
-                                        WrappedTxtBox(Modifier.weight(txtWeight))
-                                    } else {
-                                        WrappedTxtBox(Modifier.weight(txtWeight))
-                                        WrappedImgBox(Modifier.weight(imgWeight))
-                                    }
-                                }
+                                WrappedImageAndTextSegmentRow(
+                                    imgSeg = seg,
+                                    wrappedTextSeg = nextWrappedText,
+                                    vault = vault,
+                                    ocrBusy = ocrBusyId == seg.assetId,
+                                    canMoveUp = imgIdx > 0,
+                                    canMoveDown = txtIdx < editSegments.lastIndex || nextWrappedText.field.text.isNotEmpty(),
+                                    onPreview = { previewImageItem = item },
+                                    onOcr = { runOcrForAssets(listOf(seg.assetId)) },
+                                    onRectify = { openCropForAsset(seg.assetId) },
+                                    onRemove = { removeImageSegmentAt(imgIdx) },
+                                    onResizeChange = { w -> updateImageSegmentLayout(imgIdx, nextWidth = w) },
+                                    onWrapChange = { wr -> updateImageSegmentLayout(imgIdx, nextWrap = wr) },
+                                    onMoveUp = { moveImageSegment(imgIdx, -1) },
+                                    onMoveDown = { moveImageSegment(imgIdx, 1) },
+                                    onTextChange = { nextVal -> updateSegmentText(txtIdx, nextVal) },
+                                    onTextFocused = { focusedSegUid = nextWrappedText.uid },
+                                )
                             }
                             segIdx += 2
                             continue
@@ -2017,6 +1249,7 @@ fun TextNoteEditor(
                                             }
                                         },
                                         onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                        onVoiceConfigUpdated = onVoiceConfigUpdated,
                                     )
                                 }
                                 is EditableNoteSegment.Doc -> {
@@ -2048,21 +1281,14 @@ fun TextNoteEditor(
                         segIdx++
                     }
                 } else {
-                    val inlineReferencedIds = remember(serializedMarkdown) {
-                        MD_INLINE_IMAGE_REGEX.findAll(serializedMarkdown).map { it.groupValues[2].lowercase() }.toSet()
-                    }
-                    val unreferencedEmbeds = remember(embeds, inlineReferencedIds) {
-                        embeds.filterNot { it.assetId.lowercase() in inlineReferencedIds }
-                    }
-
-                    MarkdownPreviewView(
-                        markdown = serializedMarkdown,
+                    TextLockedPreviewSection(
+                        serializedMarkdown = serializedMarkdown,
+                        embeds = embeds,
+                        hasLinkedDiagrams = linkedDiagrams.isNotEmpty(),
                         vault = vault,
-                        onPreviewAsset = { assetId ->
-                            val target = embeds.firstOrNull { it.assetId == assetId }
-                                ?: TextEmbedItem(assetId, "image/png", "image")
-                            previewImageItem = target
-                        },
+                        voiceClips = voiceClips,
+                        docAttachments = docAttachments,
+                        onPreviewAssetItem = { previewImageItem = it },
                         onToggleTodoLine = { lineIdx ->
                             val lines = serializedMarkdown.split('\n').toMutableList()
                             if (lineIdx in lines.indices) {
@@ -2082,8 +1308,6 @@ fun TextNoteEditor(
                                 }
                             }
                         },
-                        voiceClips = voiceClips,
-                        docAttachments = docAttachments,
                         onUpdateDoc = { updated ->
                             notifyUserActivity()
                             pushUndo()
@@ -2092,27 +1316,7 @@ fun TextNoteEditor(
                             bodyRevision++
                             commitSave(newDocAttachments = nextDocs)
                         },
-                        modifier = Modifier.fillMaxWidth(),
                     )
-
-                    if (unreferencedEmbeds.isNotEmpty()) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp, bottom = if (linkedDiagrams.isEmpty()) 32.dp else 8.dp),
-                        ) {
-                            for (item in unreferencedEmbeds) {
-                                InlineAssetImageBlock(
-                                    assetId = item.assetId,
-                                    vault = vault,
-                                    onClick = { previewImageItem = item },
-                                )
-                            }
-                        }
-                    } else if (linkedDiagrams.isEmpty()) {
-                        Spacer(Modifier.height(32.dp))
-                    }
                 }
 
                 if (linkedDiagrams.isNotEmpty()) {
@@ -2140,364 +1344,104 @@ fun TextNoteEditor(
         }
     }
 
-    if (showOcrPickerSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showOcrPickerSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = colors.bgSurface,
-            shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
-        ) {
-            SyncDialogWindowSecureFlag()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("识图", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-                    if (embeds.isNotEmpty()) {
-                        Button(
-                            onClick = {
-                                showOcrPickerSheet = false
-                                runOcrForAssets(embeds.map { it.assetId })
-                            },
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = colors.onAccent,
-                            ),
-                        ) {
-                            Text(if (embeds.size == 1) "识图当前图片" else "全部识图 (${embeds.size})")
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            showOcrPickerSheet = false
-                            requestCameraAndCapture(rectifyAfterCapture = true)
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("拍照矫正", color = colors.textPrimary)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            showOcrPickerSheet = false
-                            ocrFilePicker.launch(arrayOf("image/*", "application/pdf"))
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("选择文件", color = colors.textPrimary)
-                    }
-                }
-                if (embeds.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        for ((index, item) in embeds.withIndex()) {
-                            EmbedPickerThumb(
-                                index = index + 1,
-                                assetId = item.assetId,
-                                vault = vault,
-                                onClick = {
-                                    showOcrPickerSheet = false
-                                    runOcrForAssets(listOf(item.assetId))
-                                },
-                                onRectify = {
-                                    showOcrPickerSheet = false
-                                    openCropForAsset(item.assetId)
-                                },
-                            )
-                        }
+    TextEditorActionSheets(
+        showOcrPickerSheet = showOcrPickerSheet,
+        ocrSession = ocrSession,
+        showTableDialog = showTableDialog,
+        showVoicePickerSheet = showVoicePickerSheet,
+        showTranslateSheet = showTranslateSheet,
+        embeds = embeds,
+        editSegments = editSegments,
+        activeTextIdx = activeTextIndex(),
+        noteId = currentMetaNote.id,
+        ocrConfig = ocrConfig,
+        voiceConfig = voiceConfig,
+        vault = vault,
+        bgScope = bgScope,
+        onDismissOcrPicker = { showOcrPickerSheet = false },
+        onOcrAssets = { runOcrForAssets(it) },
+        onCaptureRectify = { requestCameraAndCapture(rectifyAfterCapture = true) },
+        onPickExternalOcrFile = { ocrFilePicker.launch(arrayOf("image/*", "application/pdf")) },
+        onRectifyAsset = { openCropForAsset(it) },
+        onDismissOcrSession = { ocrSession = null },
+        onOpenCropFromOcr = { srcPayload ->
+            cropRequest = PerspectiveCropRequest(
+                requestId = System.currentTimeMillis(),
+                rawBytes = srcPayload.bytes,
+                mime = srcPayload.mime,
+                assetId = srcPayload.assetId,
+                isCameraCapture = false,
+            )
+        },
+        onInsertOcrText = { textToInsert, assetIds ->
+            val nid = currentMetaNote.id
+            bgScope.launch(Dispatchers.IO) {
+                runCatching {
+                    vault.updateNoteOcrText(nid, textToInsert, append = true)
+                    for (id in assetIds) {
+                        vault.recordNoteOcrAsset(nid, id)
                     }
                 }
             }
-        }
-    }
-
-    ocrSession?.let { activeSession ->
-        OcrDualModeResultSheet(
-            session = activeSession,
-            ocrConfig = ocrConfig,
-            voiceConfig = voiceConfig,
-            primaryActionLabel = "插入正文",
-            onDismiss = { ocrSession = null },
-            onCopy = { copied ->
-                clipboard.setText(AnnotatedString(copied))
-                ocrSession = null
-                scope.launch { snackbarHostState.showSnackbar("已复制") }
-            },
-            onSaveIndexOnly = { textToSave, assetIds ->
-                ocrSession = null
-                if (textToSave.isNotEmpty()) {
-                    val nid = currentMetaNote.id
-                    bgScope.launch {
-                        withContext(Dispatchers.IO) {
-                            runCatching {
-                                vault.updateNoteOcrText(nid, textToSave, append = true)
-                                for (id in assetIds) {
-                                    vault.recordNoteOcrAsset(nid, id)
-                                }
-                            }
-                        }
-                        runCatching { snackbarHostState.showSnackbar("已存入检索索引") }
-                    }
+            val idx = activeTextIndex()
+            val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text
+            pushUndo(title, serializedMarkdown, embeds)
+            if (seg != null) {
+                val curText = seg.field.text
+                val appended = if (curText.isBlank()) textToInsert else "$curText\n\n$textToInsert"
+                val nextSegs = editSegments.toMutableList().also {
+                    it[idx] = seg.copy(field = TextFieldValue(appended, TextRange(appended.length)))
                 }
-            },
-            onRectifySingleImage = { srcPayload ->
-                ocrSession = null
-                cropRequest = PerspectiveCropRequest(
-                    requestId = System.currentTimeMillis(),
-                    rawBytes = srcPayload.bytes,
-                    mime = srcPayload.mime,
-                    assetId = srcPayload.assetId,
-                    isCameraCapture = false,
-                )
-            },
-            onPrimaryAction = { textToInsert, assetIds ->
-                ocrSession = null
-                if (textToInsert.isNotEmpty()) {
-                    val nid = currentMetaNote.id
-                    bgScope.launch(Dispatchers.IO) {
-                        runCatching {
-                            vault.updateNoteOcrText(nid, textToInsert, append = true)
-                            for (id in assetIds) {
-                                vault.recordNoteOcrAsset(nid, id)
-                            }
-                        }
-                    }
-                    val idx = activeTextIndex()
-                    val seg = editSegments.getOrNull(idx) as? EditableNoteSegment.Text
-                    pushUndo(title, serializedMarkdown, embeds)
-                    if (seg != null) {
-                        val curText = seg.field.text
-                        val appended = if (curText.isBlank()) textToInsert else "$curText\n\n$textToInsert"
-                        val nextSegs = editSegments.toMutableList().also {
-                            it[idx] = seg.copy(field = TextFieldValue(appended, TextRange(appended.length)))
-                        }
-                        editSegments = nextSegs
-                        bodyRevision++
-                        val nextBody = serializeNoteBodyBlocks(segmentsToBlocks(nextSegs))
-                        commitSave(newBody = nextBody)
-                    } else {
-                        val nextBody = if (serializedMarkdown.isBlank()) textToInsert else "$serializedMarkdown\n\n$textToInsert"
-                        replaceSegmentsFromMarkdown(nextBody, embeds)
-                        commitSave(newBody = nextBody)
-                    }
-                    scope.launch { snackbarHostState.showSnackbar("已插入正文") }
-                }
-            },
-        )
-    }
-
-    if (showTableDialog) {
-        InteractiveTableEditorDialog(
-            onDismiss = { showTableDialog = false },
-            onConfirm = { tableMd ->
-                showTableDialog = false
-                insertBlockAtCursor(tableMd)
-            },
-        )
-    }
-
-    if (showVoicePickerSheet) {
-        VoiceNotePickerSheet(
-            vault = vault,
-            onDismiss = { showVoicePickerSheet = false },
-            onPickVoiceClip = { pickedClip ->
-                showVoicePickerSheet = false
-                insertVoiceClipAtCursor(pickedClip, autoStart = false)
-            },
-        )
-    }
-
-    if (showTranslateSheet) {
-        val activeIdx = activeTextIndex()
-        val activeSeg = editSegments.getOrNull(activeIdx) as? EditableNoteSegment.Text
-        val selMin = activeSeg?.let { it.field.selection.min.coerceIn(0, it.field.text.length) } ?: 0
-        val selMax = activeSeg?.let { it.field.selection.max.coerceIn(0, it.field.text.length) } ?: 0
-        val hasTextSelection = activeSeg != null && selMax > selMin
-        val initialTranslateSrc = if (hasTextSelection && activeSeg != null) {
-            activeSeg.field.text.substring(selMin, selMax)
-        } else {
-            editSegments.filterIsInstance<EditableNoteSegment.Text>().joinToString("\n") { it.field.text }.trim()
-        }
-        TranslateTextSheet(
-            initialText = initialTranslateSrc,
-            voiceConfig = voiceConfig,
-            primaryActionLabel = "插入下方",
-            secondaryActionLabel = if (hasTextSelection) "替换选中" else null,
-            onDismiss = { showTranslateSheet = false },
-            onPrimaryAction = { translated ->
-                showTranslateSheet = false
-                if (translated.isNotBlank()) {
-                    insertBlockAtCursor(translated)
-                }
-            },
-            onSecondaryAction = if (hasTextSelection && activeSeg != null) {
-                { translated ->
-                    showTranslateSheet = false
-                    if (translated.isNotBlank()) {
-                        val txt = activeSeg.field.text
-                        val replaced = txt.substring(0, selMin) + translated + txt.substring(selMax)
-                        updateSegmentText(
-                            activeIdx,
-                            TextFieldValue(replaced, TextRange(selMin, selMin + translated.length)),
-                            discreteAction = true,
-                        )
-                    }
-                }
+                editSegments = nextSegs
+                bodyRevision++
+                commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(nextSegs)))
             } else {
-                null
-            },
-        )
-    }
+                val nextBody = if (serializedMarkdown.isBlank()) textToInsert else "$serializedMarkdown\n\n$textToInsert"
+                replaceSegmentsFromMarkdown(nextBody, embeds)
+                commitSave(newBody = nextBody)
+            }
+            scope.launch { snackbarHostState.showSnackbar("已插入正文") }
+        },
+        onDismissTableDialog = { showTableDialog = false },
+        onInsertTableMarkdown = { insertBlockAtCursor(it) },
+        onDismissVoicePicker = { showVoicePickerSheet = false },
+        onPickVoiceClip = { insertVoiceClipAtCursor(it, autoStart = false) },
+        onDismissTranslateSheet = { showTranslateSheet = false },
+        onInsertTranslatedBelow = { insertBlockAtCursor(it) },
+        onReplaceSelectedWithTranslation = { idx, fieldVal ->
+            updateSegmentText(idx, fieldVal, discreteAction = true)
+        },
+        onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+    )
 
-    previewImageItem?.let { item ->
-        FullscreenImagePreviewDialog(
-            item = item,
-            vault = vault,
-            onDismiss = { previewImageItem = null },
-            onRectify = { rawBytes, rawMime ->
-                previewImageItem = null
-                cropRequest = PerspectiveCropRequest(
-                    requestId = System.currentTimeMillis(),
-                    rawBytes = rawBytes,
-                    mime = rawMime,
-                    assetId = item.assetId,
-                    isCameraCapture = false,
-                )
-            },
-            onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-        )
-    }
-
-    cropRequest?.let { req ->
-        PerspectiveCropDialog(
-            request = req,
-            onDismiss = { cropRequest = null },
-            onConfirm = { rectifiedBytes, toggleChecked ->
-                cropRequest = null
-                scope.launch {
-                    if (req.isCameraCapture) {
-                        if (toggleChecked) {
-                            val saved = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val (aid, resolvedMime) = vault.saveAsset(rectifiedBytes, "image/jpeg")
-                                    vault.recordNoteOcrAsset(currentMetaNote.id, aid)
-                                    TextEmbedItem(assetId = aid, mime = resolvedMime, name = "image")
-                                }
-                            }
-                            saved.onSuccess { newItem ->
-                                insertImageSegmentAtCursor(newItem)
-                                runOcrPayloads(
-                                    busyTag = newItem.assetId,
-                                    payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = newItem.mime, assetId = newItem.assetId)),
-                                    indexToVaultOnSuccess = true,
-                                )
-                            }.onFailure { err ->
-                                snackbarHostState.showSnackbar(err.message ?: "保存图片失败")
-                            }
-                        } else {
-                            runOcrPayloads(
-                                busyTag = "_camera_rectified_",
-                                payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = "image/jpeg", assetId = null)),
-                            )
-                        }
-                    } else if (req.assetId != null) {
-                        if (toggleChecked) {
-                            // Ensure any pending body edits are persisted before replacing the asset in Vault
-                            flushPendingIfDirty()
-                            val replaceRes = runCatching {
-                                if (onReplaceNoteAsset != null) {
-                                    onReplaceNoteAsset(req.assetId, rectifiedBytes, "image/jpeg")
-                                } else {
-                                    withContext(Dispatchers.IO) {
-                                        vault.replaceNoteAsset(
-                                            noteId = currentMetaNote.id,
-                                            oldAssetId = req.assetId,
-                                            newBytes = rectifiedBytes,
-                                            mime = "image/jpeg",
-                                            markOcrIndexed = true,
-                                        )
-                                    }
-                                }
-                            }
-                            replaceRes.onSuccess { replaced ->
-                                pushUndo(title, serializedMarkdown, embeds)
-                                val nextMd = stripLegacyDiagramFooterMarkdown(
-                                    replaced.note.content["markdown"]?.jsonPrimitive?.contentOrNull
-                                        ?: serializedMarkdown.replace("asset://${req.assetId}", "asset://${replaced.newAssetId}")
-                                )
-                                val nextEmbeds = parseAllEmbeds(replaced.note.content, nextMd)
-                                val nextDiagrams = parseLinkedDiagramEmbeds(replaced.note.content)
-                                currentMetaNote = replaced.note
-                                embeds = nextEmbeds
-                                linkedDiagrams = nextDiagrams
-                                replaceSegmentsFromMarkdown(nextMd, nextEmbeds)
-                                hasDirtyChanges = false
-                                saveStatus = "已保存"
-                                runOcrPayloads(
-                                    busyTag = replaced.newAssetId,
-                                    payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = replaced.mime, assetId = replaced.newAssetId)),
-                                    indexToVaultOnSuccess = true,
-                                )
-                            }.onFailure { err ->
-                                snackbarHostState.showSnackbar(err.message ?: "替换原图失败")
-                            }
-                        } else {
-                            // Default OFF: OCR-only rectification without mutating note asset
-                            runOcrPayloads(
-                                busyTag = req.assetId,
-                                payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = "image/jpeg", assetId = req.assetId)),
-                            )
-                        }
-                    } else {
-                        runOcrPayloads(
-                            busyTag = "_external_rectified_",
-                            payloads = listOf(OcrSourcePayload(bytes = rectifiedBytes, mime = "image/jpeg", assetId = null)),
-                        )
-                    }
-                }
-            },
-        )
-    }
-
-    activePdfSession?.let { pdfSess ->
-        PdfZoneOcrDialog(
-            pdfSession = pdfSess,
-            ocrConfig = ocrConfig,
-            onDismiss = { activePdfSession = null },
-            onCompleted = { multiRes, zonesCfg ->
-                activePdfSession = null
-                val defaultText = if (zonesCfg.activeZoneCount >= 2) multiRes.merged.text else multiRes.main.text.ifBlank { multiRes.merged.text }
-                val defaultMd = if (zonesCfg.activeZoneCount >= 2) multiRes.merged.markdown else multiRes.main.markdown.ifBlank { multiRes.merged.markdown }
-                val hasTable = zonesCfg.main != null && multiRes.main.markdown.lineSequence().any { isGfmTableSeparator(it) }
-                ocrSession = OcrSheetSession(
-                    sessionId = System.currentTimeMillis(),
-                    payloads = emptyList(),
-                    initialFormat = if (hasTable) "markdown" else "text",
-                    initialTextResult = defaultText,
-                    initialMarkdownResult = defaultMd,
-                    multiZones = multiRes,
-                    zonesConfig = zonesCfg,
-                )
-            },
-        )
-    }
+    TextEditorImageCropAndPdfOverlays(
+        previewImageItem = previewImageItem,
+        cropRequest = cropRequest,
+        activePdfSession = activePdfSession,
+        noteId = currentMetaNote.id,
+        serializedMarkdown = serializedMarkdown,
+        ocrConfig = ocrConfig,
+        vault = vault,
+        onDismissPreview = { previewImageItem = null },
+        onOpenCropRequest = { cropRequest = it },
+        onDismissCrop = { cropRequest = null },
+        onDismissPdf = { activePdfSession = null },
+        onFlushBeforeAssetReplace = { flushPendingIfDirty() },
+        onReplaceNoteAsset = onReplaceNoteAsset,
+        onInsertImageItem = { insertImageSegmentAtCursor(it) },
+        onAssetReplacedInNote = { replaced, nextMd, nextEmbeds, nextDiagrams ->
+            pushUndo(title, serializedMarkdown, embeds)
+            currentMetaNote = replaced.note
+            embeds = nextEmbeds
+            linkedDiagrams = nextDiagrams
+            replaceSegmentsFromMarkdown(nextMd, nextEmbeds)
+            hasDirtyChanges = false
+            saveStatus = "已保存"
+        },
+        onRunOcrPayloads = { busyTag, payloads, idxToVault ->
+            runOcrPayloads(busyTag = busyTag, payloads = payloads, indexToVaultOnSuccess = idxToVault)
+        },
+        onPdfZonesCompleted = { ocrSession = it },
+        onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+    )
 }
