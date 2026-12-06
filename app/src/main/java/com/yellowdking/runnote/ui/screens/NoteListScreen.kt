@@ -89,6 +89,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -116,6 +117,7 @@ fun NoteListScreen(
     searchResults: List<SearchResult>?,
     notebooks: List<Notebook>,
     searchQuery: String,
+    searchScope: String = "all",
     selectedType: String?,
     selectedNotebookId: String?,
     selectedTag: String? = null,
@@ -127,6 +129,7 @@ fun NoteListScreen(
     openingNote: Boolean = false,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onSearchQueryChange: (String) -> Unit,
+    onSelectSearchScope: (String) -> Unit = {},
     onSelectType: (String?) -> Unit,
     onSelectNotebook: (String?) -> Unit,
     onSelectTag: (String?) -> Unit = {},
@@ -156,6 +159,7 @@ fun NoteListScreen(
     var showCreateSheet by remember { mutableStateOf(false) }
     var showNotebookManage by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var searchBarFocused by remember { mutableStateOf(false) }
     var actionNote by remember { mutableStateOf<NoteSummary?>(null) }
     var pendingPurgeNote by remember { mutableStateOf<NoteSummary?>(null) }
     var showEmptyTrashConfirm by remember { mutableStateOf(false) }
@@ -418,7 +422,7 @@ fun NoteListScreen(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
                 placeholder = {
-                    Text("搜索笔记、标签或识图文字", color = colors.textMuted)
+                    Text("搜索笔记", color = colors.textMuted)
                 },
                 leadingIcon = {
                     Icon(
@@ -429,7 +433,12 @@ fun NoteListScreen(
                 },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { onSearchQueryChange("") }) {
+                        IconButton(
+                            onClick = {
+                                onSearchQueryChange("")
+                                onSelectSearchScope("all")
+                            }
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "清除",
@@ -451,8 +460,48 @@ fun NoteListScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onFocusChanged { searchBarFocused = it.isFocused }
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
+
+            if ((searchBarFocused || searchQuery.isNotBlank() || searchScope != "all") && !trashedOnly) {
+                val scopeOptions = listOf(
+                    "all" to "全部",
+                    "text" to "图文",
+                    "voice" to "语音",
+                    "attachment" to "附件",
+                    "ocr" to "图片",
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    scopeOptions.forEach { (scopeKey, scopeLabel) ->
+                        val selected = searchScope == scopeKey
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectSearchScope(scopeKey) },
+                            label = { Text(scopeLabel) },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.bgInset,
+                                labelColor = colors.textSecondary,
+                                selectedContainerColor = colors.accentSoft,
+                                selectedLabelColor = colors.accent,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = colors.borderSubtle,
+                                selectedBorderColor = colors.accent.copy(alpha = 0.4f),
+                            ),
+                        )
+                    }
+                }
+            }
 
             // Type filter pills
             val typeOptions: List<Pair<String?, String>> = listOf(
@@ -1169,13 +1218,19 @@ private fun NoteCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     NoteTypeBadge(summary.type)
-                    if (matchSource == "ocr") {
+                    val matchBadgeText = when (matchSource) {
+                        "attachment" -> "附件"
+                        "ocr" -> "图片"
+                        "voice" -> "语音"
+                        else -> null
+                    }
+                    if (matchBadgeText != null) {
                         Surface(
                             shape = RoundedCornerShape(RunNoteRadii.pill),
                             color = colors.info.copy(alpha = 0.14f),
                         ) {
                             Text(
-                                text = "识图",
+                                text = matchBadgeText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.info,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
