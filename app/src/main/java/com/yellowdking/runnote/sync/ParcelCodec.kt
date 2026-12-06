@@ -55,6 +55,9 @@ data class NoteParcelInlineMeta(
     val updatedAt: String = "",
     val assetCount: Int = 0,
     val assets: List<ParcelAssetMeta> = emptyList(),
+    val allAssetIds: List<String> = emptyList(),
+    val reusedAssetIds: List<String> = emptyList(),
+    val incremental: Boolean = false,
     val ocrText: String = "",
     val ocrAssetIds: List<String> = emptyList(),
 )
@@ -250,11 +253,30 @@ object ParcelCodec {
     private const val EAGER_INLINE_BLOB_CAP_BYTES = 256 * 1024
 
     fun encodeNoteParcel(
+        vault: VaultManager,
+        noteId: String,
+        originDeviceId: String = "",
+        knownAssetIds: Set<String> = emptySet(),
+    ): EncodedNoteParcel {
+        val note = vault.getNote(noteId)
+        val ocrText = runCatching { vault.getNoteOcrText(noteId) }.getOrDefault("")
+        return encodeNoteParcel(
+            note = note,
+            ocrText = ocrText,
+            originDeviceId = originDeviceId,
+            assetMetaProbe = { aid -> vault.resolveExistingAssetMime(aid, note) },
+            assetLoader = { aid -> runCatching { vault.getAssetBytes(aid) }.getOrNull() },
+            knownAssetIds = knownAssetIds,
+        )
+    }
+
+    fun encodeNoteParcel(
         note: Note,
         ocrText: String = "",
         originDeviceId: String = "",
         assetMetaProbe: ((String) -> String?)? = null,
         assetLoader: (String) -> Pair<ByteArray, String>? = { null },
+        knownAssetIds: Set<String> = emptySet(),
     ): EncodedNoteParcel {
         val exportNote = normalizeNoteForExport(note)
         val noteJsonBytes = RunNoteJson.encodeToString(exportNote).toByteArray(StandardCharsets.UTF_8)
@@ -269,9 +291,23 @@ object ParcelCodec {
             )
         )
 
+        val normalizedKnown = if (knownAssetIds.isEmpty()) {
+            emptySet()
+        } else {
+            knownAssetIds.map { it.trim().lowercase() }.filter { ASSET_ID_RE.matches(it) }.toSet()
+        }
+
         val assetMetas = ArrayList<ParcelAssetMeta>()
+        val allValidAssetIds = ArrayList<String>()
+        val reusedList = ArrayList<String>()
         val assetIds = collectNoteAssetIds(exportNote)
-        for ((idx, aid) in assetIds.withIndex()) {
+        var blobIdx = 0
+        for (aid in assetIds) {
+            if (aid in normalizedKnown) {
+                allValidAssetIds.add(aid)
+                reusedList.add(aid)
+                continue
+            }
             val probedMime = assetMetaProbe?.let { probe -> runCatching { probe(aid) }.getOrNull() }
             val resolvedMime: String
             var smallInlineBytes: ByteArray? = null
@@ -284,8 +320,10 @@ object ParcelCodec {
                     smallInlineBytes = loaded.first
                 }
             }
+            allValidAssetIds.add(aid)
             val ext = mimeToExt(resolvedMime)
-            val fname = "asset_${idx}_${aid.take(12)}$ext"
+            val fname = "asset_${blobIdx}_${aid.take(12)}$ext"
+            blobIdx++
             val capturedBytes = smallInlineBytes
             blobs.add(
                 BlobInput(
@@ -330,6 +368,9 @@ object ParcelCodec {
             updatedAt = note.updatedAt,
             assetCount = assetMetas.size,
             assets = assetMetas,
+            allAssetIds = allValidAssetIds,
+            reusedAssetIds = reusedList,
+            incremental = reusedList.isNotEmpty(),
             ocrText = ocrText.take(4000),
             ocrAssetIds = note.syncMeta.ocrAssetIds,
         )
@@ -471,6 +512,18 @@ object ParcelCodec {
         )
     }
 
+    fun importNoteParcel(
+        vault: VaultManager,
+        received: ReceivedParcel,
+        deleteTempFiles: Boolean = false,
+        rootTempDir: File? = null,
+    ): IncomingMergeResult? = importReceivedParcel(
+        vault = vault,
+        received = received,
+        deleteTempFiles = deleteTempFiles,
+        rootTempDir = rootTempDir,
+    )
+
     fun importReceivedParcel(
         vault: VaultManager,
         received: ReceivedParcel,
@@ -525,6 +578,16 @@ object ParcelCodec {
                 baseNote
             }
 
+            val candidateAssetIds = if (inlineMeta.allAssetIds.isNotEmpty()) {
+                inlineMeta.allAssetIds + inlineMeta.reusedAssetIds + collectNoteAssetIds(normalizedNote)
+            } else {
+                collectNoteAssetIds(normalizedNote) + inlineMeta.reusedAssetIds
+            }
+            val presentAssetIds = candidateAssetIds
+                .map { it.trim().lowercase() }
+                .filter { ASSET_ID_RE.matches(it) && vault.hasAsset(it) }
+                .distinct()
+
             val sender = received.manifest.sender
             val senderId = sender.deviceId.ifBlank { inlineMeta.originDeviceId }.trim()
             val senderLabel = sender.label.ifBlank { "已配对设备" }.trim()
@@ -540,6 +603,7 @@ object ParcelCodec {
                 incomingBaseHash = inlineMeta.baseHash,
                 incomingOcrText = inlineMeta.ocrText,
                 incomingOcrAssetIds = inlineMeta.ocrAssetIds,
+                incomingSyncedAssetIds = presentAssetIds,
             )
         } finally {
             if (deleteTempFiles) {
