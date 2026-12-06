@@ -85,10 +85,14 @@ import com.yellowdking.runnote.data.TopologyLink
 import com.yellowdking.runnote.data.TopologyNode
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.htmlToMarkdown
+import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
+import com.yellowdking.runnote.data.parseTextDocAttachments
 import com.yellowdking.runnote.data.parseTextVoiceClips
+import com.yellowdking.runnote.data.sanitizeTextNoteContent
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import com.yellowdking.runnote.ui.theme.parseHexColor
 import kotlin.math.abs
 import kotlin.math.max
@@ -127,6 +131,7 @@ internal fun HistoryPreviewModal(
             decorFitsSystemWindows = false,
         ),
     ) {
+        ConfigureEdgeToEdgeDialogWindow()
         BackHandler(onBack = onBack)
 
         Column(
@@ -252,7 +257,10 @@ internal fun HistoryPreviewModal(
             AlertDialog(
                 onDismissRequest = { showRestoreConfirm = false },
                 containerColor = colors.bgSurface,
-                title = { Text("恢复此版本？", color = colors.textPrimary) },
+                title = {
+                    SyncDialogWindowSecureFlag()
+                    Text("恢复此版本？", color = colors.textPrimary)
+                },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -286,22 +294,34 @@ internal fun HistoryTextPreviewPane(
     val colors = RunNoteTheme.colors
     var previewAssetId by remember(note.id) { mutableStateOf<String?>(null) }
 
-    val resolvedMarkdown = remember(note.content) {
-        val md = note.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val sanitizedContent = remember(note.content) {
+        sanitizeTextNoteContent(note.content)
+    }
+
+    val resolvedMarkdown = remember(sanitizedContent) {
+        val md = sanitizedContent["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
         if (md.isNotBlank()) {
             md
         } else {
-            val html = note.content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val html = sanitizedContent["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
             htmlToMarkdown(html)
         }
     }
 
-    val allEmbeds = remember(note.content, resolvedMarkdown) {
-        parseAllEmbeds(note.content, resolvedMarkdown)
+    val allEmbeds = remember(sanitizedContent, resolvedMarkdown) {
+        parseAllEmbeds(sanitizedContent, resolvedMarkdown)
     }
 
-    val voiceClips = remember(note.content) {
-        parseTextVoiceClips(note.content)
+    val voiceClips = remember(sanitizedContent) {
+        parseTextVoiceClips(sanitizedContent)
+    }
+
+    val docAttachments = remember(sanitizedContent) {
+        parseTextDocAttachments(sanitizedContent)
+    }
+
+    val linkedDiagrams = remember(sanitizedContent) {
+        parseLinkedDiagramEmbeds(sanitizedContent)
     }
 
     val extraEmbeds = remember(allEmbeds, resolvedMarkdown) {
@@ -334,6 +354,7 @@ internal fun HistoryTextPreviewPane(
                 onToggleTodoLine = {},
                 readOnly = true,
                 voiceClips = voiceClips,
+                docAttachments = docAttachments,
             )
 
             extraEmbeds.forEach { embed ->
@@ -341,6 +362,16 @@ internal fun HistoryTextPreviewPane(
                     assetId = embed.assetId,
                     vault = vault,
                     onClick = { previewAssetId = embed.assetId },
+                )
+            }
+
+            if (linkedDiagrams.isNotEmpty()) {
+                LinkedDiagramsSection(
+                    diagrams = linkedDiagrams,
+                    vault = vault,
+                    editable = false,
+                    onOpenDiagram = {},
+                    onRemoveDiagram = {},
                 )
             }
         }
