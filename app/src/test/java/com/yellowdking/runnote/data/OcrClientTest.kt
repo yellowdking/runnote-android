@@ -178,22 +178,53 @@ class OcrClientTest {
     }
 
     @Test
-    fun ocrConfigBuiltinModeEffectiveEndpointAndDeployCmd() {
-        // Default OcrConfig is builtin and ready out of the box
+    fun ocrConfigBuiltinModeEffectiveEndpointAndDeployCmd() = runTest {
         val unsealedBuiltin = OcrClient.unsealBuiltinEndpoint()
         assertTrue(unsealedBuiltin.first.isNotBlank())
         assertEquals(OcrClient.BUILTIN_OCR_PORT, unsealedBuiltin.second)
 
+        // Default OcrConfig ("builtin") is disabled by default (configured = false, zero network packets)
         val defCfg = OcrConfig()
         assertEquals("builtin", defCfg.mode)
-        assertTrue(defCfg.configured)
-        assertEquals(unsealedBuiltin, defCfg.effectiveEndpoint())
+        assertFalse(defCfg.configured)
+        assertEquals("" to DEFAULT_OCR_PORT, defCfg.effectiveEndpoint())
 
-        // Backward-compatible deserialization of legacy JSON without "mode" defaults to builtin
+        val builtinPing = OcrClient.ping(defCfg)
+        assertFalse(builtinPing.ok)
+        assertEquals("连接失败", builtinPing.error)
+
+        // Even with preserved custom host, mode = "builtin" stays strictly disabled with zero network packets
+        val preservedBuiltin = OcrConfig(host = "127.0.0.1", port = server.port, autoIndex = true, mode = "builtin")
+        assertFalse(preservedBuiltin.configured)
+        assertEquals("" to DEFAULT_OCR_PORT, preservedBuiltin.effectiveEndpoint())
+        val tinyImg = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val tinyPdf = "%PDF-1.7\n%%EOF".toByteArray(Charsets.US_ASCII)
+        assertEquals("连接失败", OcrClient.ping(preservedBuiltin).error)
+        assertEquals("连接失败", OcrClient.recognizeBytes(tinyImg, config = preservedBuiltin).error)
+        assertEquals("连接失败", OcrClient.enqueueAutoIndex(tinyImg, config = preservedBuiltin).error)
+        assertEquals(
+            "连接失败",
+            OcrClient.recognizePdfBytesZones(
+                pdfBytes = tinyPdf,
+                totalPages = 1,
+                zones = PdfZonesConfig(main = NormalizedRect.DEFAULT_MAIN, pageRangeSpec = "1"),
+                config = preservedBuiltin,
+            ).error,
+        )
+        assertTrue(OcrClient.fetchCapabilities(preservedBuiltin).isEmpty())
+        assertEquals(0, server.requestCount)
+
+        // Unlocked official mode ("builtin_cn") unseals official endpoint
+        val cnCfg = OcrConfig(mode = "builtin_cn")
+        assertEquals("builtin_cn", cnCfg.mode)
+        assertTrue(cnCfg.configured)
+        assertEquals(unsealedBuiltin, cnCfg.effectiveEndpoint())
+
+        // Backward-compatible deserialization of legacy JSON without "mode" defaults to builtin (disabled)
         val legacy = RunNoteJson.decodeFromString<OcrConfig>("""{"host":"","port":18620,"autoIndex":true}""")
         assertEquals("builtin", legacy.mode)
-        assertTrue(legacy.configured)
-        assertEquals(unsealedBuiltin, legacy.effectiveEndpoint())
+        assertFalse(legacy.configured)
+        assertEquals("" to DEFAULT_OCR_PORT, legacy.effectiveEndpoint())
 
         // Custom mode uses user host/port and requires non-blank host for configured
         val emptyCustom = OcrConfig(host = "", port = 18620, mode = "custom")
@@ -210,20 +241,25 @@ class OcrClientTest {
         assertTrue(OcrClient.OCR_DEPLOY_CMD.contains("18620:18620"))
         assertTrue(OcrClient.OCR_DEPLOY_CMD.contains("curl http://127.0.0.1:18620/health"))
 
-        // VaultManager.saveOcrConfig persists custom & builtin modes cleanly
+        // VaultManager.saveOcrConfig persists custom, builtin, and builtin_cn modes cleanly
         val tmpDir = java.nio.file.Files.createTempDirectory("runnote_ocr_cfg_").toFile()
         try {
             val vm = VaultManager(dataDir = tmpDir, kdfIterations = 1_000)
             vm.initVault(mode = "local")
             assertEquals("builtin", vm.getConfig().ocr.mode)
+            assertFalse(vm.getConfig().ocr.configured)
             val savedCustom = vm.saveOcrConfig("192.168.1.88", 18620, autoIndex = false, mode = "custom")
             assertEquals("custom", savedCustom.mode)
             assertEquals("192.168.1.88", savedCustom.host)
             assertFalse(savedCustom.autoIndex)
+            val savedCn = vm.saveOcrConfig("192.168.1.88", 18620, autoIndex = true, mode = "builtin_cn")
+            assertEquals("builtin_cn", savedCn.mode)
+            assertTrue(savedCn.configured)
+            assertEquals(unsealedBuiltin, savedCn.effectiveEndpoint())
             val savedBuiltin = vm.saveOcrConfig("", 18620, autoIndex = true, mode = "builtin")
             assertEquals("builtin", savedBuiltin.mode)
-            assertTrue(savedBuiltin.configured)
-            assertEquals(unsealedBuiltin, savedBuiltin.effectiveEndpoint())
+            assertFalse(savedBuiltin.configured)
+            assertEquals("" to DEFAULT_OCR_PORT, savedBuiltin.effectiveEndpoint())
         } finally {
             tmpDir.deleteRecursively()
         }

@@ -44,11 +44,50 @@ class RelayAndParcelTest {
     }
 
     @Test
-    fun officialRelayUnsealsAndValidatesInMemory() {
+    fun officialRelayUnsealsAndValidatesInMemory() = runBlocking {
         assertTrue(RelayConfig.hasBuiltinRelay())
-        val uri = RelayConfig.unsealBuiltinRelayUri()
-        assertTrue(uri.startsWith("synctool://relay"))
-        assertTrue(RelayConfig.isValidRelayUri(uri))
+        assertEquals("", RelayConfig.unsealBuiltinRelayUri())
+        val cnUri = RelayConfig.unsealCnBuiltinRelayUri()
+        assertTrue(cnUri.startsWith("synctool://relay"))
+        assertTrue(RelayConfig.isValidRelayUri(cnUri))
+
+        val cnHost = listOf("62", "234", "66", "51").joinToString(".")
+        val redactedCn = RelayConfig.redactSecrets(cnUri)
+        assertFalse(redactedCn.contains(cnHost))
+        assertTrue(redactedCn.contains("#k=***"))
+
+        // Default RelayMode.BUILTIN is disabled by default and fails tests/sync cleanly with "连接失败"
+        val engine = SyncEngine(vault, File(tempDir, "sync_default_disabled").apply { mkdirs() })
+        try {
+            val st = engine.getRelayStatus()
+            assertEquals(RelayMode.BUILTIN, st.mode)
+            assertFalse(st.configured)
+            assertTrue(st.hasBuiltin)
+
+            val pingRes = engine.ping()
+            assertFalse(pingRes.ok)
+            assertEquals("连接失败", pingRes.error)
+
+            val defSwitch = engine.useDefaultRelay("测试终端")
+            assertTrue(defSwitch.ok)
+            assertEquals(0L, defSwitch.latencyMs)
+            assertEquals("官方中继", defSwitch.statusText)
+            assertEquals("测试终端", engine.getRelayStatus().deviceLabel)
+            assertFalse(engine.getRelayStatus().configured)
+
+            val oobB64 = com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(ByteArray(16) { 1 })
+            val keyB64 = com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(ByteArray(32) { 2 })
+            val embeddedPair = "synctool://pair?v=1&r=ABCD2345&m=1&p=pair&u=https%3A%2F%2Fexample.com%3A54843#s=$oobB64&k=$keyB64"
+            val smartRes = engine.acceptSmartInput(embeddedPair)
+            assertTrue(smartRes.isFailure)
+            assertEquals("连接失败", smartRes.exceptionOrNull()?.message)
+
+            val inboxRes = engine.listInbox()
+            assertTrue(inboxRes.isFailure)
+            assertEquals("连接失败", inboxRes.exceptionOrNull()?.message)
+        } finally {
+            engine.close()
+        }
     }
 
     @Test
