@@ -56,6 +56,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,8 +86,10 @@ import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.components.QrCodeImage
+import com.yellowdking.runnote.ui.theme.LocalWindowSecure
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import com.yellowdking.synctool.crypto.Handshake
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -305,14 +308,21 @@ fun ShareSyncSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        val windowSecure = LocalWindowSecure.current
         val sheetWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         val protectSheetSecrets = activeOffer != null || displayingSasCode != null
-        DisposableEffect(sheetWindow, protectSheetSecrets) {
-            if (sheetWindow != null && protectSheetSecrets) {
-                sheetWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val latestWindowSecure by rememberUpdatedState(windowSecure)
+        val latestProtectSecrets by rememberUpdatedState(protectSheetSecrets)
+        DisposableEffect(sheetWindow, windowSecure, protectSheetSecrets) {
+            if (sheetWindow != null) {
+                if (windowSecure || protectSheetSecrets) {
+                    sheetWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else if (!windowSecure && !protectSheetSecrets) {
+                    sheetWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
             }
             onDispose {
-                if (sheetWindow != null && protectSheetSecrets) {
+                if (sheetWindow != null && !latestWindowSecure && !latestProtectSecrets) {
                     sheetWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
@@ -648,11 +658,6 @@ fun ShareSyncSheet(
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                                 )
                             }
-                            Text(
-                                text = "在对方设备输入此 8 位码",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary,
-                            )
                         }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1171,7 +1176,10 @@ fun ShareSyncSheet(
     if (showCnRelayDialog) {
         AlertDialog(
             onDismissRequest = { showCnRelayDialog = false },
-            title = { Text("口令验证") },
+            title = {
+                SyncDialogWindowSecureFlag()
+                Text("口令验证")
+            },
             text = {
                 OutlinedTextField(
                     value = cnRelayPassDraft,
