@@ -23,7 +23,8 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1020,8 +1021,16 @@ object LanScanner {
         0x00, 0x01,
     )
 
-    private val ptrDnsPool = Executors.newCachedThreadPool { r ->
+    private val ptrDnsPool = ThreadPoolExecutor(
+        8,
+        8,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(64),
+    ) { r ->
         Thread(r, "lan-ptr-dns").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
     }
 
     private fun openBoundDatagramSocket(boundNetwork: Network?): DatagramSocket? {
@@ -1126,14 +1135,18 @@ object LanScanner {
     }
 
     private fun resolvePtrHostname(ip: String, timeoutMs: Long = 450L): String {
-        val fut = CompletableFuture.supplyAsync({
-            try {
-                val host = InetAddress.getByName(ip).canonicalHostName
-                if (host != ip && host.isNotBlank()) host.substringBefore('.') else ""
-            } catch (_: Throwable) {
-                ""
-            }
-        }, ptrDnsPool)
+        val fut = try {
+            CompletableFuture.supplyAsync({
+                try {
+                    val host = InetAddress.getByName(ip).canonicalHostName
+                    if (host != ip && host.isNotBlank()) host.substringBefore('.') else ""
+                } catch (_: Throwable) {
+                    ""
+                }
+            }, ptrDnsPool)
+        } catch (_: Throwable) {
+            return ""
+        }
         return try {
             fut.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
