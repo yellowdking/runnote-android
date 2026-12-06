@@ -1,5 +1,7 @@
 package com.yellowdking.runnote.data
 
+import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -66,6 +68,11 @@ class VaultManager internal constructor(
         migrationSealer = AndroidKeyStoreMigrationSealer,
     )
 
+    companion object {
+        fun extractSearchAndExcerpt(note: Note): Pair<String, String> =
+            NoteBlockRegistry.extractNoteSearchAndExcerpt(note)
+    }
+
     private val lock = ReentrantLock()
     private val rng = SecureRandom()
 
@@ -128,6 +135,7 @@ class VaultManager internal constructor(
         return try {
             RunNoteJson.decodeFromString(manifestFile.readText(Charsets.UTF_8))
         } catch (e: Exception) {
+            DiagLogger.recordError("VAULT-MANIFEST-CORRUPT", "保险库清单文件损坏: ${manifestFile.absolutePath}", e)
             throw VaultCorruptionException("保险库清单文件已损坏", e)
         }
     }
@@ -320,7 +328,8 @@ class VaultManager internal constructor(
                     ocr = loaded.ocr.copy(mode = normalizeOcrMode(loaded.ocr.mode)),
                     voice = loaded.voice.copy(mode = normalizeVoiceMode(loaded.voice.mode)),
                 )
-            } catch (_: VaultCorruptionException) {
+            } catch (e: VaultCorruptionException) {
+                DiagLogger.recordError("VAULT-CONFIG-CORRUPT", "配置损坏已隔离: ${configFile.absolutePath}", e)
                 runCatching {
                     val corruptBak = File(dataDir, "${configFile.name}.corrupt.${System.currentTimeMillis()}")
                     configFile.copyTo(corruptBak, overwrite = true)
@@ -337,7 +346,8 @@ class VaultManager internal constructor(
             try {
                 val loaded = VaultCrypto.decryptJson<IndexEnvelope>(indexFile.readBytes(), unwrapped, VaultCrypto.KIND_INDEX, "index")
                 index.putAll(loaded.notes)
-            } catch (_: VaultCorruptionException) {
+            } catch (e: VaultCorruptionException) {
+                DiagLogger.recordError("VAULT-INDEX-REBUILD", "索引损坏触发重建: ${indexFile.absolutePath}", e)
                 needRebuild = true
             }
         } else {
@@ -719,7 +729,7 @@ class VaultManager internal constructor(
 
     private fun createNoteInternal(raw: Note, prevOcrText: String = "", persistIdx: Boolean = true): Note {
         return withDek { key ->
-            val ntype = if (raw.type in VALID_NOTE_TYPES) raw.type else "text"
+            val ntype = if (NoteBlockRegistry.isValidNoteType(raw.type)) raw.type else "text"
             val now = utcNowIso()
             val nid = if (raw.id.isNotBlank() && SAFE_ID_REGEX.matches(raw.id)) raw.id else UUID.randomUUID().toString()
             val sortVal = if (raw.sortOrder == 0.0 && index.isNotEmpty() && raw.createdAt.isBlank()) {
@@ -756,7 +766,7 @@ class VaultManager internal constructor(
         tags: List<String> = emptyList(),
         content: JsonObject? = null,
     ): Note = lock.withLock {
-        val ntype = if (type in VALID_NOTE_TYPES) type else "text"
+        val ntype = if (NoteBlockRegistry.isValidNoteType(type)) type else "text"
         val nb = notebookId ?: config.notebooks.firstOrNull()?.id
         val note = Note(
             id = UUID.randomUUID().toString(),
@@ -773,7 +783,7 @@ class VaultManager internal constructor(
     fun saveNote(note: Note, skipAutoHistory: Boolean = false): NoteSummary = lock.withLock {
         withDek { key ->
             require(note.id.isNotBlank() && SAFE_ID_REGEX.matches(note.id)) { "无效的笔记 ID" }
-            val ntype = if (note.type in VALID_NOTE_TYPES) note.type else "text"
+            val ntype = if (NoteBlockRegistry.isValidNoteType(note.type)) note.type else "text"
             val path = noteFile(note.id)
             val existingDisk: Note? = if (path.isFile) {
                 try {
@@ -1155,7 +1165,8 @@ class VaultManager internal constructor(
             if (!syncStateFile.isFile) return@withDek null
             try {
                 VaultCrypto.decryptEnvelope(syncStateFile.readBytes(), key, VaultCrypto.KIND_SYNC_STATE, "sync_state")
-            } catch (_: VaultCryptoException) {
+            } catch (e: VaultCryptoException) {
+                DiagLogger.recordError("VAULT-SYNCSTATE-QUARANTINE", "同步状态文件损坏已隔离: ${syncStateFile.absolutePath}", e)
                 val quarantine = File(dataDir, "sync_state.enc.corrupt.${System.currentTimeMillis()}")
                 val moved = runCatching {
                     if (syncStateFile.renameTo(quarantine)) {

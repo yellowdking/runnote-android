@@ -1,5 +1,8 @@
 package com.yellowdking.runnote.data
 
+import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.relay.RelayGateManager
+import com.yellowdking.runnote.sync.RelayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -129,6 +132,9 @@ object OcrClient {
     }
 
     fun hasBuiltinOcr(): Boolean = unsealBuiltinEndpoint().first.isNotEmpty()
+
+    fun verifyCnRelayPasscode(passcode: String?): Boolean =
+        RelayConfig.verifyCnRelayPasscode(passcode)
 
     fun redactBuiltinOcr(text: String?): String {
         val raw = text.orEmpty()
@@ -722,7 +728,7 @@ object OcrClient {
     }
 
     private fun isBuiltinModeDisabled(config: OcrConfig): Boolean =
-        normalizeOcrMode(config.mode) == "builtin"
+        RelayGateManager.isOutboundBlocked(config.mode)
 
     suspend fun ping(
         config: OcrConfig,
@@ -785,12 +791,16 @@ object OcrClient {
                 }
             }
             val (msg, code) = mapHttpError(e)
+            DiagLogger.record("OCR-PING-$code", msg, ep.baseUrl)
             OcrPingResult(ok = false, error = msg, code = code)
         } catch (_: ResponseTooLargeException) {
+            DiagLogger.record("OCR-PING-TOO-LARGE", "响应体积超出上限", ep.baseUrl)
             OcrPingResult(ok = false, error = "响应体积超出上限", code = "RESPONSE_TOO_LARGE")
         } catch (_: SocketTimeoutException) {
+            DiagLogger.record("OCR-PING-TIMEOUT", "连接超时", ep.baseUrl)
             OcrPingResult(ok = false, error = "连接超时", code = "TIMEOUT")
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            DiagLogger.recordError("OCR-PING-IO", "无法连接识别服务: ${ep.baseUrl}", e)
             OcrPingResult(ok = false, error = "无法连接识别服务", code = "CONNECTION_ERROR")
         }
     }
