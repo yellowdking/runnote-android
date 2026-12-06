@@ -118,6 +118,7 @@ import com.yellowdking.runnote.data.VoiceSegment
 import com.yellowdking.runnote.data.VoiceTranslation
 import com.yellowdking.runnote.data.encodeVoiceNoteContent
 import com.yellowdking.runnote.data.formatAudioDurationMs
+import com.yellowdking.runnote.data.normalizeVoiceMode
 import com.yellowdking.runnote.data.parseVoiceNoteContent
 import com.yellowdking.runnote.data.utcNowIso
 import com.yellowdking.runnote.sync.ParcelCodec
@@ -922,7 +923,7 @@ fun VoiceClipCard(
         val segs = latestClip.segments
         if (segs.isEmpty() || asrBusy) return
         if (!voiceConfig.configured) {
-            onMessage("请先在设置中配置语音服务")
+            onMessage(if (normalizeVoiceMode(voiceConfig.mode) == "custom") "请先在设置中配置语音服务" else "连接失败")
             return
         }
         asrBusy = true
@@ -988,7 +989,7 @@ fun VoiceClipCard(
         val src = latestClip.transcript.trim()
         if (src.isEmpty() || translateBusy) return
         if (!voiceConfig.configured) {
-            onMessage("请先在设置中配置翻译服务")
+            onMessage(if (normalizeVoiceMode(voiceConfig.mode) == "custom") "请先在设置中配置翻译服务" else "连接失败")
             return
         }
         translateBusy = true
@@ -1751,7 +1752,7 @@ internal fun TranslateTextSheet(
         val clean = sourceText.trim()
         if (clean.isEmpty() || busy) return
         if (!voiceConfig.configured) {
-            errorMsg = "请先在设置中配置翻译服务"
+            errorMsg = if (normalizeVoiceMode(voiceConfig.mode) == "custom") "请先在设置中配置翻译服务" else "连接失败"
             return
         }
         busy = true
