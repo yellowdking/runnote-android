@@ -721,10 +721,16 @@ object OcrClient {
         else -> "识别请求失败" to "HTTP_ERROR"
     }
 
+    private fun isBuiltinModeDisabled(config: OcrConfig): Boolean =
+        normalizeOcrMode(config.mode) == "builtin"
+
     suspend fun ping(
         config: OcrConfig,
         httpClient: OkHttpClient = defaultHttpClient,
     ): OcrPingResult {
+        if (isBuiltinModeDisabled(config)) {
+            return OcrPingResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
+        }
         val (epHost, epPort) = config.effectiveEndpoint()
         return ping(host = epHost, port = epPort, httpClient = httpClient)
     }
@@ -804,6 +810,7 @@ object OcrClient {
         config: OcrConfig,
         httpClient: OkHttpClient = defaultHttpClient,
     ): Set<String> = withContext(Dispatchers.IO) {
+        if (isBuiltinModeDisabled(config)) return@withContext emptySet()
         val (epHost, epPort) = config.effectiveEndpoint()
         val ep = runCatching { parseOcrEndpoint(epHost, epPort) }.getOrNull() ?: return@withContext emptySet()
         if (ep.baseUrl.isEmpty()) return@withContext emptySet()
@@ -871,6 +878,9 @@ object OcrClient {
         isCancelled: (() -> Boolean)? = null,
         httpClient: OkHttpClient = defaultHttpClient,
     ): MultiZoneRecognizeResult = withContext(Dispatchers.IO) {
+        if (isBuiltinModeDisabled(config)) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
+        }
         val (epHost, epPort) = config.effectiveEndpoint()
         val ep = try {
             parseOcrEndpoint(epHost, epPort)
@@ -963,6 +973,9 @@ object OcrClient {
         isCancelled: (() -> Boolean)? = null,
         httpClient: OkHttpClient = defaultHttpClient,
     ): MultiZoneRecognizeResult = withContext(Dispatchers.IO) {
+        if (isBuiltinModeDisabled(config)) {
+            return@withContext MultiZoneRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
+        }
         val (epHost, epPort) = config.effectiveEndpoint()
         val ep = try {
             parseOcrEndpoint(epHost, epPort)
@@ -1110,14 +1123,19 @@ object OcrClient {
         mime: String = "image/png",
         config: OcrConfig,
         httpClient: OkHttpClient = defaultHttpClient,
-    ): OcrRecognizeResult = autoIndexMutex.withLock {
-        recognizeBytes(
-            imageBytes = imageBytes,
-            mime = mime,
-            config = config,
-            format = "text",
-            httpClient = httpClient,
-        )
+    ): OcrRecognizeResult {
+        if (isBuiltinModeDisabled(config)) {
+            return OcrRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
+        }
+        return autoIndexMutex.withLock {
+            recognizeBytes(
+                imageBytes = imageBytes,
+                mime = mime,
+                config = config,
+                format = "text",
+                httpClient = httpClient,
+            )
+        }
     }
 
     suspend fun recognizeBytes(
@@ -1127,6 +1145,9 @@ object OcrClient {
         format: String = "text",
         httpClient: OkHttpClient = defaultHttpClient,
     ): OcrRecognizeResult {
+        if (isBuiltinModeDisabled(config)) {
+            return OcrRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
+        }
         val (epHost, epPort) = config.effectiveEndpoint()
         return recognizeBytes(
             imageBytes = imageBytes,
