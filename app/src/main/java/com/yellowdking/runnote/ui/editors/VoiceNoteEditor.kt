@@ -485,6 +485,16 @@ fun VoiceNoteEditor(
                 }
             }
 
+            BacklinksFooterSection(
+                noteId = currentMetaNote.id,
+                vault = vault,
+                onOpenBacklink = { sourceNoteId ->
+                    host.flushRegistry.finalizeActiveRecordings()
+                    flushPendingIfDirty()
+                    host.onOpenNoteById?.invoke(sourceNoteId)
+                },
+            )
+
             Spacer(Modifier.height(32.dp))
         }
     }

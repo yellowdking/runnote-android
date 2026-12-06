@@ -2,6 +2,8 @@ package com.yellowdking.runnote.ui.editors
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Radar
@@ -57,6 +61,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +73,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
+import com.yellowdking.runnote.core.links.NoteLinkRef
 import com.yellowdking.runnote.data.LanDevice
 import com.yellowdking.runnote.data.LanScanner
 import com.yellowdking.runnote.data.LanSubnetInfo
@@ -108,6 +115,7 @@ private data class TopologySnapshot(
     val links: List<TopologyLink>,
     val gridSnap: Boolean,
     val showGrid: Boolean,
+    val nodeLinks: Map<String, List<NoteLinkRef>> = emptyMap(),
 )
 
 
@@ -165,6 +173,11 @@ fun TopologyViewer(
             }?.let { addAll(it) }
         }
     }
+    val nodeLinksMap = remember(note.id) {
+        mutableStateMapOf<String, List<NoteLinkRef>>().apply {
+            putAll(NoteLinkGraphEngine.parseNodeLinksMap(note.content))
+        }
+    }
 
     val liveLatencies = remember(note.id) { mutableStateMapOf<String, ProbeResult>() }
     val undoStack = remember(note.id) { mutableStateListOf<TopologySnapshot>() }
@@ -209,6 +222,7 @@ fun TopologyViewer(
     var showProbeReport by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var isProbing by remember { mutableStateOf(false) }
+    var mountingForNodeId by remember { mutableStateOf<String?>(null) }
 
     fun captureSnapshot(): TopologySnapshot = TopologySnapshot(
         groups = groups.toList(),
@@ -216,6 +230,7 @@ fun TopologyViewer(
         links = links.toList(),
         gridSnap = gridSnap,
         showGrid = showGrid,
+        nodeLinks = nodeLinksMap.toMap(),
     )
 
     fun pushUndo() {
@@ -233,6 +248,8 @@ fun TopologyViewer(
         nodes.addAll(snap.nodes)
         links.clear()
         links.addAll(snap.links)
+        nodeLinksMap.clear()
+        nodeLinksMap.putAll(snap.nodeLinks)
         gridSnap = snap.gridSnap
         showGrid = snap.showGrid
         selectedNodeId = null
@@ -250,6 +267,7 @@ fun TopologyViewer(
         groupsSnap: List<TopologyGroup>,
         nodesSnap: List<TopologyNode>,
         linksSnap: List<TopologyLink>,
+        nodeLinksSnap: Map<String, List<NoteLinkRef>>,
     ): Note {
         val viewport = buildJsonObject {
             put("x", ((curPanPx.x / density) * 100f).roundToInt() / 100.0)
@@ -271,13 +289,21 @@ fun TopologyViewer(
                 add(RunNoteJson.parseToJsonElement(RunNoteJson.encodeToString(l)))
             }
         }
+        val encodedNodeLinks = NoteLinkGraphEngine.encodeNodeLinksJson(nodeLinksSnap)
+        val knownKeys = setOf("gridSnap", "showGrid", "viewport", "groups", "nodes", "links", "nodeLinks")
         val newContent = buildJsonObject {
+            for ((k, v) in base.content) {
+                if (k !in knownKeys) put(k, v)
+            }
             put("gridSnap", snapGrid)
             put("showGrid", visibleGrid)
             put("viewport", viewport)
             put("groups", groupsJson)
             put("nodes", nodesJson)
             put("links", linksJson)
+            if (encodedNodeLinks.isNotEmpty()) {
+                put("nodeLinks", encodedNodeLinks)
+            }
         }
         return base.copy(title = noteTitle, content = newContent)
     }
@@ -293,6 +319,7 @@ fun TopologyViewer(
             groupsSnap = groups.toList(),
             nodesSnap = nodes.toList(),
             linksSnap = links.toList(),
+            nodeLinksSnap = nodeLinksMap.toMap(),
         )
 
     fun commitSave(base: Note = currentMetaNote, statusMsg: String = "已保存") {
@@ -305,7 +332,21 @@ fun TopologyViewer(
     }
 
     val host = LocalEditorChromeHost.current
+    val effVault = host.vault
     val notifyUserActivity = LocalNotifyUserActivity.current
+
+    LaunchedEffect(note.id, effVault?.stateEpoch) {
+        val v = effVault ?: return@LaunchedEffect
+        host.awaitPendingSave?.invoke()
+        val resolvedMounts = withContext(Dispatchers.IO) {
+            runCatching { NoteLinkGraphEngine.getRelationsForNote(v, note.id).nodeMounts }
+                .getOrNull()
+        }
+        if (resolvedMounts != null && !hasPendingChanges) {
+            nodeLinksMap.clear()
+            nodeLinksMap.putAll(resolvedMounts)
+        }
+    }
     LaunchedEffect(title, hasPendingChanges, hasViewportChanges, viewportTick) {
         val titleChanged = title != currentMetaNote.title
         if (titleChanged || hasPendingChanges || hasViewportChanges) {
@@ -333,6 +374,7 @@ fun TopologyViewer(
         val groupsSnap = groups.toList()
         val nodesSnap = nodes.toList()
         val linksSnap = links.toList()
+        val nodeLinksSnap = nodeLinksMap.toMap()
         val updated = withContext(Dispatchers.Default) {
             buildTopologyNote(
                 base = baseSnap,
@@ -344,6 +386,7 @@ fun TopologyViewer(
                 groupsSnap = groupsSnap,
                 nodesSnap = nodesSnap,
                 linksSnap = linksSnap,
+                nodeLinksSnap = nodeLinksSnap,
             )
         }
         currentMetaNote = updated
@@ -684,7 +727,7 @@ fun TopologyViewer(
 
         val gwDev = selected.firstOrNull { it.isGateway } ?: selected.first()
         val gwExistingIdx = nodes.indexOfFirst { it.ip == gwDev.ip }
-        val gwDisplayName = gwDev.hostname.takeIf { it.isNotBlank() && gwDev.name.startsWith("设备 ") } ?: gwDev.name
+        val gwDisplayName = gwDev.hostname.takeIf { it.isNotBlank() && dev.name.startsWith("设备 ") } ?: gwDev.name
         val gwNotes = buildScannedNotes(gwDev)
         var gwNodeId: String
         if (gwExistingIdx >= 0) {
@@ -794,6 +837,88 @@ fun TopologyViewer(
     val selectedNode = nodes.firstOrNull { it.id == selectedNodeId }
     val selectedLink = links.firstOrNull { it.id == selectedLinkId }
     val selectedGroup = groups.firstOrNull { it.id == selectedGroupId }
+    val mountedNodeCounts = remember(nodeLinksMap.toMap()) {
+        nodeLinksMap.mapValues { it.value.size }.filterValues { it > 0 }
+    }
+
+    fun openMountedNoteRef(ref: NoteLinkRef) {
+        flushPendingIfNeeded()
+        if (ref.noteId.isNotBlank()) {
+            host.onOpenNoteById?.invoke(ref.noteId)
+        } else if (ref.noteTitle.isNotBlank()) {
+            host.onOpenOrCreateWikiLink?.invoke(ref.noteTitle)
+        }
+    }
+
+    fun performMountNote(targetNodeId: String, existingNoteId: String = "", createTitle: String = "") {
+        val v = effVault ?: return
+        flushPendingIfNeeded()
+        scope.launch {
+            host.awaitPendingSave?.invoke()
+            val mounted = withContext(Dispatchers.IO) {
+                runCatching {
+                    NoteLinkGraphEngine.mountNoteOnNode(
+                        vault = v,
+                        diagramNoteId = currentMetaNote.id,
+                        nodeId = targetNodeId,
+                        targetNoteId = existingNoteId,
+                        createTitle = createTitle,
+                    )
+                }
+            }
+            mounted.onSuccess { updatedDiagram ->
+                val resolved = withContext(Dispatchers.IO) {
+                    runCatching { NoteLinkGraphEngine.getRelationsForNote(v, updatedDiagram.id).nodeMounts }
+                        .getOrDefault(NoteLinkGraphEngine.parseNodeLinksMap(updatedDiagram.content))
+                }
+                nodeLinksMap.clear()
+                nodeLinksMap.putAll(resolved)
+                currentMetaNote = updatedDiagram
+                onSaveNote(updatedDiagram)
+                saveStatus = "已保存"
+            }
+        }
+    }
+
+    fun performUnmountNote(targetNodeId: String, unmountingRef: NoteLinkRef) {
+        val v = effVault
+        val removeKey = unmountingRef.noteId.ifEmpty { unmountingRef.noteTitle }
+        if (v != null && removeKey.isNotEmpty()) {
+            flushPendingIfNeeded()
+            scope.launch {
+                host.awaitPendingSave?.invoke()
+                val unmounted = withContext(Dispatchers.IO) {
+                    runCatching {
+                        NoteLinkGraphEngine.unmountNoteFromNode(
+                            vault = v,
+                            diagramNoteId = currentMetaNote.id,
+                            nodeId = targetNodeId,
+                            targetNoteId = removeKey,
+                        )
+                    }
+                }
+                unmounted.onSuccess { updatedDiagram ->
+                    val resolved = withContext(Dispatchers.IO) {
+                        runCatching { NoteLinkGraphEngine.getRelationsForNote(v, updatedDiagram.id).nodeMounts }
+                            .getOrDefault(NoteLinkGraphEngine.parseNodeLinksMap(updatedDiagram.content))
+                    }
+                    nodeLinksMap.clear()
+                    nodeLinksMap.putAll(resolved)
+                    currentMetaNote = updatedDiagram
+                    onSaveNote(updatedDiagram)
+                    saveStatus = "已保存"
+                }
+            }
+        } else {
+            pushUndo()
+            val curList = nodeLinksMap[targetNodeId].orEmpty().filterNot {
+                (unmountingRef.noteId.isNotEmpty() && it.noteId == unmountingRef.noteId) ||
+                    (unmountingRef.noteId.isEmpty() && it.noteTitle == unmountingRef.noteTitle)
+            }
+            if (curList.isEmpty()) nodeLinksMap.remove(targetNodeId) else nodeLinksMap[targetNodeId] = curList
+            commitSave()
+        }
+    }
 
     Scaffold(
         containerColor = colors.bgApp,
@@ -831,67 +956,129 @@ fun TopologyViewer(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     if (viewMode == "canvas" && selectedNode != null && linkingFromNodeId == null) {
-                        Row(
+                        val selectedMounted = nodeLinksMap[selectedNode.id].orEmpty()
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            TextButton(onClick = { editingNode = selectedNode }, contentPadding = compactBtnPad) {
-                                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.accent)
-                                Spacer(Modifier.width(3.dp))
-                                Text("编辑", color = colors.textPrimary, maxLines = 1)
-                            }
-                            TextButton(
-                                onClick = {
-                                    linkingFromNodeId = selectedNode.id
-                                    linkingFromPort = "auto"
-                                    selectedNodeId = null
-                                },
-                                contentPadding = compactBtnPad,
-                            ) {
-                                Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.info)
-                                Spacer(Modifier.width(3.dp))
-                                Text("连线", color = colors.textPrimary, maxLines = 1)
-                            }
-                            TextButton(
-                                onClick = {
-                                    pushUndo()
-                                    val (cx, cy) = findFreeNodePosition(selectedNode.x + 32.0, selectedNode.y + 32.0)
-                                    val copy = selectedNode.copy(
-                                        id = "dev_${UUID.randomUUID().toString().take(8)}",
-                                        name = "${selectedNode.name} 副本",
-                                        x = cx,
-                                        y = cy,
+                            if (selectedMounted.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = "挂载笔记",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary,
                                     )
-                                    nodes.add(copy)
-                                    selectedNodeId = copy.id
-                                    commitSave()
-                                },
-                                contentPadding = compactBtnPad,
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.textSecondary)
-                                Spacer(Modifier.width(3.dp))
-                                Text("复制", color = colors.textPrimary, maxLines = 1)
+                                    for (ref in selectedMounted) {
+                                        Surface(
+                                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                                            color = colors.accentSoft,
+                                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.35f)),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                                .clickable { openMountedNoteRef(ref) },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Link,
+                                                    contentDescription = null,
+                                                    tint = colors.accent,
+                                                    modifier = Modifier.size(12.dp),
+                                                )
+                                                Text(
+                                                    text = ref.noteTitle.ifBlank { "未命名笔记" },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.accent,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            TextButton(
-                                onClick = {
-                                    pushUndo()
-                                    val targetId = selectedNode.id
-                                    nodes.removeAll { it.id == targetId }
-                                    links.removeAll { it.from == targetId || it.to == targetId }
-                                    selectedNodeId = null
-                                    commitSave()
-                                },
-                                contentPadding = compactBtnPad,
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.danger)
-                                Spacer(Modifier.width(3.dp))
-                                Text("删除", color = colors.danger, maxLines = 1)
-                            }
-                            IconButton(onClick = { selectedNodeId = null }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "取消选中", tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                                TextButton(onClick = { editingNode = selectedNode }, contentPadding = compactBtnPad) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.accent)
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("编辑", color = colors.textPrimary, maxLines = 1)
+                                }
+                                if (effVault != null) {
+                                    TextButton(
+                                        onClick = { mountingForNodeId = selectedNode.id },
+                                        contentPadding = compactBtnPad,
+                                    ) {
+                                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.accent)
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("挂载笔记", color = colors.textPrimary, maxLines = 1)
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        linkingFromNodeId = selectedNode.id
+                                        linkingFromPort = "auto"
+                                        selectedNodeId = null
+                                    },
+                                    contentPadding = compactBtnPad,
+                                ) {
+                                    Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.info)
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("连线", color = colors.textPrimary, maxLines = 1)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        pushUndo()
+                                        val (cx, cy) = findFreeNodePosition(selectedNode.x + 32.0, selectedNode.y + 32.0)
+                                        val copy = selectedNode.copy(
+                                            id = "dev_${UUID.randomUUID().toString().take(8)}",
+                                            name = "${selectedNode.name} 副本",
+                                            x = cx,
+                                            y = cy,
+                                        )
+                                        nodes.add(copy)
+                                        selectedNodeId = copy.id
+                                        commitSave()
+                                    },
+                                    contentPadding = compactBtnPad,
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.textSecondary)
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("复制", color = colors.textPrimary, maxLines = 1)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        pushUndo()
+                                        val targetId = selectedNode.id
+                                        nodes.removeAll { it.id == targetId }
+                                        links.removeAll { it.from == targetId || it.to == targetId }
+                                        nodeLinksMap.remove(targetId)
+                                        selectedNodeId = null
+                                        commitSave()
+                                    },
+                                    contentPadding = compactBtnPad,
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.danger)
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("删除", color = colors.danger, maxLines = 1)
+                                }
+                                IconButton(onClick = { selectedNodeId = null }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "取消选中", tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     } else if (viewMode == "canvas" && selectedLink != null && linkingFromNodeId == null) {
@@ -1313,6 +1500,11 @@ fun TopologyViewer(
                     onEditNode = { editingNode = it },
                     onEditLink = { editingLink = it },
                     onEditGroup = { editingGroup = it },
+                    mountedNodeCounts = mountedNodeCounts,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
                 )
             } else {
                 // List view: Devices / Links / Groups
@@ -1329,8 +1521,22 @@ fun TopologyViewer(
                     onAddDevice = { showDevicePicker = true },
                     onAddLink = { showNewLinkDialog = true },
                     onAddGroup = { addNewGroup() },
+                    mountedNodeCounts = mountedNodeCounts,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
                 )
             }
+
+            CompactBacklinksBar(
+                noteId = currentMetaNote.id,
+                vault = effVault,
+                onOpenBacklink = { sourceNoteId ->
+                    flushPendingIfNeeded()
+                    host.onOpenNoteById?.invoke(sourceNoteId)
+                },
+            )
         }
     }
 
@@ -1387,6 +1593,14 @@ fun TopologyViewer(
             onProbeResult = { probedIp, res ->
                 liveLatencies[probedIp] = res
             },
+            mountedNotes = nodeLinksMap[target.id].orEmpty(),
+            canManageMounts = effVault != null,
+            onOpenMountedNote = { ref ->
+                editingNode = null
+                openMountedNoteRef(ref)
+            },
+            onUnmountNote = { ref -> performUnmountNote(target.id, ref) },
+            onAddMountClick = { mountingForNodeId = target.id },
             onStartLink = {
                 editingNode = null
                 viewMode = "canvas"
@@ -1409,6 +1623,7 @@ fun TopologyViewer(
                 pushUndo()
                 nodes.removeAll { it.id == target.id }
                 links.removeAll { it.from == target.id || it.to == target.id }
+                nodeLinksMap.remove(target.id)
                 if (selectedNodeId == target.id) selectedNodeId = null
                 editingNode = null
                 commitSave()
@@ -1423,6 +1638,27 @@ fun TopologyViewer(
                 commitSave()
             },
         )
+    }
+
+    mountingForNodeId?.let { targetNodeId ->
+        if (effVault != null) {
+            val alreadyIds = nodeLinksMap[targetNodeId].orEmpty().mapNotNull { it.noteId.takeIf { s -> s.isNotEmpty() } }.toSet()
+            WikiLinkPickerDialog(
+                vault = effVault,
+                excludeNoteId = currentMetaNote.id,
+                excludedIds = alreadyIds,
+                dialogTitle = "挂载笔记",
+                onDismiss = { mountingForNodeId = null },
+                onSelectNote = { selected ->
+                    mountingForNodeId = null
+                    performMountNote(targetNodeId = targetNodeId, existingNoteId = selected.id)
+                },
+                onCreateAndLink = { newTitle ->
+                    mountingForNodeId = null
+                    performMountNote(targetNodeId = targetNodeId, createTitle = newTitle)
+                },
+            )
+        }
     }
 
     editingLink?.let { target ->
