@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.sync.RelayConfig
 import kotlinx.coroutines.CancellationException
@@ -727,6 +728,9 @@ object OcrClient {
         else -> "识别请求失败" to "HTTP_ERROR"
     }
 
+    private fun isOfflineMode(config: OcrConfig): Boolean =
+        normalizeOcrMode(config.mode) == RelayGateManager.MODE_OFFLINE
+
     private fun isBuiltinModeDisabled(config: OcrConfig): Boolean =
         RelayGateManager.isOutboundBlocked(config.mode)
 
@@ -734,6 +738,9 @@ object OcrClient {
         config: OcrConfig,
         httpClient: OkHttpClient = defaultHttpClient,
     ): OcrPingResult {
+        if (isOfflineMode(config)) {
+            return OfflineAiEngine.pingOcr()
+        }
         if (isBuiltinModeDisabled(config)) {
             return OcrPingResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
         }
@@ -983,17 +990,23 @@ object OcrClient {
         isCancelled: (() -> Boolean)? = null,
         httpClient: OkHttpClient = defaultHttpClient,
     ): MultiZoneRecognizeResult = withContext(Dispatchers.IO) {
-        if (isBuiltinModeDisabled(config)) {
-            return@withContext MultiZoneRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
-        }
-        val (epHost, epPort) = config.effectiveEndpoint()
-        val ep = try {
-            parseOcrEndpoint(epHost, epPort)
-        } catch (_: IllegalArgumentException) {
-            return@withContext MultiZoneRecognizeResult(ok = false, error = "服务地址无效", code = "INVALID_ENDPOINT")
-        }
-        if (ep.baseUrl.isEmpty()) {
-            return@withContext MultiZoneRecognizeResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
+        val offline = isOfflineMode(config)
+        val ep: ParsedOcrEndpoint? = if (offline) {
+            null
+        } else {
+            if (isBuiltinModeDisabled(config)) {
+                return@withContext MultiZoneRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
+            }
+            val (epHost, epPort) = config.effectiveEndpoint()
+            val parsed = try {
+                parseOcrEndpoint(epHost, epPort)
+            } catch (_: IllegalArgumentException) {
+                return@withContext MultiZoneRecognizeResult(ok = false, error = "服务地址无效", code = "INVALID_ENDPOINT")
+            }
+            if (parsed.baseUrl.isEmpty()) {
+                return@withContext MultiZoneRecognizeResult(ok = false, error = "未配置识别服务", code = "NOT_CONFIGURED")
+            }
+            parsed
         }
         if (zones.activeZoneCount == 0) {
             return@withContext MultiZoneRecognizeResult(ok = false, error = "请至少启用一个识别区域", code = "NO_ZONES")
@@ -1005,10 +1018,10 @@ object OcrClient {
             return@withContext MultiZoneRecognizeResult(ok = false, error = e.message ?: "页码范围无效", code = "BAD_PAGES")
         }
 
-        val caps = fetchCapabilities(config, httpClient)
-        val hasZonesV1 = "zones_v1" in caps
+        val caps = if (offline) emptySet() else fetchCapabilities(config, httpClient)
+        val hasZonesV1 = !offline && "zones_v1" in caps
 
-        if (hasZonesV1) {
+        if (hasZonesV1 && ep != null) {
             val rawBytes = pdfSession.readRawBytesIfUnder(MAX_DIRECT_PDF_BATCH_BYTES)
             if (rawBytes != null && rawBytes.isNotEmpty()) {
                 return@withContext recognizePdfBytesZones(
@@ -1093,8 +1106,12 @@ object OcrClient {
                     return@withContext MultiZoneRecognizeResult(ok = false, error = rTxt.error, code = rTxt.code)
                 }
                 mText = rTxt.text
-                val rMd = recognizeBytes(cropBytes, mime = "image/jpeg", config = config, format = "markdown", httpClient = httpClient)
-                mMd = if (rMd.ok && rMd.text.isNotBlank()) rMd.text else mText
+                if (offline) {
+                    mMd = mText
+                } else {
+                    val rMd = recognizeBytes(cropBytes, mime = "image/jpeg", config = config, format = "markdown", httpClient = httpClient)
+                    mMd = if (rMd.ok && rMd.text.isNotBlank()) rMd.text else mText
+                }
             }
             if (zones.header != null) {
                 val box = zones.header.forDisplayPage(pageNum, zones.mirrorEven, isLandscape)
@@ -1134,7 +1151,7 @@ object OcrClient {
         config: OcrConfig,
         httpClient: OkHttpClient = defaultHttpClient,
     ): OcrRecognizeResult {
-        if (isBuiltinModeDisabled(config)) {
+        if (!isOfflineMode(config) && isBuiltinModeDisabled(config)) {
             return OcrRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
         }
         return autoIndexMutex.withLock {
@@ -1155,6 +1172,19 @@ object OcrClient {
         format: String = "text",
         httpClient: OkHttpClient = defaultHttpClient,
     ): OcrRecognizeResult {
+        if (isOfflineMode(config)) {
+            if (imageBytes.isEmpty()) {
+                return OcrRecognizeResult(ok = false, error = "图片数据无效", code = "INVALID_IMAGE")
+            }
+            if (imageBytes.size > MAX_RAW_UPLOAD_BYTES) {
+                return OcrRecognizeResult(ok = false, error = "文件体积过大", code = "PAYLOAD_TOO_LARGE")
+            }
+            return OfflineAiEngine.recognizeBytes(
+                bytes = imageBytes,
+                mime = mime,
+                format = format,
+            )
+        }
         if (isBuiltinModeDisabled(config)) {
             return OcrRecognizeResult(ok = false, error = "连接失败", code = "CONNECTION_ERROR")
         }

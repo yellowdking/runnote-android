@@ -1,6 +1,8 @@
 package com.yellowdking.runnote.data
 
+import android.content.Context
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +53,7 @@ data class VoiceConfig(
 ) {
     val configured: Boolean
         get() = when (normalizeVoiceMode(mode)) {
+            RelayGateManager.MODE_OFFLINE -> true
             "builtin_cn" -> VoiceClient.hasBuiltinVoice()
             "custom" -> host.isNotBlank()
             else -> false
@@ -77,7 +80,10 @@ data class TranscriptSegment(
     val startMs: Long = 0L,
     val endMs: Long = 0L,
     val text: String = "",
-)
+) {
+    val start: Double get() = startMs / 1000.0
+    val end: Double get() = endMs / 1000.0
+}
 
 @Serializable
 data class VoiceTranslation(
@@ -126,6 +132,8 @@ data class VoiceTranscribeResult(
     val text: String = "",
     val segments: List<TranscriptSegment> = emptyList(),
     val durationSec: Double = 0.0,
+    val language: String = "zh",
+    val elapsedMs: Long = 0L,
     val error: String = "",
     val code: String = "",
 )
@@ -382,6 +390,9 @@ object VoiceClient {
     }
 
     fun hasBuiltinVoice(): Boolean = unsealBuiltinEndpoint().first.isNotEmpty()
+
+    private fun isOfflineMode(config: VoiceConfig): Boolean =
+        normalizeVoiceMode(config.mode) == RelayGateManager.MODE_OFFLINE
 
     private fun isBuiltinModeDisabled(config: VoiceConfig): Boolean =
         RelayGateManager.isOutboundBlocked(config.mode)
@@ -673,7 +684,11 @@ object VoiceClient {
     suspend fun ping(
         config: VoiceConfig,
         httpClient: OkHttpClient = defaultHttpClient,
+        context: Context? = null,
     ): VoicePingResult = withContext(Dispatchers.IO) {
+        if (isOfflineMode(config)) {
+            return@withContext OfflineAiEngine.pingVoice(context)
+        }
         if (isBuiltinModeDisabled(config)) {
             return@withContext VoicePingResult(ok = false, error = "连接失败", code = "ERR_UNREACHABLE")
         }
@@ -721,7 +736,22 @@ object VoiceClient {
         config: VoiceConfig = VoiceConfig(),
         lang: String = "zh",
         httpClient: OkHttpClient = defaultHttpClient,
+        context: Context? = null,
     ): VoiceTranscribeResult = withContext(Dispatchers.IO) {
+        if (isOfflineMode(config)) {
+            if (audioBytes.isEmpty()) {
+                return@withContext VoiceTranscribeResult(ok = false, error = "录音数据为空", code = "ERR_EMPTY")
+            }
+            if (audioBytes.size > MAX_AUDIO_UPLOAD_BYTES) {
+                return@withContext VoiceTranscribeResult(ok = false, error = "单段音频体积超限", code = "ERR_TOO_LARGE")
+            }
+            return@withContext OfflineAiEngine.transcribeAudio(
+                context = context,
+                audioBytes = audioBytes,
+                lang = lang,
+                mime = mime,
+            )
+        }
         if (isBuiltinModeDisabled(config)) {
             return@withContext VoiceTranscribeResult(ok = false, error = "连接失败", code = "ERR_UNREACHABLE")
         }
@@ -794,6 +824,13 @@ object VoiceClient {
         config: VoiceConfig = VoiceConfig(),
         httpClient: OkHttpClient = defaultHttpClient,
     ): VoiceTranslateResult = withContext(Dispatchers.IO) {
+        if (isOfflineMode(config)) {
+            return@withContext OfflineAiEngine.translateText(
+                text = text,
+                targetLang = targetLang,
+                sourceLang = sourceLang,
+            )
+        }
         if (isBuiltinModeDisabled(config)) {
             return@withContext VoiceTranslateResult(ok = false, error = "连接失败", code = "ERR_UNREACHABLE")
         }
