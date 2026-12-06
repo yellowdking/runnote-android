@@ -53,9 +53,9 @@ fun RelayStatusDot(
 
 /**
  * Reusable minimalist relay mode selector encapsulating:
- * - "官方默认" / "自定义中继" segmented pill
+ * - Optional "本地离线" + "官方默认" / "自定义中继" segmented pill
  * - 7-tap [SevenTapDetector] + "口令验证" [AlertDialog]
- * - Status dot + status text + "测试" button
+ * - Status dot + status text + optional trailing pill + "测试" button
  * - Custom host/URI (+ optional port) input & save row
  */
 @Composable
@@ -64,11 +64,14 @@ fun RelayModeSelectorCard(
     statusText: String,
     pingOk: Boolean?,
     busy: Boolean,
+    allowOffline: Boolean = false,
+    onSelectOfflineTab: () -> Unit = {},
     onSelectBuiltinTab: () -> Unit,
     onSelectCustomTab: () -> Unit,
     onToggleCnMode: (verifiedPasscode: String?) -> Unit,
     onInvalidPasscode: () -> Unit = {},
     onTestClick: () -> Unit,
+    trailingStatusAction: (@Composable () -> Unit)? = null,
     isCnUnlocked: Boolean = RelayGateManager.normalizeMode(mode) == RelayGateManager.MODE_BUILTIN_CN,
     customHost: String = "",
     onCustomHostChange: (String) -> Unit = {},
@@ -93,25 +96,50 @@ fun RelayModeSelectorCard(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val pillOptions = if (allowOffline) {
+            listOf(
+                RelayGateManager.MODE_OFFLINE to "本地离线",
+                RelayGateManager.MODE_BUILTIN to "官方默认",
+                RelayGateManager.MODE_CUSTOM to "自定义中继",
+            )
+        } else {
+            listOf(
+                RelayGateManager.MODE_BUILTIN to "官方默认",
+                RelayGateManager.MODE_CUSTOM to "自定义中继",
+            )
+        }
+        val selectedPillKey = when {
+            allowOffline && normalizedMode == RelayGateManager.MODE_OFFLINE -> RelayGateManager.MODE_OFFLINE
+            normalizedMode == RelayGateManager.MODE_CUSTOM -> RelayGateManager.MODE_CUSTOM
+            else -> RelayGateManager.MODE_BUILTIN
+        }
+
         PillToggleGroup(
-            options = listOf("builtin" to "官方默认", "custom" to "自定义中继"),
-            selectedKey = if (normalizedMode == RelayGateManager.MODE_CUSTOM) "custom" else "builtin",
+            options = pillOptions,
+            selectedKey = selectedPillKey,
             onSelect = { key ->
                 if (busy) return@PillToggleGroup
-                if (key == "builtin") {
-                    if (tapDetector.registerTap()) {
-                        if (isCnUnlocked) {
-                            onToggleCnMode(null)
-                        } else {
-                            passcodeDraft = ""
-                            showPasscodeDialog = true
-                        }
-                        return@PillToggleGroup
+                when (key) {
+                    RelayGateManager.MODE_OFFLINE -> {
+                        tapDetector.reset()
+                        onSelectOfflineTab()
                     }
-                    onSelectBuiltinTab()
-                } else {
-                    tapDetector.reset()
-                    onSelectCustomTab()
+                    RelayGateManager.MODE_BUILTIN -> {
+                        if (tapDetector.registerTap()) {
+                            if (isCnUnlocked) {
+                                onToggleCnMode(null)
+                            } else {
+                                passcodeDraft = ""
+                                showPasscodeDialog = true
+                            }
+                            return@PillToggleGroup
+                        }
+                        onSelectBuiltinTab()
+                    }
+                    else -> {
+                        tapDetector.reset()
+                        onSelectCustomTab()
+                    }
                 }
             },
         )
@@ -132,11 +160,17 @@ fun RelayModeSelectorCard(
                     color = colors.textSecondary,
                 )
             }
-            TextButton(
-                enabled = !busy,
-                onClick = onTestClick,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("测试", color = colors.accent)
+                trailingStatusAction?.invoke()
+                TextButton(
+                    enabled = !busy,
+                    onClick = onTestClick,
+                ) {
+                    Text("测试", color = colors.accent)
+                }
             }
         }
 

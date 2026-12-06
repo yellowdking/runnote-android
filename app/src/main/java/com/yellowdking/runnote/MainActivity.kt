@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteSummary
@@ -131,6 +132,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        OfflineAiEngine.init(applicationContext)
 
         lastUserInteractionElapsedMs = SystemClock.elapsedRealtime()
         vault = VaultManager(File(filesDir, "RunNoteConfig"))
