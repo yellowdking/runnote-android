@@ -984,20 +984,34 @@ internal fun importDocAttachmentFromUri(
         }
     }
     val rawMime = context.contentResolver.getType(uri)?.trim().orEmpty()
-    val (normMime, ext) = OfficeCodec.normalizeMimeAndExt(displayName, rawMime)
-    val finalName = displayName.ifEmpty { "文档$ext" }
     val bytes = context.contentResolver.openInputStream(uri)?.use {
         readStreamBounded(it, 40 * 1024 * 1024)
     } ?: error("文档体积超出上限")
     if (bytes.isEmpty()) error("文档内容为空")
+
+    val isPdfBytes = OfficeCodec.isPdfHeader(bytes)
+    val (normMime, ext) = if (isPdfBytes) {
+        OfficeCodec.PDF_MIME to ".pdf"
+    } else {
+        OfficeCodec.normalizeMimeAndExt(displayName, rawMime)
+    }
+    val finalName = when {
+        displayName.isEmpty() -> if (isPdfBytes) "文档.pdf" else "文档$ext"
+        isPdfBytes && !displayName.endsWith(".pdf", ignoreCase = true) -> "$displayName.pdf"
+        else -> displayName
+    }
+    val kind = if (isPdfBytes) "pdf" else OfficeCodec.classifyDocKind(finalName, normMime)
+    val pageCount = if (kind == "pdf") OfficeCodec.inspectPdfPageCount(bytes).coerceAtLeast(1) else 0
     val (aid, savedMime) = vault.saveAsset(bytes, normMime)
     val docId = "doc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
     return DocAttachmentData(
         id = docId,
         assetId = aid,
         fileName = finalName,
-        mime = savedMime,
-        docKind = OfficeCodec.classifyDocKind(finalName, savedMime),
+        mime = if (kind == "pdf") OfficeCodec.PDF_MIME else savedMime,
+        docKind = kind,
+        docType = kind,
+        pageCount = pageCount,
         sizeBytes = bytes.size.toLong(),
         updatedAt = utcNowIso(),
     )
