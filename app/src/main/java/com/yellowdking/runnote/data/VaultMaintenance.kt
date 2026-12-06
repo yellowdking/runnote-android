@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.data
 
+import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -52,8 +53,8 @@ internal fun rankVaultSearchResults(
         if (entry.trashed) continue
         val titleL = entry.title.lowercase()
         val tagsL = entry.tags.joinToString(" ").lowercase()
-        val bodyL = entry.searchText.lowercase()
-        val ocrL = entry.ocrText.lowercase()
+        val bodyL = if (entry.noteLocked) "" else entry.searchText.lowercase()
+        val ocrL = if (entry.noteLocked) "" else entry.ocrText.lowercase()
         val haystack = "$titleL\n$tagsL\n$bodyL\n$ocrL"
         if (!terms.all { it in haystack }) continue
 
@@ -93,7 +94,8 @@ internal fun rankVaultSearchResults(
                 "content"
             }
         }
-        scored.add(score to SearchResult(summary = entry, snippet = snippet, matchSource = matchSource))
+        val finalSnippet = if (entry.noteLocked) "已加锁" else snippet
+        scored.add(score to SearchResult(summary = entry, snippet = finalSnippet, matchSource = matchSource))
     }
     return scored
         .sortedWith(compareByDescending<Pair<Int, SearchResult>> { it.first }.thenByDescending { it.second.summary.updatedAt })
@@ -978,12 +980,13 @@ internal fun mergeIncomingSyncNoteInternal(
     } else {
         UUID.randomUUID().toString()
     }
-    val inc = incomingNote.copy(id = cleanId, type = ntype, content = normContent)
+    val incLock = NotePrivacyLockEngine.normalizeNoteLock(incomingNote.noteLock)
+    val inc = incomingNote.copy(id = cleanId, type = ntype, content = normContent, noteLock = incLock)
     val incNormHash = computeNoteContentHash(inc)
     val incHash = incomingContentHash.ifBlank { incNormHash }
     val incBase = incomingBaseHash.trim()
     val incRev = incomingRev.coerceAtLeast(inc.syncMeta.rev).coerceAtLeast(1)
-    val incOcrText = incomingOcrText.trim().take(4000)
+    val incOcrText = incomingOcrText.trim().ifEmpty { inc.syncMeta.ocrText.trim() }.take(4000)
     val incOcrAids = (incomingOcrAssetIds + inc.syncMeta.ocrAssetIds)
         .map { it.trim().lowercase() }
         .filter { ASSET_ID_REGEX.matches(it) }
@@ -1027,6 +1030,8 @@ internal fun mergeIncomingSyncNoteInternal(
     }
 
     val localNote = getNoteFn(cleanId)
+    val localLock = NotePrivacyLockEngine.normalizeNoteLock(localNote.noteLock)
+    val lockChanged = incLock != localLock
     val localSync = normalizeSyncMeta(localNote.syncMeta, localNote)
     val localHash = computeNoteContentHash(localNote)
     val prevPeer = localSync.peers[peerKey]
@@ -1034,9 +1039,11 @@ internal fun mergeIncomingSyncNoteInternal(
     val peerLastHash = prevPeer?.peerLastHash.orEmpty()
 
     if (
-        incHash == localHash ||
-        incNormHash == localHash ||
-        (peerLastHash.isNotEmpty() && incHash == peerLastHash && localHash == lastSyncedHash)
+        !lockChanged && (
+            incHash == localHash ||
+                incNormHash == localHash ||
+                (peerLastHash.isNotEmpty() && incHash == peerLastHash && localHash == lastSyncedHash)
+            )
     ) {
         val mergedAids = (localSync.ocrAssetIds + incOcrAids).distinct()
         val trashedChanged = inc.trashed != localNote.trashed
@@ -1085,6 +1092,7 @@ internal fun mergeIncomingSyncNoteInternal(
             title = inc.title.trim().ifEmpty { localNote.title },
             tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
             content = inc.content,
+            noteLock = incLock,
             trashed = inc.trashed,
             trashedAt = resolvedTrashedAt,
             pinned = if (inc.trashed) false else localNote.pinned,
@@ -1092,7 +1100,7 @@ internal fun mergeIncomingSyncNoteInternal(
         )
         val savedHash = computeNoteContentHash(mergedNoteBase)
         val mergedRev = maxOf(localSync.rev, incRev)
-        val prevOcr = (index[cleanId]?.ocrText ?: localSync.ocrText).take(4000)
+        val prevOcr = (index[cleanId]?.ocrText?.ifEmpty { null } ?: localSync.ocrText).take(4000)
         val mergedOcr = incOcrText.ifEmpty { prevOcr }
         val mergedNote = mergedNoteBase.copy(
             syncMeta = localSync.copy(
@@ -1121,7 +1129,7 @@ internal fun mergeIncomingSyncNoteInternal(
     } else {
         inc.updatedAt >= localNote.updatedAt
     }
-    val existingOcr = (index[cleanId]?.ocrText ?: localSync.ocrText).take(4000)
+    val existingOcr = (index[cleanId]?.ocrText?.ifEmpty { null } ?: localSync.ocrText).take(4000)
 
     if (incomingWinsMain) {
         val copyNote = createNoteInternalFn(
@@ -1135,6 +1143,7 @@ internal fun mergeIncomingSyncNoteInternal(
                 sortOrder = localNote.sortOrder + 1.0,
                 content = localNote.content,
                 conflictOf = cleanId,
+                noteLock = localLock,
             ),
             existingOcr,
             true,
@@ -1145,6 +1154,7 @@ internal fun mergeIncomingSyncNoteInternal(
             title = inc.title.trim().ifEmpty { localNote.title },
             tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
             content = inc.content,
+            noteLock = incLock,
             updatedAt = inc.updatedAt.ifBlank { utcNowIso() },
         )
         val savedHash = computeNoteContentHash(mainBase)
@@ -1185,6 +1195,7 @@ internal fun mergeIncomingSyncNoteInternal(
             sortOrder = localNote.sortOrder + 1.0,
             content = inc.content,
             conflictOf = cleanId,
+            noteLock = incLock,
         ),
         incOcrText,
         true,
