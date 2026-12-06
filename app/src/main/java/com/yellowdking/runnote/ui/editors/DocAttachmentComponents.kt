@@ -661,7 +661,7 @@ internal fun DocPreviewAndEditDialog(
                                     val sheets = if (isEditing) draftSheets else p.sheets
                                     val safeShIdx = curSheetIdx.coerceIn(0, (sheets.size - 1).coerceAtLeast(0))
                                     val curSheet = sheets.getOrElse(safeShIdx) { OfficeSheetData("Sheet1", listOf(listOf(""))) }
-                                    val rows = curSheet.rows.ifEmpty { listOf(listOf("") }
+                                    val rows = curSheet.rows.ifEmpty { listOf(listOf("")) }
                                     val colCount = rows.maxOf { it.size }.coerceAtLeast(1)
 
                                     Column(
