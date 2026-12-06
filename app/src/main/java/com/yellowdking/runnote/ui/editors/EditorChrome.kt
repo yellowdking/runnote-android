@@ -30,10 +30,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.RestoreFromTrash
@@ -146,6 +148,8 @@ data class EditorChromeHost(
     val awaitPendingSave: (suspend () -> Unit)? = null,
     val onFlushPending: (() -> Unit)? = null,
     val onShareText: (() -> Unit)? = null,
+    val onExportPdf: (() -> Unit)? = null,
+    val onExportLongImage: (() -> Unit)? = null,
     val onNoteRestored: ((Note) -> Unit)? = null,
     val onRestoreFromTrash: (() -> Unit)? = null,
     val onPermanentDelete: (() -> Unit)? = null,
@@ -234,6 +238,8 @@ fun EditorTopBar(
     onDeleteNote: () -> Unit,
     vault: VaultManager? = null,
     onShareText: (() -> Unit)? = null,
+    onExportPdf: (() -> Unit)? = null,
+    onExportLongImage: (() -> Unit)? = null,
     onNoteRestored: ((Note) -> Unit)? = null,
     onRestoreFromTrash: (() -> Unit)? = null,
     onPermanentDelete: (() -> Unit)? = null,
@@ -246,6 +252,8 @@ fun EditorTopBar(
     val effAwaitPendingSave = host.awaitPendingSave
     val effOnFlushPending = onFlushPending ?: host.onFlushPending
     val effOnShareText = onShareText ?: host.onShareText
+    val effOnExportPdf = onExportPdf ?: host.onExportPdf
+    val effOnExportLongImage = onExportLongImage ?: host.onExportLongImage
     val effOnNoteRestored = onNoteRestored ?: host.onNoteRestored
     val effOnRestoreFromTrash = onRestoreFromTrash ?: host.onRestoreFromTrash
     val effOnPermanentDelete = onPermanentDelete ?: host.onPermanentDelete
@@ -445,6 +453,32 @@ fun EditorTopBar(
                                 menuExpanded = false
                                 effOnFlushPending?.invoke()
                                 showHistorySheet = true
+                            },
+                        )
+                    }
+                    if (effOnExportPdf != null) {
+                        DropdownMenuItem(
+                            text = { Text("导出 PDF", color = colors.textPrimary) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, tint = colors.textSecondary)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                effOnFlushPending?.invoke()
+                                effOnExportPdf()
+                            },
+                        )
+                    }
+                    if (effOnExportLongImage != null) {
+                        DropdownMenuItem(
+                            text = { Text("导出长图", color = colors.textPrimary) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null, tint = colors.textSecondary)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                effOnFlushPending?.invoke()
+                                effOnExportLongImage()
                             },
                         )
                     }

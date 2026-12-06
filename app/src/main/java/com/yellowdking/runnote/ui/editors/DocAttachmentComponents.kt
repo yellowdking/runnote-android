@@ -100,10 +100,11 @@ private fun docKindLabel(kind: String): String = when (kind) {
 @Composable
 private fun DocKindBadge(kind: String) {
     val colors = RunNoteTheme.colors
+    val coralRed = if (colors.isDark) Color(0xFFFF6B61) else Color(0xFFE05248)
     val (bg, fg) = when (kind) {
         "sheet" -> colors.accent.copy(alpha = 0.16f) to colors.accent
         "ppt" -> colors.amber.copy(alpha = 0.18f) to colors.amber
-        "pdf" -> colors.danger.copy(alpha = 0.15f) to colors.danger
+        "pdf" -> coralRed.copy(alpha = 0.16f) to coralRed
         else -> Color(0xFF3B7DD8).copy(alpha = 0.16f) to Color(0xFF3B7DD8)
     }
     val iconVec = when (kind) {
@@ -211,7 +212,31 @@ internal fun InlineDocAttachmentCard(
         }
     }
 
+    val isPdf = doc.isPdf
+    val effKind = if (isPdf) "pdf" else doc.docKind
+    var resolvedPdfPages by remember(doc.assetId, doc.pageCount) { mutableIntStateOf(doc.pageCount) }
+
+    LaunchedEffect(doc.assetId, isPdf, doc.pageCount) {
+        if (isPdf && doc.pageCount <= 0 && doc.assetId.isNotBlank()) {
+            val inspected = withContext(Dispatchers.IO) {
+                runCatching {
+                    val (raw, _) = vault.getAssetBytes(doc.assetId)
+                    OfficeCodec.inspectPdfPageCount(raw)
+                }.getOrDefault(0)
+            }
+            if (inspected > 0) {
+                resolvedPdfPages = inspected
+            }
+        }
+    }
+
     val sizeTxt = remember(doc.sizeBytes) { OfficeCodec.formatDocSize(doc.sizeBytes) }
+    val metaSubtitle = remember(isPdf, resolvedPdfPages, sizeTxt) {
+        buildList {
+            if (isPdf && resolvedPdfPages > 0) add("${resolvedPdfPages} 页")
+            if (sizeTxt.isNotEmpty()) add(sizeTxt)
+        }.joinToString(" · ")
+    }
 
     Surface(
         shape = RoundedCornerShape(RunNoteRadii.card),
@@ -232,7 +257,7 @@ internal fun InlineDocAttachmentCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            DocKindBadge(doc.docKind)
+            DocKindBadge(effKind)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = doc.fileName,
@@ -242,9 +267,9 @@ internal fun InlineDocAttachmentCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (sizeTxt.isNotEmpty()) {
+                if (metaSubtitle.isNotEmpty()) {
                     Text(
-                        text = sizeTxt,
+                        text = metaSubtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textMuted,
                     )
@@ -254,7 +279,16 @@ internal fun InlineDocAttachmentCard(
                 onClick = {
                     if (doc.assetId.isBlank()) return@TextButton
                     scope.launch {
-                        val res = runCatching { exportDocToCacheFile(context, vault, doc.assetId, doc.fileName) }.getOrNull()
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching {
+                                if (isPdf && doc.pdfAnnotationsJson.isNotBlank()) {
+                                    val (raw, _) = vault.getAssetBytes(doc.assetId)
+                                    compositePdfBytesToFile(context, raw, doc.fileName, doc.pdfAnnotationsJson) to OfficeCodec.PDF_MIME
+                                } else {
+                                    exportDocToCacheFile(context, vault, doc.assetId, doc.fileName)
+                                }
+                            }.getOrNull()
+                        }
                         if (res != null) {
                             launchExternalDocIntent(context, res.first, res.second, shareMode = true, onMessage = onMessage)
                         } else {
@@ -278,20 +312,34 @@ internal fun InlineDocAttachmentCard(
     }
 
     if (showModal) {
-        DocPreviewAndEditDialog(
-            doc = doc,
-            vault = vault,
-            readOnly = readOnly,
-            startInEditMode = modalStartInEdit,
-            onSaved = { updated ->
-                onUpdateDoc?.invoke(updated)
-            },
-            onDismiss = {
-                showModal = false
-                modalStartInEdit = false
-            },
-            onMessage = onMessage,
-        )
+        if (isPdf) {
+            PdfAttachmentViewerDialog(
+                doc = doc,
+                vault = vault,
+                readOnly = readOnly,
+                onSaved = onUpdateDoc,
+                onDismiss = {
+                    showModal = false
+                    modalStartInEdit = false
+                },
+                onMessage = onMessage,
+            )
+        } else {
+            DocPreviewAndEditDialog(
+                doc = doc,
+                vault = vault,
+                readOnly = readOnly,
+                startInEditMode = modalStartInEdit,
+                onSaved = { updated ->
+                    onUpdateDoc?.invoke(updated)
+                },
+                onDismiss = {
+                    showModal = false
+                    modalStartInEdit = false
+                },
+                onMessage = onMessage,
+            )
+        }
     }
 }
 
