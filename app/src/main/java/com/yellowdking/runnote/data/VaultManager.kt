@@ -69,8 +69,15 @@ class VaultManager internal constructor(
     )
 
     companion object {
+        @Volatile
+        var onMutationListener: ((File) -> Unit)? = null
+
         fun extractSearchAndExcerpt(note: Note): Pair<String, String> =
             NoteBlockRegistry.extractNoteSearchAndExcerpt(note)
+    }
+
+    private fun notifyVaultMutated() {
+        runCatching { onMutationListener?.invoke(dataDir) }
     }
 
     private val lock = ReentrantLock()
@@ -152,6 +159,7 @@ class VaultManager internal constructor(
             val blob = VaultCrypto.encryptJson(IndexEnvelope(version = 2, notes = index.toMap()), key, VaultCrypto.KIND_INDEX, "index")
             VaultCrypto.atomicWriteBytes(indexFile, blob)
         }
+        notifyVaultMutated()
     }
 
     private fun noteFile(noteId: String): File {
@@ -372,6 +380,24 @@ class VaultManager internal constructor(
         }
     }
 
+    fun reloadIndexFromDisk(): Boolean = lock.withLock {
+        if (dek == null) return@withLock false
+        withDek { key ->
+            if (indexFile.isFile) {
+                try {
+                    val loaded = VaultCrypto.decryptJson<IndexEnvelope>(indexFile.readBytes(), key, VaultCrypto.KIND_INDEX, "index")
+                    index.clear()
+                    index.putAll(loaded.notes)
+                } catch (_: VaultCorruptionException) {
+                    rebuildIndexFromNotes()
+                }
+            } else {
+                rebuildIndexFromNotes()
+            }
+            true
+        }
+    }
+
     fun lock(): VaultStatus = lock.withLock {
         val mf = manifest ?: readManifest()
         if (mf?.authMode == "local") {
@@ -386,7 +412,9 @@ class VaultManager internal constructor(
         config = AppConfig()
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
-        status()
+        val st = status()
+        notifyVaultMutated()
+        st
     }
 
     fun forceClearMemory() = lock.withLock {
@@ -468,7 +496,9 @@ class VaultManager internal constructor(
             RunNoteJson.encodeToString(newManifest).toByteArray(Charsets.UTF_8),
         )
         manifest = newManifest
-        status()
+        val st = status()
+        notifyVaultMutated()
+        st
     }
 
     fun removePassword(currentPassword: String): VaultStatus = lock.withLock {
@@ -529,7 +559,9 @@ class VaultManager internal constructor(
         manifest = newManifest
         config = config.copy(idleLockMin = 0)
         persistConfig()
-        status()
+        val st = status()
+        notifyVaultMutated()
+        st
     }
 
     private fun pruneManifestBackups(keep: Int) {
@@ -778,6 +810,226 @@ class VaultManager internal constructor(
             content = content ?: defaultContentForType(ntype),
         )
         createNoteInternal(note, persistIdx = true)
+    }
+
+    private fun resolveQuickInboxNotebookId(): String? {
+        return config.notebooks.firstOrNull { it.id == "nb-inbox" }?.id
+            ?: config.notebooks.firstOrNull { it.name == "随手记" }?.id
+            ?: config.notebooks.firstOrNull()?.id
+    }
+
+    fun captureQuickNote(
+        rawText: String,
+        extraTags: List<String> = emptyList(),
+        imageBytes: ByteArray? = null,
+        imageMime: String = "image/png",
+        appendToDaily: Boolean = false,
+        notebookId: String? = null,
+        dateStr: String = QuickCaptureHelper.todayDateString(),
+        timeStr: String = QuickCaptureHelper.nowTimeHmString(),
+    ): Note = lock.withLock {
+        requireUnlocked()
+        val parsed = QuickCaptureHelper.parseQuickInput(rawText)
+        val mergedTags = (
+            parsed.tags + extraTags.map { it.trim().removePrefix("#").trim() }
+            ).filter { it.isNotEmpty() }.distinct()
+        val hasImage = imageBytes != null && imageBytes.isNotEmpty()
+        if (parsed.body.isBlank() && !hasImage && mergedTags.isEmpty()) {
+            throw IllegalArgumentException("内容不能为空")
+        }
+
+        val savedImageAssetId: String? = if (hasImage) {
+            saveAsset(imageBytes!!, imageMime).first
+        } else {
+            null
+        }
+
+        val entryMarkdown = buildString {
+            if (parsed.body.isNotBlank()) {
+                append(parsed.body)
+            } else if (!hasImage && mergedTags.isNotEmpty()) {
+                append(mergedTags.joinToString(" ") { "#$it" })
+            }
+            if (savedImageAssetId != null) {
+                if (isNotEmpty()) append("\n\n")
+                append("![图片](asset://$savedImageAssetId)")
+            }
+        }
+
+        val targetNb = notebookId ?: resolveQuickInboxNotebookId()
+        if (!appendToDaily) {
+            val standaloneTitle = when {
+                parsed.body.isNotBlank() -> parsed.suggestedTitle
+                savedImageAssetId != null -> "速记图片 ${timeStr.trim()}".trim()
+                else -> parsed.suggestedTitle
+            }
+            return@withLock createNote(
+                type = "text",
+                title = standaloneTitle,
+                notebookId = targetNb,
+                tags = mergedTags,
+                content = buildJsonObject {
+                    put("html", markdownToHtml(entryMarkdown))
+                    put("markdown", entryMarkdown)
+                    put("embeds", buildJsonArray {})
+                },
+            )
+        }
+
+        val dailyTitle = QuickCaptureHelper.dailySummaryTitle(dateStr)
+        val stampedBlock = "**${timeStr.trim()}**\n$entryMarkdown"
+        val existingSummary = listNotes(trashed = false, type = "text")
+            .firstOrNull { it.title.trim() == dailyTitle }
+
+        if (existingSummary == null) {
+            return@withLock createNote(
+                type = "text",
+                title = dailyTitle,
+                notebookId = targetNb,
+                tags = mergedTags,
+                content = buildJsonObject {
+                    put("html", markdownToHtml(stampedBlock))
+                    put("markdown", stampedBlock)
+                    put("embeds", buildJsonArray {})
+                },
+            )
+        }
+
+        val existingNote = getNote(existingSummary.id)
+        val existingMd = stripLegacyDiagramFooterMarkdown(
+            existingNote.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        ).trimEnd()
+        val nextMd = if (existingMd.isEmpty()) stampedBlock else "$existingMd\n\n$stampedBlock"
+        val nextContent = buildJsonObject {
+            for ((k, v) in existingNote.content) {
+                put(k, v)
+            }
+            put("markdown", nextMd)
+            put("html", markdownToHtml(nextMd))
+            if ("embeds" !in existingNote.content) {
+                put("embeds", buildJsonArray {})
+            }
+        }
+        val combinedTags = (existingNote.tags + mergedTags).distinct()
+        saveNote(existingNote.copy(tags = combinedTags, content = nextContent))
+        getNote(existingNote.id)
+    }
+
+    fun captureQuickVoice(
+        audioBytes: ByteArray,
+        durationMs: Long,
+        mime: String = "audio/mp4",
+        rawNoteText: String = "",
+        appendToDaily: Boolean = false,
+        notebookId: String? = null,
+        dateStr: String = QuickCaptureHelper.todayDateString(),
+        timeStr: String = QuickCaptureHelper.nowTimeHmString(),
+    ): Note = lock.withLock {
+        requireUnlocked()
+        require(audioBytes.isNotEmpty()) { "录音为空" }
+        val (aid, resolvedMime) = saveAsset(audioBytes, mime)
+        val parsed = QuickCaptureHelper.parseQuickInput(rawNoteText)
+        val safeDur = durationMs.coerceAtLeast(500L)
+        val nowIso = utcNowIso()
+        val targetNb = notebookId ?: resolveQuickInboxNotebookId()
+
+        if (!appendToDaily) {
+            val voiceTitle = if (parsed.body.isNotBlank()) {
+                parsed.suggestedTitle
+            } else {
+                "录音 ${dateStr.trim()} ${timeStr.trim()}".trim()
+            }
+            val clipData = VoiceClipData(
+                id = "voice",
+                title = voiceTitle,
+                segments = listOf(
+                    VoiceSegment(
+                        assetId = aid,
+                        mime = resolvedMime,
+                        durationMs = safeDur,
+                        createdAt = nowIso,
+                    )
+                ),
+                durationMs = safeDur,
+                summaryNote = parsed.body,
+            )
+            return@withLock createNote(
+                type = "voice",
+                title = voiceTitle,
+                notebookId = targetNb,
+                tags = parsed.tags,
+                content = encodeVoiceNoteContent(clipData, includeClipMeta = false),
+            )
+        }
+
+        val dailyTitle = QuickCaptureHelper.dailySummaryTitle(dateStr)
+        val clipId = "vc-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val clipTitle = if (parsed.body.isNotBlank()) parsed.suggestedTitle else "录音 ${timeStr.trim()}".trim()
+        val newClip = VoiceClipData(
+            id = clipId,
+            title = clipTitle,
+            segments = listOf(
+                VoiceSegment(
+                    assetId = aid,
+                    mime = resolvedMime,
+                    durationMs = safeDur,
+                    createdAt = nowIso,
+                )
+            ),
+            durationMs = safeDur,
+            summaryNote = parsed.body,
+        )
+        val entryBody = if (parsed.body.isNotBlank()) {
+            "${parsed.body}\n![语音](voice://$clipId)"
+        } else {
+            "![语音](voice://$clipId)"
+        }
+        val stampedBlock = "**${timeStr.trim()}**\n$entryBody"
+        val existingSummary = listNotes(trashed = false, type = "text")
+            .firstOrNull { it.title.trim() == dailyTitle }
+
+        if (existingSummary == null) {
+            return@withLock createNote(
+                type = "text",
+                title = dailyTitle,
+                notebookId = targetNb,
+                tags = parsed.tags,
+                content = buildJsonObject {
+                    put("html", markdownToHtml(stampedBlock))
+                    put("markdown", stampedBlock)
+                    put("embeds", buildJsonArray {})
+                    put("voiceClips", buildJsonArray {
+                        add(encodeVoiceNoteContent(newClip, includeClipMeta = true))
+                    })
+                },
+            )
+        }
+
+        val existingNote = getNote(existingSummary.id)
+        val existingMd = stripLegacyDiagramFooterMarkdown(
+            existingNote.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        ).trimEnd()
+        val nextMd = if (existingMd.isEmpty()) stampedBlock else "$existingMd\n\n$stampedBlock"
+        val existingClips = parseTextVoiceClips(existingNote.content)
+        val allClips = existingClips + newClip
+        val nextContent = buildJsonObject {
+            for ((k, v) in existingNote.content) {
+                put(k, v)
+            }
+            put("markdown", nextMd)
+            put("html", markdownToHtml(nextMd))
+            if ("embeds" !in existingNote.content) {
+                put("embeds", buildJsonArray {})
+            }
+            put("voiceClips", buildJsonArray {
+                allClips.forEach { vc ->
+                    add(encodeVoiceNoteContent(vc, includeClipMeta = true))
+                }
+            })
+        }
+        val combinedTags = (existingNote.tags + parsed.tags).distinct()
+        saveNote(existingNote.copy(tags = combinedTags, content = nextContent))
+        getNote(existingNote.id)
     }
 
     fun saveNote(note: Note, skipAutoHistory: Boolean = false): NoteSummary = lock.withLock {
@@ -1567,6 +1819,7 @@ class VaultManager internal constructor(
             return if (st.authMode == "local") {
                 pendingSyncStateMigration = preservedSyncPlain
                 unlock("")
+                notifyVaultMutated()
                 RestoreResult(status = status(), needsUnlock = false)
             } else {
                 if (sealedMigrationOk && preservedSyncPlain != null) {
@@ -1575,6 +1828,7 @@ class VaultManager internal constructor(
                 } else {
                     pendingSyncStateMigration = preservedSyncPlain
                 }
+                notifyVaultMutated()
                 RestoreResult(status = st, needsUnlock = true)
             }
         } finally {
