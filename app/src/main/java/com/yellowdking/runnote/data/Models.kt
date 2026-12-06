@@ -62,6 +62,7 @@ data class OcrConfig(
 ) {
     val configured: Boolean
         get() = when (normalizeOcrMode(mode)) {
+            RelayGateManager.MODE_OFFLINE -> true
             "builtin_cn" -> OcrClient.hasBuiltinOcr()
             "custom" -> host.isNotBlank()
             else -> false
