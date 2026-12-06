@@ -910,7 +910,11 @@ internal fun buildSerializedTextNote(
             }
         }
     }
+    val knownKeys = setOf("html", "markdown", "embeds", "voiceClips", "docAttachments")
     val newContent = buildJsonObject {
+        for ((k, v) in base.content) {
+            if (k !in knownKeys) put(k, v)
+        }
         put("html", markdownToHtml(bodyWithAllPhotos))
         put("markdown", bodyWithAllPhotos)
         put("embeds", buildJsonArray {

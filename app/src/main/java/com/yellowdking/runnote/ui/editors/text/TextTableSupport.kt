@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.HorizontalRule
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
@@ -297,6 +298,7 @@ internal fun GfmTablePreviewBlock(
     accent: Color,
     codeBg: Color,
     highlightBg: Color,
+    onOpenWikiLink: ((String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val colCount = headers.size
@@ -333,11 +335,11 @@ internal fun GfmTablePreviewBlock(
                             .width(colWidths[c])
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        Text(
+                        WikiLinkAnnotatedText(
                             text = parseInlineMarkdown(headers[c], accent, codeBg, highlightBg),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
+                            onOpenWikiLink = onOpenWikiLink,
                         )
                     }
                     if (c < colCount - 1) {
@@ -361,10 +363,11 @@ internal fun GfmTablePreviewBlock(
                                 .width(colWidths[c])
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                         ) {
-                            Text(
+                            WikiLinkAnnotatedText(
                                 text = parseInlineMarkdown(r.getOrElse(c) { "" }, accent, codeBg, highlightBg),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = colors.textPrimary,
+                                onOpenWikiLink = onOpenWikiLink,
                             )
                         }
                         if (c < colCount - 1) {
@@ -534,6 +537,7 @@ internal fun TextEditorBottomBar(
     onOpenVoicePickerSheet: () -> Unit,
     onImportInlineAudio: () -> Unit,
     onOpenOcrSheet: () -> Unit,
+    onOpenWikiLinkPicker: () -> Unit = {},
     onSaveClick: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
@@ -595,6 +599,7 @@ internal fun TextEditorBottomBar(
                     FormatIconButton(Icons.Rounded.Code, "代码") { onWrapSelection("`", "`", "代码") }
                     FormatLabelButton("代码块") { onWrapSelection("\n```\n", "\n```\n", "代码") }
                     FormatLabelButton("表格") { onOpenTableDialog() }
+                    FormatLabelButton("关联") { onOpenWikiLinkPicker() }
                     FormatLabelButton("翻译") { onOpenTranslateSheet() }
                     FormatIconButton(Icons.Rounded.HorizontalRule, "分割线") { onInsertHorizontalRule() }
                 }
@@ -633,6 +638,16 @@ internal fun TextEditorBottomBar(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text("相册", color = colors.textPrimary)
+                    }
+                    TextButton(onClick = onOpenWikiLinkPicker) {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("关联", color = colors.textPrimary)
                     }
                     Box {
                         TextButton(onClick = { showDocMenu = true }) {

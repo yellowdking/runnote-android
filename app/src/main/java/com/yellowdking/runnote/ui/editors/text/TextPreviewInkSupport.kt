@@ -269,6 +269,7 @@ internal fun TextLockedPreviewSection(
     onPreviewAssetItem: (TextEmbedItem) -> Unit,
     onToggleTodoLine: (Int) -> Unit,
     onUpdateDoc: (DocAttachmentData) -> Unit,
+    onOpenWikiLink: ((String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var inkTool by remember { mutableStateOf("browse") }
@@ -359,6 +360,7 @@ internal fun TextLockedPreviewSection(
                 voiceClips = voiceClips,
                 docAttachments = docAttachments,
                 onUpdateDoc = onUpdateDoc,
+                onOpenWikiLink = onOpenWikiLink,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -404,6 +406,7 @@ internal fun MarkdownPreviewView(
     voiceClips: List<VoiceClipData> = emptyList(),
     docAttachments: List<DocAttachmentData> = emptyList(),
     onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
+    onOpenWikiLink: ((String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     if (markdown.isBlank()) {
@@ -475,12 +478,14 @@ internal fun MarkdownPreviewView(
                         accent = colors.accent,
                         codeBg = colors.bgInset,
                         highlightBg = highlightBg,
+                        onOpenWikiLink = onOpenWikiLink,
                     )
                 } else {
-                    Text(
+                    WikiLinkAnnotatedText(
                         text = parseInlineMarkdown(rawLine.trimEnd(), colors.accent, colors.bgInset, highlightBg),
                         style = MaterialTheme.typography.bodyLarge,
                         color = colors.textPrimary,
+                        onOpenWikiLink = onOpenWikiLink,
                     )
                     idx++
                 }
@@ -512,11 +517,11 @@ internal fun MarkdownPreviewView(
                     if (textWithoutImages.startsWith("- [ ] ") || textWithoutImages.startsWith("- [x] ", ignoreCase = true)) {
                         val checked = textWithoutImages.startsWith("- [x] ", ignoreCase = true)
                         val label = textWithoutImages.drop(6)
+                        val toggleClick: (() -> Unit)? = if (!readOnly) { { onToggleTodoLine(lineIdx) } } else null
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(RunNoteRadii.xs))
-                                .then(if (!readOnly) Modifier.clickable { onToggleTodoLine(lineIdx) } else Modifier)
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -525,36 +530,40 @@ internal fun MarkdownPreviewView(
                                 imageVector = if (checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                                 contentDescription = null,
                                 tint = if (checked) colors.accent else colors.textMuted,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .then(if (toggleClick != null) Modifier.clickable(onClick = toggleClick) else Modifier),
                             )
-                            Text(
+                            WikiLinkAnnotatedText(
                                 text = parseInlineMarkdown(label, colors.accent, colors.bgInset, highlightBg),
                                 style = MaterialTheme.typography.bodyLarge.copy(
                                     textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
                                 ),
                                 color = if (checked) colors.textMuted else colors.textPrimary,
+                                onOpenWikiLink = onOpenWikiLink,
+                                onFallbackClick = toggleClick,
                             )
                         }
                     } else if (textWithoutImages.startsWith("# ")) {
-                        Text(
+                        WikiLinkAnnotatedText(
                             text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
+                            onOpenWikiLink = onOpenWikiLink,
                         )
                     } else if (textWithoutImages.startsWith("## ")) {
-                        Text(
+                        WikiLinkAnnotatedText(
                             text = parseInlineMarkdown(textWithoutImages.drop(3), colors.accent, colors.bgInset, highlightBg),
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
+                            onOpenWikiLink = onOpenWikiLink,
                         )
                     } else if (textWithoutImages.startsWith("### ")) {
-                        Text(
+                        WikiLinkAnnotatedText(
                             text = parseInlineMarkdown(textWithoutImages.drop(4), colors.accent, colors.bgInset, highlightBg),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
+                            onOpenWikiLink = onOpenWikiLink,
                         )
                     } else if (textWithoutImages.startsWith("> ")) {
                         Surface(
@@ -570,10 +579,11 @@ internal fun MarkdownPreviewView(
                                         .background(colors.accent, RoundedCornerShape(999.dp)),
                                 )
                                 Spacer(Modifier.width(10.dp))
-                                Text(
+                                WikiLinkAnnotatedText(
                                     text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgSurface, highlightBg),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colors.textSecondary,
+                                    onOpenWikiLink = onOpenWikiLink,
                                 )
                             }
                         }
@@ -583,10 +593,11 @@ internal fun MarkdownPreviewView(
                             modifier = Modifier.padding(start = 4.dp),
                         ) {
                             Text("•", style = MaterialTheme.typography.bodyLarge, color = colors.accent)
-                            Text(
+                            WikiLinkAnnotatedText(
                                 text = parseInlineMarkdown(textWithoutImages.drop(2), colors.accent, colors.bgInset, highlightBg),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = colors.textPrimary,
+                                onOpenWikiLink = onOpenWikiLink,
                             )
                         }
                     } else if (orderedMatch != null) {
@@ -602,14 +613,15 @@ internal fun MarkdownPreviewView(
                                 fontWeight = FontWeight.Medium,
                                 color = colors.accent,
                             )
-                            Text(
+                            WikiLinkAnnotatedText(
                                 text = parseInlineMarkdown(itemText, colors.accent, colors.bgInset, highlightBg),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = colors.textPrimary,
+                                onOpenWikiLink = onOpenWikiLink,
                             )
                         }
                     } else {
-                        Text(
+                        WikiLinkAnnotatedText(
                             text = parseInlineMarkdown(
                                 PREVIEW_INLINE_IMAGE_REGEX.replace(rawLine, "").trimEnd(),
                                 colors.accent,
@@ -618,6 +630,7 @@ internal fun MarkdownPreviewView(
                             ),
                             style = MaterialTheme.typography.bodyLarge,
                             color = colors.textPrimary,
+                            onOpenWikiLink = onOpenWikiLink,
                         )
                     }
                 }
@@ -649,17 +662,19 @@ internal fun MarkdownPreviewView(
                                     onClick = { onPreviewAsset(onlyAid) },
                                     widthFraction = imgFrac,
                                 )
-                                Text(
+                                WikiLinkAnnotatedText(
                                     text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colors.textPrimary,
+                                    onOpenWikiLink = onOpenWikiLink,
                                     modifier = Modifier.weight(1f),
                                 )
                             } else {
-                                Text(
+                                WikiLinkAnnotatedText(
                                     text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colors.textPrimary,
+                                    onOpenWikiLink = onOpenWikiLink,
                                     modifier = Modifier.weight(1f),
                                 )
                                 InlineAssetImageBlock(
@@ -744,6 +759,33 @@ internal fun parseInlineMarkdown(
     var i = 0
     while (i < text.length) {
         when {
+            text.startsWith("[[", i) -> {
+                val end = text.indexOf("]]", i + 2)
+                val inner = if (end > i + 2) text.substring(i + 2, end).trim() else ""
+                if (end > i + 2 && inner.isNotEmpty() && '[' !in inner && ']' !in inner) {
+                    val pipeIdx = inner.indexOf('|')
+                    val displayTitle = if (pipeIdx >= 0) {
+                        inner.substring(pipeIdx + 1).trim().ifEmpty { inner.substring(0, pipeIdx).trim() }
+                    } else {
+                        inner
+                    }
+                    pushStringAnnotation(tag = WIKILINK_ANNOTATION_TAG, annotation = inner)
+                    withStyle(
+                        SpanStyle(
+                            color = accent,
+                            background = accent.copy(alpha = 0.14f),
+                            fontWeight = FontWeight.Medium,
+                        )
+                    ) {
+                        append("[[$displayTitle]]")
+                    }
+                    pop()
+                    i = end + 2
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
             text.startsWith("==", i) -> {
                 val end = text.indexOf("==", i + 2)
                 if (end > i + 2) {
