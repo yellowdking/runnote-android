@@ -336,6 +336,7 @@ private fun RunNoteApp(
     var allTodos by remember { mutableStateOf<List<TodoItemEntry>>(emptyList()) }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var searchScope by rememberSaveable { mutableStateOf("all") }
     var selectedType by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedNotebookId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTag by rememberSaveable { mutableStateOf<String?>(null) }
@@ -418,6 +419,7 @@ private fun RunNoteApp(
         allTodos = emptyList()
         inboxCount = 0
         searchQuery = ""
+        searchScope = "all"
         selectedType = null
         selectedNotebookId = null
         selectedTag = null
@@ -433,6 +435,7 @@ private fun RunNoteApp(
         if (!vaultStatus.unlocked) return
 
         val curQuery = searchQuery
+        val curScope = searchScope
         val curType = selectedType
         val curNb = selectedNotebookId
         val curTag = selectedTag
@@ -467,7 +470,7 @@ private fun RunNoteApp(
                             terms.all { it in hay }
                         }.map { SearchResult(summary = it, snippet = it.excerpt, matchSource = "content") }
                     } else {
-                        vault.searchNotes(curQuery).filter { r ->
+                        vault.searchNotes(curQuery, scope = curScope).filter { r ->
                             val s = r.summary
                             (curType.isNullOrBlank() || s.type == curType) &&
                                 (!curFav || s.favorite) &&
@@ -825,6 +828,7 @@ private fun RunNoteApp(
     LaunchedEffect(
         vaultStatus.unlocked,
         searchQuery,
+        searchScope,
         selectedType,
         selectedNotebookId,
         selectedTag,
@@ -1051,6 +1055,7 @@ private fun RunNoteApp(
                     searchResults = searchResults,
                     notebooks = config.notebooks,
                     searchQuery = searchQuery,
+                    searchScope = searchScope,
                     selectedType = selectedType,
                     selectedNotebookId = selectedNotebookId,
                     selectedTag = selectedTag,
@@ -1062,6 +1067,7 @@ private fun RunNoteApp(
                     openingNote = openingNote,
                     snackbarHostState = snackbarHostState,
                     onSearchQueryChange = { searchQuery = it },
+                    onSelectSearchScope = { searchScope = it },
                     onSelectType = { selectedType = it },
                     onSelectNotebook = {
                         trashedOnly = false
@@ -1080,6 +1086,7 @@ private fun RunNoteApp(
                             favoriteOnly = false
                             selectedNotebookId = null
                             selectedTag = null
+                            searchScope = "all"
                         }
                     },
                     onAddNotebook = { name, color ->
