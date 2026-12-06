@@ -7,6 +7,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -344,7 +345,7 @@ class PdfPreviewSession private constructor(
         }
     }
 
-    suspend fun close() = withContext(Dispatchers.IO) {
+    suspend fun close() = withContext(Dispatchers.IO + NonCancellable) {
         mutex.withLock {
             if (!closed) {
                 closed = true
@@ -417,23 +418,29 @@ class PdfPreviewSession private constructor(
                     }
                 }
                 val filePfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                val renderer = try {
-                    PdfRenderer(filePfd)
-                } catch (sec: SecurityException) {
-                    runCatching { filePfd.close() }
-                    throw IllegalStateException("文件已加密", sec)
+                var ownershipTransferred = false
+                try {
+                    val renderer = try {
+                        PdfRenderer(filePfd)
+                    } catch (sec: SecurityException) {
+                        throw IllegalStateException("文件已加密", sec)
+                    }
+                    if (renderer.pageCount <= 0) {
+                        runCatching { renderer.close() }
+                        error("PDF 页数为空")
+                    }
+                    ownershipTransferred = true
+                    PdfPreviewSession(
+                        pfd = filePfd,
+                        renderer = renderer,
+                        tempCacheFile = tmpFile,
+                        fileSizeBytes = tmpFile.length(),
+                    )
+                } finally {
+                    if (!ownershipTransferred) {
+                        runCatching { filePfd.close() }
+                    }
                 }
-                if (renderer.pageCount <= 0) {
-                    renderer.close()
-                    filePfd.close()
-                    error("PDF 页数为空")
-                }
-                PdfPreviewSession(
-                    pfd = filePfd,
-                    renderer = renderer,
-                    tempCacheFile = tmpFile,
-                    fileSizeBytes = tmpFile.length(),
-                )
             } catch (e: Throwable) {
                 tmpFile.delete()
                 throw e

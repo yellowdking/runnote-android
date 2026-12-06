@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -85,6 +87,9 @@ fun parseGifMeta(bytes: ByteArray): GifHeaderMeta {
     }
     val width = (bytes[6].toInt() and 0xFF) or ((bytes[7].toInt() and 0xFF) shl 8)
     val height = (bytes[8].toInt() and 0xFF) or ((bytes[9].toInt() and 0xFF) shl 8)
+    if (width <= 0 || height <= 0) {
+        return GifHeaderMeta(false, 0, 0, 0, 0)
+    }
     val packed = bytes[10].toInt() and 0xFF
     var pos = 13
     if ((packed and 0x80) != 0) {
@@ -106,7 +111,7 @@ fun parseGifMeta(bytes: ByteArray): GifHeaderMeta {
         return p
     }
 
-    while (pos < bytes.size) {
+    while (pos < bytes.size && frames < 4096) {
         val marker = bytes[pos].toInt() and 0xFF
         pos++
         when (marker) {
@@ -156,7 +161,7 @@ fun parseGifMeta(bytes: ByteArray): GifHeaderMeta {
 }
 
 fun computeAdaptiveGifPlan(width: Int, height: Int, durationMs: Long): GifEncodePlan {
-    if (durationMs <= 0L) {
+    if (durationMs <= 0L || width <= 0 || height <= 0 || width > 16384 || height > 16384) {
         throw IllegalArgumentException("无法读取视频")
     }
     if (durationMs >= MAX_VIDEO_GIF_DURATION_MS) {
@@ -274,6 +279,12 @@ class Gif89aStreamingEncoder(
     val width: Int,
     val height: Int,
 ) {
+    init {
+        require(width in 1..4096 && height in 1..4096 && width.toLong() * height.toLong() <= 4_194_304L) {
+            "GIF 尺寸超出限制"
+        }
+    }
+
     private val out = ByteArrayOutputStream(64 * 1024)
     private val indicesBuf = ByteArray(width * height)
     private val lzwTable = IntArray(4096 * 256)
@@ -302,6 +313,7 @@ class Gif89aStreamingEncoder(
     }
 
     fun addArgbPixels(argb: IntArray, delayCs: Int) {
+        check(frameIdx < 1000) { "GIF 帧数超出上限" }
         require(argb.size >= width * height) { "像素缓冲尺寸不足" }
         val pal = GLOBAL_GIF_PALETTE_768
         val isFirst = frameIdx == 0 || prevRgb == null
@@ -357,13 +369,17 @@ class Gif89aStreamingEncoder(
     }
 }
 
-fun convertVideoUriToGifBytes(context: Context, uri: Uri): ByteArray {
+suspend fun convertVideoUriToGifBytes(context: Context, uri: Uri): ByteArray {
     val retriever = MediaMetadataRetriever()
     try {
+        coroutineContext.ensureActive()
         retriever.setDataSource(context, uri)
         val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-        val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 320
-        val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 240
+        val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        if (rawW <= 0 || rawH <= 0) {
+            throw IllegalArgumentException("无法读取视频")
+        }
         val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
         val orientedW = if (rot == 90 || rot == 270) rawH else rawW
         val orientedH = if (rot == 90 || rot == 270) rawW else rawH
@@ -374,6 +390,7 @@ fun convertVideoUriToGifBytes(context: Context, uri: Uri): ByteArray {
         var addedFrames = 0
 
         for (i in 0 until plan.frameCount) {
+            coroutineContext.ensureActive()
             val tUs = (i.toLong() * plan.stepUs).coerceAtMost((durMs * 1000L - 10_000L).coerceAtLeast(0L))
             val rawBmp: Bitmap = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST, plan.outWidth, plan.outHeight)
@@ -390,8 +407,12 @@ fun convertVideoUriToGifBytes(context: Context, uri: Uri): ByteArray {
                 if (scaled !== rawBmp) rawBmp.recycle()
                 scaled
             }
-            exactBmp.getPixels(argbBuf, 0, plan.outWidth, 0, 0, plan.outWidth, plan.outHeight)
-            exactBmp.recycle()
+            try {
+                coroutineContext.ensureActive()
+                exactBmp.getPixels(argbBuf, 0, plan.outWidth, 0, 0, plan.outWidth, plan.outHeight)
+            } finally {
+                exactBmp.recycle()
+            }
             encoder.addArgbPixels(argbBuf, plan.delayCs)
             addedFrames++
         }

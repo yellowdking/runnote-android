@@ -1,6 +1,8 @@
 package com.yellowdking.runnote.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.ByteBuffer
@@ -31,6 +34,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 const val DEFAULT_VOICE_PORT: Int = 18630
 
@@ -477,6 +482,31 @@ object VoiceClient {
         return out.toByteArray()
     }
 
+    private suspend fun okhttp3.Call.executeCancellable(): okhttp3.Response =
+        suspendCancellableCoroutine { cont ->
+            val call = this
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) {
+                    if (cont.isCancelled) return
+                    cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    if (!cont.isActive) {
+                        runCatching { response.close() }
+                        return
+                    }
+                    cont.resume(response)
+                    if (cont.isCancelled) {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
+
     private suspend fun getOrCreateSession(
         baseUrl: String,
         client: OkHttpClient,
@@ -512,7 +542,7 @@ object VoiceClient {
         }
     }
 
-    private fun performHandshake(
+    private suspend fun performHandshake(
         baseUrl: String,
         client: OkHttpClient,
         allowClockRetry: Boolean,
@@ -536,7 +566,7 @@ object VoiceClient {
             .post(payloadStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        client.newCall(req).executeCancellable().use { resp ->
             val rawBytes = readBounded(resp.body?.byteStream())
             val bodyText = String(rawBytes, Charsets.UTF_8)
             if (resp.code == 409 && allowClockRetry) {
@@ -610,7 +640,7 @@ object VoiceClient {
                 builder.method(method.uppercase(), bodyBytes.toRequestBody(contentType.toMediaType()))
             }
 
-            val (respCode, text, hdrTime) = client.newCall(builder.build()).execute().use { resp ->
+            val (respCode, text, hdrTime) = client.newCall(builder.build()).executeCancellable().use { resp ->
                 val bodyStr = String(readBounded(resp.body?.byteStream()), Charsets.UTF_8)
                 val srvHdr = resp.header("X-VHP-Server-Time")?.trim()?.toDoubleOrNull()
                 Triple(resp.code, bodyStr, srvHdr)
@@ -657,6 +687,8 @@ object VoiceClient {
                 val errMsg = extractServerError(bodyText).ifBlank { "连接失败 ($code)" }
                 VoicePingResult(ok = false, error = redactBuiltinVoice(errMsg), code = "ERR_HTTP_$code")
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: SocketTimeoutException) {
             VoicePingResult(ok = false, error = "连接超时", code = "ERR_TIMEOUT")
         } catch (e: Exception) {
@@ -721,6 +753,8 @@ object VoiceClient {
                 TranscriptSegment(startMs = stMs, endMs = edMs, text = sTxt)
             }.orEmpty()
             VoiceTranscribeResult(ok = true, text = text, segments = segs, durationSec = durSec)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: SocketTimeoutException) {
             VoiceTranscribeResult(ok = false, error = "转写超时，请稍后重试", code = "ERR_TIMEOUT")
         } catch (e: Exception) {
@@ -783,6 +817,8 @@ object VoiceClient {
             val srcL = obj["source_lang"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { sourceLang }
             val tgtL = obj["target_lang"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { cleanTarget }
             VoiceTranslateResult(ok = true, text = translated, sourceLang = srcL, targetLang = tgtL)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: SocketTimeoutException) {
             VoiceTranslateResult(ok = false, error = "翻译超时，请稍后重试", code = "ERR_TIMEOUT")
         } catch (e: Exception) {
