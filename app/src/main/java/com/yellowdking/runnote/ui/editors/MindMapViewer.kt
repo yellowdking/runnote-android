@@ -97,6 +97,7 @@ import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.ui.components.PillToggleGroup
+import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -347,6 +348,8 @@ fun MindMapViewer(
     }
 
     // Auto-save debounced title, collapse & viewport edits on Default dispatcher
+    val host = LocalEditorChromeHost.current
+    val notifyUserActivity = LocalNotifyUserActivity.current
     LaunchedEffect(title, hasPendingChanges, hasViewportChanges, viewportTick) {
         if (title != currentMetaNote.title) {
             hasPendingChanges = true
@@ -355,6 +358,7 @@ fun MindMapViewer(
             saveStatus = ""
         }
         if (hasPendingChanges || hasViewportChanges) {
+            notifyUserActivity()
             delay(if (hasPendingChanges) 600L else 900L)
             val titleSnap = title
             val layoutSnap = layoutMode
@@ -388,7 +392,8 @@ fun MindMapViewer(
         }
     }
 
-    DisposableEffect(lifecycleOwner, note.id) {
+    DisposableEffect(lifecycleOwner, note.id, host.flushRegistry) {
+        val unregisterFlush = host.flushRegistry.registerFlush { flushPendingIfNeeded() }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 flushPendingIfNeeded()
@@ -396,6 +401,7 @@ fun MindMapViewer(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            unregisterFlush()
             lifecycleOwner.lifecycle.removeObserver(observer)
             flushPendingIfNeeded()
         }
@@ -672,7 +678,6 @@ fun MindMapViewer(
 
     Scaffold(
         containerColor = colors.bgApp,
-        modifier = Modifier.imePadding(),
         topBar = {
             EditorTopBar(
                 note = currentMetaNote,

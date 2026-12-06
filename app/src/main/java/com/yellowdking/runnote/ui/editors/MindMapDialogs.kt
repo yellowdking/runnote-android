@@ -98,7 +98,10 @@ internal fun MindMapNodeEditDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(RunNoteRadii.modal),
-        title = { Text("编辑节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("编辑节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium)
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -228,7 +231,10 @@ internal fun MindMapNodeEditDialog(
             onDismissRequest = { showParentPicker = false },
             containerColor = colors.bgSurface,
             shape = RoundedCornerShape(RunNoteRadii.modal),
-            title = { Text("选择父节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium) },
+            title = {
+                com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+                Text("选择父节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium)
+            },
             text = {
                 LazyColumn(
                     modifier = Modifier
@@ -294,7 +300,10 @@ internal fun MindMapReparentDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(RunNoteRadii.modal),
-        title = { Text("移动至父节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("移动至父节点", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium)
+        },
         text = {
             LazyColumn(
                 modifier = Modifier
@@ -365,7 +374,10 @@ internal fun MindMapDeleteConfirmDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(RunNoteRadii.modal),
-        title = { Text("删除分支", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium) },
+        title = {
+            com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag()
+            Text("删除分支", color = colors.textPrimary, style = MaterialTheme.typography.titleMedium)
+        },
         text = {
             Text(
                 text = "将同时删除「${target.text.ifBlank { "节点" }}」及其 $descCount 个子节点。",
