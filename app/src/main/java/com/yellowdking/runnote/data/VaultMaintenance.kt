@@ -430,6 +430,84 @@ internal fun sweepStaleVaultTempFiles(dataDir: File) {
     }
 }
 
+internal val LOCAL_SNAPSHOT_NAME_REGEX = Regex("^snap_(\\d{8})_(\\d{6})_([a-fA-F0-9]{4})\\.rnbak$")
+internal const val MAX_LOCAL_SNAPSHOTS: Int = 5
+internal const val AUTO_LOCAL_SNAPSHOT_INTERVAL_MS: Long = 24L * 3_600_000L
+
+internal fun resolveSafeSnapshotFile(backupsDir: File, snapshotId: String): File {
+    val clean = snapshotId.trim()
+    require(
+        clean.isNotEmpty() &&
+            '/' !in clean &&
+            '\\' !in clean &&
+            ':' !in clean &&
+            ".." !in clean &&
+            LOCAL_SNAPSHOT_NAME_REGEX.matches(clean)
+    ) {
+        "无效的快照标识"
+    }
+    backupsDir.mkdirs()
+    val canParent = backupsDir.canonicalFile
+    val target = File(backupsDir, clean)
+    require(target.canonicalFile.parentFile == canParent) { "无效的快照标识" }
+    return target
+}
+
+internal fun listLocalSnapshotFilesNewestFirst(backupsDir: File): List<File> {
+    if (!backupsDir.isDirectory) return emptyList()
+    return backupsDir.listFiles { f ->
+        f.isFile && LOCAL_SNAPSHOT_NAME_REGEX.matches(f.name)
+    }?.sortedWith(
+        compareByDescending<File> { it.lastModified() }
+            .thenByDescending { it.name }
+    ).orEmpty()
+}
+
+internal fun listLocalSnapshotInfos(backupsDir: File): List<LocalSnapshotInfo> =
+    listLocalSnapshotFilesNewestFirst(backupsDir).map { f ->
+        LocalSnapshotInfo(
+            id = f.name,
+            createdAt = DateTimeFormatter.ISO_INSTANT
+                .withZone(ZoneOffset.UTC)
+                .format(Instant.ofEpochMilli(f.lastModified())),
+            sizeBytes = f.length(),
+        )
+    }
+
+internal fun pruneLocalSnapshots(backupsDir: File, keep: Int = MAX_LOCAL_SNAPSHOTS) {
+    val sorted = listLocalSnapshotFilesNewestFirst(backupsDir)
+    sorted.drop(keep.coerceAtLeast(0)).forEach { runCatching { it.delete() } }
+}
+
+internal fun scrubLocalKeyBackupArchives(backupsDir: File) {
+    if (!backupsDir.isDirectory) return
+    backupsDir.listFiles { f -> f.isFile && f.name.endsWith(".rnbak") }?.forEach { rnbak ->
+        val hasLocalKey = runCatching {
+            FileInputStream(rnbak).use { fis ->
+                ZipInputStream(fis).use { zis ->
+                    var found = false
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory && entry.name == "vault.json") {
+                            val txt = zis.readBytes().toString(Charsets.UTF_8)
+                            if ("\"localKey\"" in txt) {
+                                found = true
+                            }
+                            break
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                    found
+                }
+            }
+        }.getOrDefault(false)
+        if (hasLocalKey) {
+            runCatching { rnbak.delete() }
+        }
+    }
+}
+
 internal fun prunePreRestoreBackups(backupsDir: File, keep: Int = 2) {
     val files = backupsDir.listFiles { f ->
         f.isFile && f.name.startsWith("pre_restore_") && f.name.endsWith(".rnbak")
@@ -825,10 +903,10 @@ internal fun clearPeerAutoPushInVaultNotes(
         val sm = normalizeSyncMeta(note.syncMeta, note)
         val matchedKey = sm.peers.keys.firstOrNull { it.equals(cleanPeerId, ignoreCase = true) } ?: continue
         val prevPeer = sm.peers[matchedKey] ?: continue
-        if (!prevPeer.autoPush) continue
+        if (!prevPeer.autoPush && prevPeer.syncedAssetIds.isEmpty()) continue
 
         val updatedPeers = LinkedHashMap(sm.peers)
-        updatedPeers[matchedKey] = prevPeer.copy(autoPush = false)
+        updatedPeers[matchedKey] = prevPeer.copy(autoPush = false, syncedAssetIds = emptyList())
         val prevOcr = summary.ocrText.ifEmpty { sm.ocrText }.take(4000)
         val updatedNote = note.copy(syncMeta = sm.copy(peers = updatedPeers, ocrText = prevOcr))
         VaultCrypto.atomicWriteBytes(file, VaultCrypto.encryptJson(updatedNote, key, VaultCrypto.KIND_NOTE, nid))
@@ -884,11 +962,12 @@ internal fun mergeIncomingSyncNoteInternal(
     incomingBaseHash: String,
     incomingOcrText: String,
     incomingOcrAssetIds: List<String>,
+    incomingSyncedAssetIds: List<String> = emptyList(),
     createNoteInternalFn: (Note, String, Boolean) -> Note,
     getNoteFn: (String) -> Note,
     writeHistorySnapshotFn: (Note, String) -> Unit,
     updateNoteOcrTextFn: (String, String) -> Unit,
-    recordNoteSyncedFn: (String, String, String, String, String, String, Int) -> NoteSummary,
+    recordNoteSyncedFn: (String, String, String, String, String, String, Int, List<String>) -> NoteSummary,
     persistIndexFn: () -> Unit,
 ): IncomingMergeResult {
     val ntype = if (incomingNote.type in VALID_NOTE_TYPES) incomingNote.type else "text"
@@ -909,6 +988,10 @@ internal fun mergeIncomingSyncNoteInternal(
         .map { it.trim().lowercase() }
         .filter { ASSET_ID_REGEX.matches(it) }
         .distinct()
+    val cleanSyncedAids = incomingSyncedAssetIds
+        .map { it.trim().lowercase() }
+        .filter { ASSET_ID_REGEX.matches(it) }
+        .distinct()
     val peerKey = senderId.trim().ifEmpty { "peer:${senderLabel.ifBlank { "unknown" }}" }
     val noteFile = File(notesDir, "$cleanId.rn")
 
@@ -923,6 +1006,7 @@ internal fun mergeIncomingSyncNoteInternal(
             peerLastHash = incHash,
             lastSyncedAt = utcNowIso(),
             autoPush = false,
+            syncedAssetIds = cleanSyncedAids,
         )
         val finalNote = created.copy(
             syncMeta = SyncMeta(
@@ -975,7 +1059,7 @@ internal fun mergeIncomingSyncNoteInternal(
         VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(updated, key, VaultCrypto.KIND_NOTE, cleanId))
         if (incOcrText.isNotEmpty()) updateNoteOcrTextFn(cleanId, incOcrText)
         val summary = recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev),
+            cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
         )
         return IncomingMergeResult(
             action = if (trashedChanged) "updated" else "unchanged",
@@ -1024,7 +1108,7 @@ internal fun mergeIncomingSyncNoteInternal(
         index[cleanId] = makeNoteSummary(mergedNote, prevOcrText = mergedOcr)
         persistIndexFn()
         val summary = recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, mergedRev,
+            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, mergedRev, cleanSyncedAids,
         )
         return IncomingMergeResult(action = "updated", note = getNoteFn(cleanId), summary = summary)
     }
@@ -1080,7 +1164,7 @@ internal fun mergeIncomingSyncNoteInternal(
         index[cleanId] = makeNoteSummary(mainNote, prevOcrText = mergedMainOcr)
         persistIndexFn()
         val mainSummary = recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, nextRev,
+            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, nextRev, cleanSyncedAids,
         )
         return IncomingMergeResult(
             action = "conflict",
@@ -1107,7 +1191,7 @@ internal fun mergeIncomingSyncNoteInternal(
     )
     val conflictSummary = index.getValue(copyNote.id)
     val mainSummary = recordNoteSyncedFn(
-        cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, maxOf(localSync.rev, incRev),
+        cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
     )
     return IncomingMergeResult(
         action = "conflict",
