@@ -768,7 +768,7 @@ fun QuickCapturePanel(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     parsedInput.tags.forEach { tag ->
-                        TagChip(text = "#$tag")
+                        TagChip(tag = tag)
                     }
                 }
             }
