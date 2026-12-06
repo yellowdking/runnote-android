@@ -144,6 +144,7 @@ fun NoteListScreen(
     onDeleteNote: (NoteSummary, Boolean) -> Unit,
     onRestoreNote: (NoteSummary) -> Unit,
     onEmptyTrash: () -> Unit = {},
+    onOpenQuickCapture: () -> Unit = {},
     onOpenSync: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -178,6 +179,34 @@ fun NoteListScreen(
                     )
                 },
                 actions = {
+                    Surface(
+                        onClick = onOpenQuickCapture,
+                        enabled = !openingNote,
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.accentSoft,
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.32f)),
+                        modifier = Modifier.padding(end = 4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "速记",
+                                tint = colors.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "速记",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.accent,
+                            )
+                        }
+                    }
+
                     Box {
                         IconButton(onClick = { showSortMenu = true }, enabled = !openingNote) {
                             Icon(
