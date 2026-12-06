@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_note"
+        android:shortcutId="quick_text"
+        android:shortcutLongLabel="@string/shortcut_quick_text"
+        android:shortcutShortLabel="@string/shortcut_quick_text">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.yellowdking.runnote.ui.quick.QuickCaptureActivity"
+            android:targetPackage="com.yellowdking.runnote">
+            <extra
+                android:name="quick_mode"
+                android:value="text" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_clipboard"
+        android:shortcutId="quick_clipboard"
+        android:shortcutLongLabel="@string/shortcut_quick_clipboard"
+        android:shortcutShortLabel="@string/shortcut_quick_clipboard">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.yellowdking.runnote.ui.quick.QuickCaptureActivity"
+            android:targetPackage="com.yellowdking.runnote">
+            <extra
+                android:name="quick_mode"
+                android:value="clipboard" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_voice"
+        android:shortcutId="quick_voice"
+        android:shortcutLongLabel="@string/shortcut_quick_voice"
+        android:shortcutShortLabel="@string/shortcut_quick_voice">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.yellowdking.runnote.ui.quick.QuickCaptureActivity"
+            android:targetPackage="com.yellowdking.runnote">
+            <extra
+                android:name="quick_mode"
+                android:value="voice" />
+        </intent>
+    </shortcut>
+</shortcuts>
