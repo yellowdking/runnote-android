@@ -10,6 +10,7 @@ import android.view.View
 import android.widget.RemoteViews
 import com.yellowdking.runnote.MainActivity
 import com.yellowdking.runnote.R
+import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.QuickCaptureHelper
 import com.yellowdking.runnote.data.WidgetPreviewState
 import java.io.File
@@ -27,6 +28,9 @@ class RunNoteQuickWidgetProvider : AppWidgetProvider() {
         private const val REQ_QUICK_VOICE: Int = 3703
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun formatSummaryLabel(summary: NoteSummary): String =
+            QuickCaptureHelper.formatWidgetSummaryLabel(summary)
 
         fun updateAllWidgets(context: Context) {
             val appCtx = context.applicationContext
