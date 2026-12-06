@@ -79,6 +79,7 @@ import com.yellowdking.runnote.data.TopologyGroup
 import com.yellowdking.runnote.data.TopologyLink
 import com.yellowdking.runnote.data.TopologyNode
 import com.yellowdking.runnote.ui.components.PillToggleGroup
+import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import java.util.UUID
@@ -303,8 +304,13 @@ fun TopologyViewer(
         saveStatus = statusMsg
     }
 
+    val host = LocalEditorChromeHost.current
+    val notifyUserActivity = LocalNotifyUserActivity.current
     LaunchedEffect(title, hasPendingChanges, hasViewportChanges, viewportTick) {
         val titleChanged = title != currentMetaNote.title
+        if (titleChanged || hasPendingChanges || hasViewportChanges) {
+            notifyUserActivity()
+        }
         when {
             titleChanged || hasPendingChanges -> {
                 saveStatus = "未保存"
@@ -362,7 +368,8 @@ fun TopologyViewer(
         }
     }
 
-    DisposableEffect(lifecycleOwner, note.id) {
+    DisposableEffect(lifecycleOwner, note.id, host.flushRegistry) {
+        val unregisterFlush = host.flushRegistry.registerFlush { flushPendingIfNeeded() }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 flushPendingIfNeeded()
@@ -370,6 +377,7 @@ fun TopologyViewer(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            unregisterFlush()
             lifecycleOwner.lifecycle.removeObserver(observer)
             flushPendingIfNeeded()
         }
@@ -789,7 +797,6 @@ fun TopologyViewer(
 
     Scaffold(
         containerColor = colors.bgApp,
-        modifier = Modifier.imePadding(),
         topBar = {
             EditorTopBar(
                 note = currentMetaNote,
