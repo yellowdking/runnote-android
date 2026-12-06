@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.BuildConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
@@ -165,6 +167,7 @@ fun SettingsScreen(
     }
     var voicePingOk by remember { mutableStateOf<Boolean?>(null) }
     var voiceBusy by remember { mutableStateOf(false) }
+    var voiceModelsCached by remember { mutableStateOf(true) }
 
     var relayStatus by remember { mutableStateOf(RelayStatus()) }
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
@@ -229,21 +232,24 @@ fun SettingsScreen(
             val res = withContext(Dispatchers.IO) { OcrClient.ping(config.ocr) }
             ocrPingOk = res.ok
             if (res.ok) {
-                ocrStatusText = if (normalizeOcrMode(config.ocr.mode) == "builtin_cn") {
-                    "真·官方中继 · 已连通 ${res.latencyMs}ms"
-                } else {
-                    "已连通 ${res.latencyMs}ms"
+                ocrStatusText = when (normalizeOcrMode(config.ocr.mode)) {
+                    RelayGateManager.MODE_OFFLINE -> res.statusText.ifBlank { "已就绪" }
+                    "builtin_cn" -> "真·官方中继 · 已连通 ${res.latencyMs}ms"
+                    else -> "已连通 ${res.latencyMs}ms"
                 }
             }
         }
         if (config.voice.configured) {
-            val vRes = withContext(Dispatchers.IO) { VoiceClient.ping(config.voice) }
+            if (normalizeVoiceMode(config.voice.mode) == RelayGateManager.MODE_OFFLINE) {
+                voiceModelsCached = withContext(Dispatchers.IO) { OfflineAiEngine.areTranslationModelsCached() }
+            }
+            val vRes = withContext(Dispatchers.IO) { VoiceClient.ping(config.voice, context = context) }
             voicePingOk = vRes.ok
             if (vRes.ok) {
-                voiceStatusText = if (normalizeVoiceMode(config.voice.mode) == "builtin_cn") {
-                    "真·官方中继 · 已连通 ${vRes.latencyMs}ms"
-                } else {
-                    "已连通 ${vRes.latencyMs}ms"
+                voiceStatusText = when (normalizeVoiceMode(config.voice.mode)) {
+                    RelayGateManager.MODE_OFFLINE -> vRes.statusText.ifBlank { "已就绪" }
+                    "builtin_cn" -> "真·官方中继 · 已连通 ${vRes.latencyMs}ms"
+                    else -> "已连通 ${vRes.latencyMs}ms"
                 }
             }
         }
@@ -505,11 +511,42 @@ fun SettingsScreen(
                     statusText = ocrStatusText,
                     pingOk = ocrPingOk,
                     busy = ocrBusy,
+                    allowOffline = true,
                     isCnUnlocked = ocrMode == "builtin_cn" || normalizeOcrMode(config.ocr.mode) == "builtin_cn",
+                    onSelectOfflineTab = {
+                        if (ocrMode != RelayGateManager.MODE_OFFLINE) {
+                            ocrMode = RelayGateManager.MODE_OFFLINE
+                            ocrPingOk = null
+                            ocrStatusText = "本地离线"
+                            val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
+                            val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
+                            opScope.launch {
+                                val saveRes = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.saveOcrConfig(
+                                            host = preservedHost,
+                                            port = preservedPort,
+                                            autoIndex = ocrAutoIndex,
+                                            mode = RelayGateManager.MODE_OFFLINE,
+                                        )
+                                        vault.getConfig()
+                                    }
+                                }
+                                saveRes.onSuccess { updated ->
+                                    onConfigUpdated(updated)
+                                    val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
+                                    ocrPingOk = res.ok
+                                    ocrStatusText = if (res.ok) res.statusText.ifBlank { "已就绪" } else "本地离线"
+                                }.onFailure { err ->
+                                    showToast(err.message ?: "切换失败")
+                                }
+                            }
+                        }
+                    },
                     onSelectBuiltinTab = {
-                        if (ocrMode == "custom") {
-                            val wasSavedCustom = normalizeOcrMode(config.ocr.mode) == "custom"
-                            if (wasSavedCustom) {
+                        val savedMode = normalizeOcrMode(config.ocr.mode)
+                        if (ocrMode == "custom" || ocrMode == RelayGateManager.MODE_OFFLINE) {
+                            if (savedMode == "custom" || savedMode == RelayGateManager.MODE_OFFLINE) {
                                 ocrMode = "builtin"
                                 ocrPingOk = null
                                 ocrStatusText = "官方中继"
@@ -529,18 +566,17 @@ fun SettingsScreen(
                                     }
                                     saveRes.onSuccess { updated ->
                                         onConfigUpdated(updated)
-                                        showToast("已切换为官方中继")
                                     }.onFailure { err ->
                                         showToast(err.message ?: "切换失败")
                                     }
                                 }
                             } else {
-                                ocrMode = normalizeOcrMode(config.ocr.mode)
+                                ocrMode = savedMode
                                 ocrPingOk = null
                                 ocrStatusText = RelayGateManager.statusLabel(ocrMode)
                             }
                         } else {
-                            ocrMode = normalizeOcrMode(config.ocr.mode)
+                            ocrMode = savedMode
                             ocrStatusText = RelayGateManager.statusLabel(ocrMode)
                         }
                     },
@@ -660,8 +696,11 @@ fun SettingsScreen(
                             ocrBusy = false
                             ocrPingOk = res.ok
                             ocrStatusText = if (res.ok) {
-                                val base = "已连通 ${res.latencyMs}ms"
-                                if (ocrMode == "builtin_cn") "真·官方中继 · $base" else base
+                                when (ocrMode) {
+                                    RelayGateManager.MODE_OFFLINE -> res.statusText.ifBlank { "已就绪" }
+                                    "builtin_cn" -> "真·官方中继 · 已连通 ${res.latencyMs}ms"
+                                    else -> "已连通 ${res.latencyMs}ms"
+                                }
                             } else {
                                 res.error.ifBlank { "连接失败" }
                             }
@@ -753,6 +792,7 @@ fun SettingsScreen(
                                                 } else {
                                                     vault.saveConfig { cur ->
                                                         val nextMode = when {
+                                                            modeSnapshot == RelayGateManager.MODE_OFFLINE -> RelayGateManager.MODE_OFFLINE
                                                             modeSnapshot == "builtin_cn" -> "builtin_cn"
                                                             modeSnapshot == "builtin" -> "builtin"
                                                             modeSnapshot == "custom" && cur.ocr.host.isNotBlank() -> "custom"
@@ -797,11 +837,84 @@ fun SettingsScreen(
                     statusText = voiceStatusText,
                     pingOk = voicePingOk,
                     busy = voiceBusy,
+                    allowOffline = true,
                     isCnUnlocked = voiceMode == "builtin_cn" || normalizeVoiceMode(config.voice.mode) == "builtin_cn",
+                    trailingStatusAction = if (voiceMode == RelayGateManager.MODE_OFFLINE && !voiceModelsCached) {
+                        {
+                            OutlinedButton(
+                                enabled = !voiceBusy,
+                                onClick = {
+                                    opScope.launch {
+                                        voiceBusy = true
+                                        val ok = withContext(Dispatchers.IO) {
+                                            OfflineAiEngine.preloadTranslationModels()
+                                        }
+                                        val cached = withContext(Dispatchers.IO) {
+                                            OfflineAiEngine.areTranslationModelsCached()
+                                        }
+                                        voiceModelsCached = cached
+                                        voiceBusy = false
+                                        if (ok && cached) {
+                                            voicePingOk = true
+                                            voiceStatusText = "已就绪"
+                                            showToast("已就绪")
+                                        } else {
+                                            showToast("预载失败")
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Text(
+                                    text = "预载离线包",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.accent,
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    onSelectOfflineTab = {
+                        if (voiceMode != RelayGateManager.MODE_OFFLINE) {
+                            voiceMode = RelayGateManager.MODE_OFFLINE
+                            voicePingOk = null
+                            voiceStatusText = "本地离线"
+                            val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
+                            val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
+                            opScope.launch {
+                                val saveRes = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        vault.saveVoiceConfig(
+                                            host = preservedHost,
+                                            port = preservedPort,
+                                            mode = RelayGateManager.MODE_OFFLINE,
+                                        )
+                                        vault.getConfig()
+                                    }
+                                }
+                                saveRes.onSuccess { updated ->
+                                    onConfigUpdated(updated)
+                                    voiceModelsCached = withContext(Dispatchers.IO) {
+                                        OfflineAiEngine.areTranslationModelsCached()
+                                    }
+                                    val res = withContext(Dispatchers.IO) {
+                                        VoiceClient.ping(updated.voice, context = context)
+                                    }
+                                    voicePingOk = res.ok
+                                    voiceStatusText = if (res.ok) res.statusText.ifBlank { "已就绪" } else "本地离线"
+                                }.onFailure { err ->
+                                    showToast(err.message ?: "切换失败")
+                                }
+                            }
+                        }
+                    },
                     onSelectBuiltinTab = {
-                        if (voiceMode == "custom") {
-                            val wasSavedCustom = normalizeVoiceMode(config.voice.mode) == "custom"
-                            if (wasSavedCustom) {
+                        val savedMode = normalizeVoiceMode(config.voice.mode)
+                        if (voiceMode == "custom" || voiceMode == RelayGateManager.MODE_OFFLINE) {
+                            if (savedMode == "custom" || savedMode == RelayGateManager.MODE_OFFLINE) {
                                 voiceMode = "builtin"
                                 voicePingOk = null
                                 voiceStatusText = "官方中继"
@@ -820,18 +933,17 @@ fun SettingsScreen(
                                     }
                                     saveRes.onSuccess { updated ->
                                         onConfigUpdated(updated)
-                                        showToast("已切换为官方中继")
                                     }.onFailure { err ->
                                         showToast(err.message ?: "切换失败")
                                     }
                                 }
                             } else {
-                                voiceMode = normalizeVoiceMode(config.voice.mode)
+                                voiceMode = savedMode
                                 voicePingOk = null
                                 voiceStatusText = RelayGateManager.statusLabel(voiceMode)
                             }
                         } else {
-                            voiceMode = normalizeVoiceMode(config.voice.mode)
+                            voiceMode = savedMode
                             voiceStatusText = RelayGateManager.statusLabel(voiceMode)
                         }
                     },
@@ -932,7 +1044,12 @@ fun SettingsScreen(
                             } else {
                                 VoiceConfig(host = config.voice.host, port = config.voice.port, mode = voiceMode)
                             }
-                            val res = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg) }
+                            if (voiceMode == RelayGateManager.MODE_OFFLINE) {
+                                voiceModelsCached = withContext(Dispatchers.IO) {
+                                    OfflineAiEngine.areTranslationModelsCached()
+                                }
+                            }
+                            val res = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg, context = context) }
                             if (res.ok && parsedCustom != null) {
                                 withContext(Dispatchers.IO) {
                                     runCatching {
@@ -948,8 +1065,11 @@ fun SettingsScreen(
                             voiceBusy = false
                             voicePingOk = res.ok
                             voiceStatusText = if (res.ok) {
-                                val base = "已连通 ${res.latencyMs}ms"
-                                if (voiceMode == "builtin_cn") "真·官方中继 · $base" else base
+                                when (voiceMode) {
+                                    RelayGateManager.MODE_OFFLINE -> res.statusText.ifBlank { "已就绪" }
+                                    "builtin_cn" -> "真·官方中继 · 已连通 ${res.latencyMs}ms"
+                                    else -> "已连通 ${res.latencyMs}ms"
+                                }
                             } else {
                                 res.error.ifBlank { "连接失败" }
                             }
