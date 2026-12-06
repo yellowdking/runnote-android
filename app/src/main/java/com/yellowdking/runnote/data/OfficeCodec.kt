@@ -1,16 +1,23 @@
 package com.yellowdking.runnote.data
 
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -24,16 +31,46 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 
 @Serializable
+data class PdfNormalizedPoint(
+    val x: Float,
+    val y: Float,
+)
+
+@Serializable
+data class PdfInkStroke(
+    val tool: String = "pen", // "pen" | "highlighter"
+    val colorHex: String = "#D94B4B",
+    val widthRatio: Float = 0.0038f,
+    val alpha: Float = 0.96f,
+    val points: List<PdfNormalizedPoint> = emptyList(),
+)
+
+@Serializable
+data class PdfAnnotationsPayload(
+    val version: Int = 1,
+    val pages: Map<String, List<PdfInkStroke>> = emptyMap(),
+)
+
+@Serializable
 data class DocAttachmentData(
     val id: String,
     val assetId: String = "",
     val fileName: String = "未命名文档.docx",
     val mime: String = OfficeCodec.DOCX_MIME,
     val docKind: String = "doc",
+    val docType: String = "",
+    val pageCount: Int = 0,
+    val pdfAnnotationsJson: String = "",
     val sizeBytes: Long = 0L,
     val updatedAt: String = "",
     val summary: String = "",
-)
+) {
+    val isPdf: Boolean
+        get() = docType.equals("pdf", ignoreCase = true) ||
+            docKind.equals("pdf", ignoreCase = true) ||
+            mime.equals(OfficeCodec.PDF_MIME, ignoreCase = true) ||
+            fileName.endsWith(".pdf", ignoreCase = true)
+}
 
 data class OfficeDocBlock(
     val type: String, // "p" | "h1" | "h2" | "h3" | "table"
@@ -55,6 +92,8 @@ data class ParsedOfficeDocument(
     val docKind: String, // "doc" | "sheet" | "ppt" | "pdf"
     val format: String,
     val editable: Boolean,
+    val docType: String = docKind,
+    val pageCount: Int = 0,
     val externalOnly: Boolean = false,
     val fileName: String = "",
     val mime: String = "",
@@ -76,8 +115,12 @@ fun parseTextDocAttachments(content: JsonObject): List<DocAttachmentData> {
         val fname = obj["fileName"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null } ?: "文档"
         val rawMime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val (normMime, _) = OfficeCodec.normalizeMimeAndExt(fname, rawMime)
-        val kind = obj["docKind"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null }
+        val explicitType = obj["docType"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.ifEmpty { null }
+        val kind = explicitType
+            ?: obj["docKind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.ifEmpty { null }
             ?: OfficeCodec.classifyDocKind(fname, normMime)
+        val pCount = (obj["pageCount"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+        val pdfAnnJson = obj["pdfAnnotationsJson"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val sz = obj["sizeBytes"]?.jsonPrimitive?.longOrNull
             ?: obj["sizeBytes"]?.jsonPrimitive?.intOrNull?.toLong()
             ?: 0L
@@ -88,8 +131,11 @@ fun parseTextDocAttachments(content: JsonObject): List<DocAttachmentData> {
                 id = id,
                 assetId = aid,
                 fileName = fname,
-                mime = normMime,
+                mime = if (kind == "pdf") OfficeCodec.PDF_MIME else normMime,
                 docKind = kind,
+                docType = explicitType ?: kind,
+                pageCount = pCount,
+                pdfAnnotationsJson = pdfAnnJson,
                 sizeBytes = sz,
                 updatedAt = upd,
                 summary = summary,
@@ -100,17 +146,23 @@ fun parseTextDocAttachments(content: JsonObject): List<DocAttachmentData> {
 }
 
 fun encodeDocAttachmentJson(doc: DocAttachmentData): JsonObject = buildJsonObject {
+    val resolvedKind = if (doc.isPdf) "pdf" else doc.docKind
+    val resolvedType = if (doc.isPdf) "pdf" else doc.docType.ifEmpty { doc.docKind }
     put("id", doc.id)
     put("assetId", doc.assetId.lowercase())
     put("fileName", doc.fileName)
-    put("mime", doc.mime)
-    put("docKind", doc.docKind)
+    put("mime", if (doc.isPdf) OfficeCodec.PDF_MIME else doc.mime)
+    put("docKind", resolvedKind)
+    put("docType", resolvedType)
+    if (doc.pageCount > 0) put("pageCount", doc.pageCount)
+    if (doc.pdfAnnotationsJson.isNotEmpty()) put("pdfAnnotationsJson", doc.pdfAnnotationsJson)
     put("sizeBytes", doc.sizeBytes)
     if (doc.updatedAt.isNotEmpty()) put("updatedAt", doc.updatedAt)
     if (doc.summary.isNotEmpty()) put("summary", doc.summary)
 }
 
 object OfficeCodec {
+    const val PDF_MIME = "application/pdf"
     const val DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     const val XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     const val PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -1434,13 +1486,160 @@ object OfficeCodec {
         return out.toByteArray()
     }
 
+    // ---- PDF Page Count & Ink Annotation Metadata ----
+
+    private val PDF_LEAF_PAGE_RE = Regex("""/Type\s*/Page(?![A-Za-z0-9_])""")
+    private val PDF_PAGES_COUNT_RE_1 = Regex("""/Type\s*/Pages(?![A-Za-z0-9_])[^>]{0,320}?/Count\s+(\d+)""")
+    private val PDF_PAGES_COUNT_RE_2 = Regex("""/Count\s+(\d+)[^>]{0,320}?/Type\s*/Pages(?![A-Za-z0-9_])""")
+
+    fun isPdfHeader(rawBytes: ByteArray): Boolean {
+        if (rawBytes.size < 5) return false
+        val probeLen = minOf(rawBytes.size, 1024)
+        val head = String(rawBytes, 0, probeLen, StandardCharsets.ISO_8859_1)
+        return "%PDF-" in head || head.startsWith("%PDF")
+    }
+
+    /**
+     * Pure-JVM PDF page count inspector scanning `%PDF` header, `/Type /Page` leaf dictionaries,
+     * and `/Type /Pages /Count N` tree nodes. Safe in JVM unit tests without Android framework.
+     */
+    fun inspectPdfPageCountJvm(rawBytes: ByteArray): Int {
+        if (!isPdfHeader(rawBytes)) return 0
+        val ascii = String(rawBytes, StandardCharsets.ISO_8859_1)
+        val strippedComments = ascii.lineSequence()
+            .filterNot { line ->
+                val trimmed = line.trimStart()
+                trimmed.startsWith("%") && !trimmed.startsWith("%PDF")
+            }
+            .joinToString("\n")
+        val leafCount = PDF_LEAF_PAGE_RE.findAll(strippedComments).count()
+        if (leafCount > 0) return leafCount
+        val treeCount1 = PDF_PAGES_COUNT_RE_1.findAll(strippedComments)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .maxOrNull() ?: 0
+        val treeCount2 = PDF_PAGES_COUNT_RE_2.findAll(strippedComments)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .maxOrNull() ?: 0
+        val treeMax = maxOf(treeCount1, treeCount2)
+        return if (treeMax > 0) treeMax else 1
+    }
+
+    /**
+     * Inspects `.pdf` page count safely via Android [PdfRenderer] when running on device,
+     * with automatic fallback to [inspectPdfPageCountJvm] on JVM tests or compressed streams.
+     */
+    fun inspectPdfPageCount(rawBytes: ByteArray): Int {
+        if (!isPdfHeader(rawBytes)) return 0
+        val androidCount = runCatching {
+            val tmpDirPath = System.getProperty("java.io.tmpdir")?.takeIf { it.isNotBlank() } ?: return@runCatching 0
+            val tmpFile = File(tmpDirPath, "rn_pdf_probe_${UUID.randomUUID()}.pdf")
+            try {
+                FileOutputStream(tmpFile).use { it.write(rawBytes) }
+                val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY) ?: return@runCatching 0
+                pfd.use { desc ->
+                    PdfRenderer(desc).use { renderer ->
+                        renderer.pageCount
+                    }
+                }
+            } finally {
+                runCatching { tmpFile.delete() }
+            }
+        }.getOrDefault(0)
+        return if (androidCount > 0) androidCount else inspectPdfPageCountJvm(rawBytes)
+    }
+
+    fun encodePdfAnnotationsJson(pages: Map<Int, List<PdfInkStroke>>): String {
+        val cleaned = LinkedHashMap<String, List<PdfInkStroke>>()
+        for (pageIdx in pages.keys.sorted()) {
+            if (pageIdx < 0) continue
+            val validStrokes = pages[pageIdx].orEmpty().mapNotNull { stroke ->
+                val validPts = stroke.points.filter { it.x.isFinite() && it.y.isFinite() }.map {
+                    PdfNormalizedPoint(
+                        x = it.x.coerceIn(0f, 1f),
+                        y = it.y.coerceIn(0f, 1f),
+                    )
+                }
+                if (validPts.isEmpty()) {
+                    null
+                } else {
+                    val normTool = if (stroke.tool == "highlighter") "highlighter" else "pen"
+                    PdfInkStroke(
+                        tool = normTool,
+                        colorHex = stroke.colorHex.ifBlank { "#D94B4B" },
+                        widthRatio = stroke.widthRatio.takeIf { it.isFinite() }?.coerceIn(0.0005f, 0.08f)
+                            ?: if (normTool == "highlighter") 0.018f else 0.0038f,
+                        alpha = stroke.alpha.takeIf { it.isFinite() }?.coerceIn(0.05f, 1f)
+                            ?: if (normTool == "highlighter") 0.36f else 0.96f,
+                        points = validPts,
+                    )
+                }
+            }
+            if (validStrokes.isNotEmpty()) {
+                cleaned[pageIdx.toString()] = validStrokes
+            }
+        }
+        if (cleaned.isEmpty()) return ""
+        return RunNoteJson.encodeToString(PdfAnnotationsPayload(version = 1, pages = cleaned))
+    }
+
+    fun decodePdfAnnotationsJson(rawJson: String): Map<Int, List<PdfInkStroke>> {
+        if (rawJson.isBlank()) return emptyMap()
+        val payload = runCatching {
+            RunNoteJson.decodeFromString<PdfAnnotationsPayload>(rawJson)
+        }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<Int, List<PdfInkStroke>>()
+        val parsedEntries = payload.pages.mapNotNull { (k, list) ->
+            val pIdx = k.trim().toIntOrNull()
+            if (pIdx == null || pIdx < 0) null else pIdx to list
+        }.sortedBy { it.first }
+        for ((pIdx, strokes) in parsedEntries) {
+            val cleanList = strokes.mapNotNull { stroke ->
+                val pts = stroke.points.filter { it.x.isFinite() && it.y.isFinite() }.map {
+                    PdfNormalizedPoint(
+                        x = it.x.coerceIn(0f, 1f),
+                        y = it.y.coerceIn(0f, 1f),
+                    )
+                }
+                if (pts.isEmpty()) {
+                    null
+                } else {
+                    val normTool = if (stroke.tool == "highlighter") "highlighter" else "pen"
+                    PdfInkStroke(
+                        tool = normTool,
+                        colorHex = stroke.colorHex.ifBlank { "#D94B4B" },
+                        widthRatio = stroke.widthRatio.takeIf { it.isFinite() }?.coerceIn(0.0005f, 0.08f)
+                            ?: if (normTool == "highlighter") 0.018f else 0.0038f,
+                        alpha = stroke.alpha.takeIf { it.isFinite() }?.coerceIn(0.05f, 1f)
+                            ?: if (normTool == "highlighter") 0.36f else 0.96f,
+                        points = pts,
+                    )
+                }
+            }
+            if (cleanList.isNotEmpty()) {
+                out[pIdx] = cleanList
+            }
+        }
+        return out
+    }
+
     // ---- Unified Dispatchers ----
 
     fun parseBytes(rawBytes: ByteArray, fileName: String, mime: String): ParsedOfficeDocument {
         if (rawBytes.size > MAX_OFFICE_RAW_BYTES) throw IllegalArgumentException("文档体积超出上限")
         val (normMime, ext) = normalizeMimeAndExt(fileName, mime)
-        val kind = classifyDocKind(fileName, normMime)
+        val isPdfBytes = isPdfHeader(rawBytes)
+        val kind = if (isPdfBytes) "pdf" else classifyDocKind(fileName, normMime)
         val base = when {
+            kind == "pdf" -> {
+                val pages = inspectPdfPageCount(rawBytes).coerceAtLeast(1)
+                ParsedOfficeDocument(
+                    docKind = "pdf",
+                    docType = "pdf",
+                    format = "pdf",
+                    editable = false,
+                    pageCount = pages,
+                )
+            }
             ext == ".docx" -> parseDocx(rawBytes)
             ext == ".doc" -> parseDocLegacy(rawBytes)
             ext == ".rtf" -> parseRtf(rawBytes)
@@ -1453,10 +1652,16 @@ object OfficeCodec {
                 val blks = txt.split('\n').map { OfficeDocBlock(type = "p", text = it) }
                 ParsedOfficeDocument(docKind = "doc", format = ext.removePrefix("."), editable = true, blocks = blks, editableText = txt)
             }
-            kind == "pdf" -> ParsedOfficeDocument(docKind = "pdf", format = "pdf", editable = false)
             else -> ParsedOfficeDocument(docKind = kind, format = ext.removePrefix(".").ifEmpty { "bin" }, editable = false, externalOnly = true)
         }
-        return base.copy(fileName = fileName.ifEmpty { "文档$ext" }, mime = normMime, sizeBytes = rawBytes.size.toLong())
+        val effectiveMime = if (kind == "pdf") PDF_MIME else normMime
+        val effectiveExt = if (kind == "pdf") ".pdf" else ext
+        return base.copy(
+            docType = base.docKind,
+            fileName = fileName.ifEmpty { "文档$effectiveExt" },
+            mime = effectiveMime,
+            sizeBytes = rawBytes.size.toLong(),
+        )
     }
 
     fun buildEditedBytes(
