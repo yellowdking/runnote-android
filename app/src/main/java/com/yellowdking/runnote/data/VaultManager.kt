@@ -23,6 +23,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.ZipInputStream
 import kotlin.concurrent.withLock
@@ -88,6 +89,7 @@ class VaultManager internal constructor(
     private var config: AppConfig = AppConfig()
     private val index: MutableMap<String, NoteSummary> = LinkedHashMap()
     private val lastSnapshotMeta: MutableMap<String, Pair<Long, String>> = HashMap()
+    private val assetMimeCache = ConcurrentHashMap<String, String>()
 
     init {
         dataDir.mkdirs()
@@ -245,6 +247,7 @@ class VaultManager internal constructor(
         config = AppConfig()
         index.clear()
         lastSnapshotMeta.clear()
+        assetMimeCache.clear()
 
         val seeds = buildSeedNotes()
         var firstId: String? = null
@@ -308,6 +311,7 @@ class VaultManager internal constructor(
             }
         }
         lastSnapshotMeta.clear()
+        assetMimeCache.clear()
 
         config = if (configFile.isFile) {
             try {
@@ -367,6 +371,7 @@ class VaultManager internal constructor(
         index.clear()
         config = AppConfig()
         lastSnapshotMeta.clear()
+        assetMimeCache.clear()
         status()
     }
 
@@ -380,6 +385,7 @@ class VaultManager internal constructor(
         config = AppConfig()
         manifest = null
         lastSnapshotMeta.clear()
+        assetMimeCache.clear()
     }
 
     fun setOrChangePassword(currentPassword: String, newPassword: String): VaultStatus = lock.withLock {
@@ -824,12 +830,15 @@ class VaultManager internal constructor(
         requireUnlocked()
         val path = noteFile(noteId)
         if (permanent) {
+            val evictedAssets = withDek { key ->
+                collectNoteAndHistoryAssetRefs(listOf(noteId), notesDir, historyDir, key)
+            }
             path.delete()
             noteHistoryDir(noteId).deleteRecursively()
             lastSnapshotMeta.remove(noteId)
             index.remove(noteId)
             persistIndex()
-            pruneOrphanAssets()
+            pruneOrphanAssetsInternal(uncommittedGraceMs = 300_000L, forceCandidateIds = evictedAssets)
         } else {
             val cur = getNote(noteId)
             saveNote(cur.copy(trashed = true, trashedAt = utcNowIso(), pinned = false), skipAutoHistory = true)
@@ -846,7 +855,7 @@ class VaultManager internal constructor(
         nowEpochSec: Long = Instant.now().epochSecond,
     ): Int = lock.withLock {
         withDek { key ->
-            val (purged, mutated) = purgeExpiredTrashEntries(
+            val (purged, mutated, evictedAssets) = purgeExpiredTrashEntries(
                 notesDir = notesDir,
                 historyDir = historyDir,
                 index = index,
@@ -859,7 +868,11 @@ class VaultManager internal constructor(
                 persistIndex()
             }
             if (purged > 0) {
-                pruneOrphanAssets()
+                pruneOrphanAssetsInternal(
+                    uncommittedGraceMs = 300_000L,
+                    nowMs = nowEpochSec * 1000L,
+                    forceCandidateIds = evictedAssets,
+                )
             }
             purged
         }
@@ -869,6 +882,9 @@ class VaultManager internal constructor(
         requireUnlocked()
         val trashedIds = index.values.filter { it.trashed }.map { it.id }
         if (trashedIds.isEmpty()) return 0
+        val evictedAssets = withDek { key ->
+            collectNoteAndHistoryAssetRefs(trashedIds, notesDir, historyDir, key)
+        }
         for (nid in trashedIds) {
             noteFile(nid).delete()
             noteHistoryDir(nid).deleteRecursively()
@@ -876,7 +892,7 @@ class VaultManager internal constructor(
             index.remove(nid)
         }
         persistIndex()
-        pruneOrphanAssets()
+        pruneOrphanAssetsInternal(uncommittedGraceMs = 300_000L, forceCandidateIds = evictedAssets)
         trashedIds.size
     }
 
@@ -1132,7 +1148,18 @@ class VaultManager internal constructor(
             try {
                 VaultCrypto.decryptEnvelope(syncStateFile.readBytes(), key, VaultCrypto.KIND_SYNC_STATE, "sync_state")
             } catch (_: VaultCryptoException) {
-                syncStateFile.delete()
+                val quarantine = File(dataDir, "sync_state.enc.corrupt.${System.currentTimeMillis()}")
+                val moved = runCatching {
+                    if (syncStateFile.renameTo(quarantine)) {
+                        true
+                    } else {
+                        VaultCrypto.atomicMove(syncStateFile, quarantine)
+                        true
+                    }
+                }.getOrDefault(false)
+                if (!moved) {
+                    runCatching { syncStateFile.delete() }
+                }
                 null
             }
         }
@@ -1280,11 +1307,20 @@ class VaultManager internal constructor(
     // ---- Encrypted Assets ----
 
     fun saveAsset(rawBytes: ByteArray, mime: String = "image/png"): Pair<String, String> = lock.withLock {
-        withDek { key -> encodeEncryptedAssetFileIfMissing(assetsDir, rawBytes, mime, key) }
+        withDek { key ->
+            encodeEncryptedAssetFileIfMissing(assetsDir, rawBytes, mime, key).also { (aid, resolvedMime) ->
+                assetMimeCache[aid.lowercase()] = resolvedMime
+            }
+        }
     }
 
     fun getAssetBytes(assetId: String): Pair<ByteArray, String> = lock.withLock {
-        withDek { key -> decodeEncryptedAssetFile(assetsDir, assetId, key) }
+        withDek { key ->
+            val aid = assetId.trim().lowercase()
+            decodeEncryptedAssetFile(assetsDir, aid, key).also { (_, resolvedMime) ->
+                assetMimeCache[aid] = resolvedMime
+            }
+        }
     }
 
     fun resolveExistingAssetMime(assetId: String, note: Note? = null): String? = lock.withLock {
@@ -1292,7 +1328,11 @@ class VaultManager internal constructor(
         val aid = assetId.trim().lowercase()
         if (!ASSET_ID_REGEX.matches(aid)) return@withLock null
         val assetFile = File(assetsDir, "$aid.rna")
-        if (!assetFile.isFile) return@withLock null
+        if (!assetFile.isFile) {
+            assetMimeCache.remove(aid)
+            return@withLock null
+        }
+        assetMimeCache[aid]?.takeIf { it.isNotEmpty() }?.let { return@withLock it }
         val embeds = note?.content?.get("embeds") as? JsonArray
         if (embeds != null) {
             for (el in embeds) {
@@ -1300,7 +1340,10 @@ class VaultManager internal constructor(
                 val eid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
                 if (eid == aid) {
                     val emime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
-                    if (!emime.isNullOrEmpty()) return@withLock emime
+                    if (!emime.isNullOrEmpty()) {
+                        assetMimeCache[aid] = emime
+                        return@withLock emime
+                    }
                 }
             }
         }
@@ -1311,7 +1354,10 @@ class VaultManager internal constructor(
                 val sid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
                 if (sid == aid) {
                     val smime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
-                    if (!smime.isNullOrEmpty()) return@withLock smime
+                    if (!smime.isNullOrEmpty()) {
+                        assetMimeCache[aid] = smime
+                        return@withLock smime
+                    }
                 }
             }
         }
@@ -1325,7 +1371,10 @@ class VaultManager internal constructor(
                     val sid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
                     if (sid == aid) {
                         val smime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
-                        if (!smime.isNullOrEmpty()) return@withLock smime
+                        if (!smime.isNullOrEmpty()) {
+                            assetMimeCache[aid] = smime
+                            return@withLock smime
+                        }
                     }
                 }
             }
@@ -1337,11 +1386,15 @@ class VaultManager internal constructor(
                 val did = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
                 if (did == aid) {
                     val dmime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
-                    if (!dmime.isNullOrEmpty()) return@withLock dmime
+                    if (!dmime.isNullOrEmpty()) {
+                        assetMimeCache[aid] = dmime
+                        return@withLock dmime
+                    }
                 }
             }
         }
         withDek { key -> runCatching { decodeEncryptedAssetFile(assetsDir, aid, key).second }.getOrNull() }
+            ?.also { assetMimeCache[aid] = it }
     }
 
     /**
@@ -1373,9 +1426,29 @@ class VaultManager internal constructor(
         ReplacedAssetResult(newAssetId = newAid, mime = cleanMime, note = finalNote, summary = summary)
     }
 
-    fun pruneOrphanAssets(): Int = lock.withLock {
-        withDek { key ->
-            pruneUnreferencedAssetFiles(notesDir, historyDir, assetsDir, key)
+    fun pruneOrphanAssets(
+        uncommittedGraceMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int = lock.withLock {
+        pruneOrphanAssetsInternal(uncommittedGraceMs = uncommittedGraceMs, nowMs = nowMs)
+    }
+
+    private fun pruneOrphanAssetsInternal(
+        uncommittedGraceMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis(),
+        forceCandidateIds: Set<String> = emptySet(),
+    ): Int {
+        return withDek { key ->
+            pruneUnreferencedAssetFiles(
+                notesDir = notesDir,
+                historyDir = historyDir,
+                assetsDir = assetsDir,
+                key = key,
+                uncommittedGraceMs = uncommittedGraceMs,
+                nowMs = nowMs,
+                forceCandidateIds = forceCandidateIds,
+                onAssetRemoved = { aid -> assetMimeCache.remove(aid) },
+            )
         }
     }
 
@@ -1442,10 +1515,12 @@ class VaultManager internal constructor(
                 }
             }
 
+            var sealedMigrationOk = false
             if (preservedSyncPlain != null) {
                 val sealedMigration = migrationSealer.seal(preservedSyncPlain)
                 if (sealedMigration != null) {
                     VaultCrypto.atomicWriteBytes(syncMigrationFile, sealedMigration)
+                    sealedMigrationOk = true
                 }
             }
 
@@ -1467,13 +1542,20 @@ class VaultManager internal constructor(
                 VaultCrypto.atomicMove(src, dst)
             }
 
+            assetMimeCache.clear()
             forceClearMemory()
-            pendingSyncStateMigration = preservedSyncPlain
             val st = status()
             return if (st.authMode == "local") {
+                pendingSyncStateMigration = preservedSyncPlain
                 unlock("")
                 RestoreResult(status = status(), needsUnlock = false)
             } else {
+                if (sealedMigrationOk && preservedSyncPlain != null) {
+                    preservedSyncPlain.fill(0)
+                    pendingSyncStateMigration = null
+                } else {
+                    pendingSyncStateMigration = preservedSyncPlain
+                }
                 RestoreResult(status = st, needsUnlock = true)
             }
         } finally {
