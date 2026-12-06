@@ -23,3 +23,8 @@ keystore.properties
 *.aab
 *.ap_
 *.dex
+
+# Bundled offline AI binaries & models (fetched in CI)
+app/libs/*.aar
+app/src/main/assets/offline_asr/*.onnx
+app/src/main/assets/offline_asr/tokens.txt

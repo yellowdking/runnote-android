@@ -9,8 +9,8 @@ val appVersionName: String = rootProject.file("VERSION")
     .takeIf { it.isFile }
     ?.readText()
     ?.trim()
-    ?.ifEmpty { "3.5.0" }
-    ?: "3.5.0"
+    ?.ifEmpty { "3.6.0" }
+    ?: "3.6.0"
 
 android {
     namespace = "com.yellowdking.runnote"
@@ -20,8 +20,12 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = appVersionName
+        versionCode = 27
+        versionName = appVersionName.ifEmpty { "3.6.0" }
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -85,6 +89,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += listOf("onnx", "ort", "bin", "tflite")
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -98,6 +106,8 @@ android {
 }
 
 dependencies {
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -123,6 +133,9 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
+
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    implementation("com.google.mlkit:translate:17.0.3")
 
     debugImplementation(libs.androidx.ui.tooling)
 

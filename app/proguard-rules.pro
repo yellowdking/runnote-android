@@ -31,3 +31,7 @@
 
 # BouncyCastle (if bundled)
 -dontwarn org.bouncycastle.**
+
+# Sherpa-ONNX JNI & ML Kit
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.google.mlkit.**

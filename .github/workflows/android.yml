@@ -41,6 +41,42 @@ jobs:
           fi
           chmod +x ./gradlew
 
+      - name: Cache Offline ASR Engine & Models
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/libs
+            app/src/main/assets/offline_asr
+          key: android-offline-ai-v203-v1
+
+      - name: Fetch Bundled Offline ASR Engine & Models
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs app/src/main/assets/offline_asr
+          if [ ! -s app/libs/sherpa-onnx.aar ]; then
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar" \
+              -o app/libs/sherpa-onnx.aar
+          fi
+          if [ ! -s app/src/main/assets/offline_asr/model.int8.onnx ] || [ ! -s app/src/main/assets/offline_asr/tokens.txt ]; then
+            TMP_ASR_DIR="$(mktemp -d)"
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2" \
+              -o "$TMP_ASR_DIR/paraformer.tar.bz2"
+            tar -xjf "$TMP_ASR_DIR/paraformer.tar.bz2" -C "$TMP_ASR_DIR"
+            MODEL_SRC="$(find "$TMP_ASR_DIR" -type f -name 'model.int8.onnx' | head -n 1)"
+            TOKENS_SRC="$(find "$TMP_ASR_DIR" -type f -name 'tokens.txt' | head -n 1)"
+            cp "$MODEL_SRC" app/src/main/assets/offline_asr/model.int8.onnx
+            cp "$TOKENS_SRC" app/src/main/assets/offline_asr/tokens.txt
+            rm -rf "$TMP_ASR_DIR"
+          fi
+          if [ ! -s app/src/main/assets/offline_asr/silero_vad.int8.onnx ]; then
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx" \
+              -o app/src/main/assets/offline_asr/silero_vad.int8.onnx
+          fi
+          ls -lh app/libs/sherpa-onnx.aar app/src/main/assets/offline_asr/
+
       - name: Run Unit Tests
         run: |
           set -o pipefail
