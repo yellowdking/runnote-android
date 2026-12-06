@@ -23,9 +23,11 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -120,8 +122,10 @@ import com.yellowdking.runnote.data.parseVoiceNoteContent
 import com.yellowdking.runnote.data.utcNowIso
 import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.ui.components.PillToggleGroup
+import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
+import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -271,6 +275,7 @@ private class SegmentedRecorderController(private val context: Context) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceNoteEditor(
     note: Note,
@@ -284,6 +289,8 @@ fun VoiceNoteEditor(
     autoStartRecord: Boolean = false,
 ) {
     val colors = RunNoteTheme.colors
+    val host = LocalEditorChromeHost.current
+    val notifyUserActivity = LocalNotifyUserActivity.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -336,7 +343,8 @@ fun VoiceNoteEditor(
         }
     }
 
-    DisposableEffect(lifecycleOwner, note.id) {
+    DisposableEffect(lifecycleOwner, note.id, host.flushRegistry) {
+        val unregisterFlush = host.flushRegistry.registerFlush { flushPendingIfDirty() }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 flushPendingIfDirty()
@@ -344,12 +352,14 @@ fun VoiceNoteEditor(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            unregisterFlush()
             lifecycleOwner.lifecycle.removeObserver(observer)
             flushPendingIfDirty()
         }
     }
 
     BackHandler {
+        host.flushRegistry.finalizeActiveRecordings()
         flushPendingIfDirty()
         onBack()
     }
@@ -363,10 +373,12 @@ fun VoiceNoteEditor(
                 notebooks = notebooks,
                 saveStatusText = saveStatus,
                 onBack = {
+                    host.flushRegistry.finalizeActiveRecordings()
                     flushPendingIfDirty()
                     onBack()
                 },
                 onShare = {
+                    host.flushRegistry.finalizeActiveRecordings()
                     flushPendingIfDirty()
                     onShare()
                 },
@@ -374,7 +386,10 @@ fun VoiceNoteEditor(
                     commitSave(base = updatedMeta)
                 },
                 onDeleteNote = onDeleteNote,
-                onFlushPending = { flushPendingIfDirty() },
+                onFlushPending = {
+                    host.flushRegistry.finalizeActiveRecordings()
+                    flushPendingIfDirty()
+                },
             )
         },
     ) { innerPadding ->
@@ -382,6 +397,7 @@ fun VoiceNoteEditor(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
@@ -391,6 +407,7 @@ fun VoiceNoteEditor(
                 value = title,
                 onValueChange = { next ->
                     if (next != title) {
+                        notifyUserActivity()
                         title = next
                         hasDirtyChanges = true
                         saveStatus = "未保存"
@@ -418,9 +435,10 @@ fun VoiceNoteEditor(
                 readOnly = false,
                 autoStartRecord = autoStartRecord,
                 onUpdateClip = { updatedClip, immediate ->
+                    notifyUserActivity()
                     clipData = updatedClip
                     if (immediate) {
-                        commitSave(nextData = updatedClip)
+                        commitSave(nextTitle = latestTitle, nextData = updatedClip, base = latestMeta)
                     } else {
                         hasDirtyChanges = true
                         saveStatus = "未保存"
@@ -444,6 +462,7 @@ fun VoiceNoteEditor(
                     OutlinedTextField(
                         value = clipData.summaryNote,
                         onValueChange = { nextMemo ->
+                            notifyUserActivity()
                             clipData = clipData.copy(summaryNote = nextMemo)
                             hasDirtyChanges = true
                             saveStatus = "未保存"
@@ -514,10 +533,14 @@ fun VoiceClipCard(
     onMessage: (String) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val host = LocalEditorChromeHost.current
+    val notifyUserActivity = LocalNotifyUserActivity.current
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val latestClip by rememberUpdatedState(clip)
+    val latestOnUpdateClip by rememberUpdatedState(onUpdateClip)
+    var localDiscardOnDispose by remember { mutableStateOf(false) }
 
     val recorder = remember { SegmentedRecorderController(context) }
     var recActive by remember { mutableStateOf(false) }
@@ -581,6 +604,7 @@ fun VoiceClipCard(
         val (file, durMs) = chunkPair
         val savedSeg = withContext(Dispatchers.IO) {
             try {
+                if (!vault.isUnlocked) return@withContext null
                 val bytes = file.readBytes()
                 if (bytes.isEmpty()) return@withContext null
                 val (aid, resolvedMime) = vault.saveAsset(bytes, "audio/mp4")
@@ -600,14 +624,41 @@ fun VoiceClipCard(
             val cur = latestClip
             val nextSegs = cur.segments + savedSeg
             val nextDur = nextSegs.sumOf { it.durationMs }
-            onUpdateClip(cur.copy(segments = nextSegs, durationMs = nextDur), true)
+            latestOnUpdateClip(cur.copy(segments = nextSegs, durationMs = nextDur), true)
         }
     }
 
-    DisposableEffect(Unit) {
+    fun finalizeAndPersistActiveChunk() {
+        if (!recorder.isRecording) return
+        if (localDiscardOnDispose || host.flushRegistry.discardOnDispose) {
+            recorder.releaseQuietly()
+            recActive = false
+            recPaused = false
+            recChunkElapsedMs = 0L
+            return
+        }
+        val finished = recorder.finishCurrentChunk()
+        recActive = false
+        recPaused = false
+        recChunkElapsedMs = 0L
+        if (finished != null) {
+            val enqueue = host.enqueueSaveTask
+            if (enqueue != null) {
+                enqueue { persistFinishedChunk(finished) }
+            } else {
+                scope.launch { persistFinishedChunk(finished) }
+            }
+        }
+    }
+
+    DisposableEffect(host.flushRegistry) {
+        val unregisterRec = host.flushRegistry.registerRecordingFinalizer {
+            finalizeAndPersistActiveChunk()
+        }
         onDispose {
+            unregisterRec()
             if (recorder.isRecording) {
-                recorder.releaseQuietly()
+                finalizeAndPersistActiveChunk()
             }
             stopPlayerAndClean()
         }
@@ -618,6 +669,9 @@ fun VoiceClipCard(
         while (recActive) {
             val elapsed = recorder.currentChunkElapsedMs()
             recChunkElapsedMs = elapsed
+            if (!recPaused) {
+                notifyUserActivity()
+            }
             if (!recPaused && elapsed >= MAX_RECORD_SEGMENT_MS) {
                 val finished = recorder.finishCurrentChunk()
                 val restarted = recorder.startNewChunk()
@@ -995,8 +1049,8 @@ fun VoiceClipCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when {
-                                recActive && recPaused -> "录音已暂停 · ${formatAudioDurationMs(displayTotalMs)}"
-                                recActive -> "录音中 · ${formatAudioDurationMs(displayTotalMs)}"
+                                recActive && recPaused -> "录音已暂停"
+                                recActive -> "录音中"
                                 compact && clip.title.isNotBlank() -> clip.title
                                 else -> "语音记录"
                             },
@@ -1028,7 +1082,16 @@ fun VoiceClipCard(
                         }
                     }
                     if (!readOnly && onRemoveClip != null && !recActive) {
-                        IconButton(onClick = onRemoveClip, modifier = Modifier.size(30.dp)) {
+                        IconButton(
+                            onClick = {
+                                localDiscardOnDispose = true
+                                if (recorder.isRecording) {
+                                    recorder.releaseQuietly()
+                                }
+                                onRemoveClip()
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.Delete,
                                 contentDescription = "移除语音",
@@ -1500,6 +1563,7 @@ fun VoiceClipCard(
             onDismissRequest = { showAnnotationDialog = false },
             containerColor = colors.bgSurface,
             title = {
+                SyncDialogWindowSecureFlag()
                 Text(
                     text = "批注 · ${formatAudioDurationMs(annotationTimestampMs)}",
                     color = colors.textPrimary,
@@ -1578,6 +1642,7 @@ internal fun VoiceNotePickerSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        SyncDialogWindowSecureFlag()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1713,6 +1778,7 @@ internal fun TranslateTextSheet(
         containerColor = colors.bgSurface,
         shape = RoundedCornerShape(topStart = RunNoteRadii.modal, topEnd = RunNoteRadii.modal),
     ) {
+        SyncDialogWindowSecureFlag()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
