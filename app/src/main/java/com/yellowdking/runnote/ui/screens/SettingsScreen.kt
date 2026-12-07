@@ -8,7 +8,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -60,7 +59,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.BuildConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
-import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
@@ -168,7 +166,6 @@ fun SettingsScreen(
     }
     var voicePingOk by remember { mutableStateOf<Boolean?>(null) }
     var voiceBusy by remember { mutableStateOf(false) }
-    var voiceModelsCached by remember { mutableStateOf(true) }
 
     var relayStatus by remember { mutableStateOf(RelayStatus()) }
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
@@ -246,9 +243,6 @@ fun SettingsScreen(
             }
         }
         if (config.voice.configured) {
-            if (normalizeVoiceMode(config.voice.mode) == RelayGateManager.MODE_OFFLINE) {
-                voiceModelsCached = withContext(Dispatchers.IO) { OfflineAiEngine.areTranslationModelsCached() }
-            }
             val vRes = withContext(Dispatchers.IO) { VoiceClient.ping(config.voice, context = context) }
             voicePingOk = vRes.ok
             if (vRes.ok) {
@@ -328,7 +322,7 @@ fun SettingsScreen(
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                     }
                 },
-                title = { Text("设置") },
+                title = { Text("设置", maxLines = 1, softWrap = false) },
             )
         },
     ) { innerPadding ->
@@ -845,44 +839,6 @@ fun SettingsScreen(
                     busy = voiceBusy,
                     allowOffline = true,
                     isCnUnlocked = voiceMode == "builtin_cn" || normalizeVoiceMode(config.voice.mode) == "builtin_cn",
-                    trailingStatusAction = if (voiceMode == RelayGateManager.MODE_OFFLINE && !voiceModelsCached) {
-                        {
-                            OutlinedButton(
-                                enabled = !voiceBusy,
-                                onClick = {
-                                    opScope.launch {
-                                        voiceBusy = true
-                                        val ok = withContext(Dispatchers.IO) {
-                                            OfflineAiEngine.preloadTranslationModels()
-                                        }
-                                        val cached = withContext(Dispatchers.IO) {
-                                            OfflineAiEngine.areTranslationModelsCached()
-                                        }
-                                        voiceModelsCached = cached
-                                        voiceBusy = false
-                                        if (ok && cached) {
-                                            voicePingOk = true
-                                            voiceStatusText = "已就绪"
-                                            showToast("已就绪")
-                                        } else {
-                                            showToast("预载失败")
-                                        }
-                                    }
-                                },
-                                shape = RoundedCornerShape(RunNoteRadii.pill),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp),
-                            ) {
-                                Text(
-                                    text = "预载离线包",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.accent,
-                                )
-                            }
-                        }
-                    } else {
-                        null
-                    },
                     onSelectOfflineTab = {
                         if (voiceMode != RelayGateManager.MODE_OFFLINE) {
                             voiceMode = RelayGateManager.MODE_OFFLINE
@@ -903,9 +859,6 @@ fun SettingsScreen(
                                 }
                                 saveRes.onSuccess { updated ->
                                     onConfigUpdated(updated)
-                                    voiceModelsCached = withContext(Dispatchers.IO) {
-                                        OfflineAiEngine.areTranslationModelsCached()
-                                    }
                                     val res = withContext(Dispatchers.IO) {
                                         VoiceClient.ping(updated.voice, context = context)
                                     }
@@ -1049,11 +1002,6 @@ fun SettingsScreen(
                                 VoiceConfig(host = parsedCustom.host, port = parsedCustom.port, mode = "custom")
                             } else {
                                 VoiceConfig(host = config.voice.host, port = config.voice.port, mode = voiceMode)
-                            }
-                            if (voiceMode == RelayGateManager.MODE_OFFLINE) {
-                                voiceModelsCached = withContext(Dispatchers.IO) {
-                                    OfflineAiEngine.areTranslationModelsCached()
-                                }
                             }
                             val res = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg, context = context) }
                             if (res.ok && parsedCustom != null) {
