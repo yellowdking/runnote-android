@@ -10,7 +10,6 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -771,39 +770,6 @@ class VaultCryptoAndManagerTest {
             )
             val expectedHash = vec.getValue("expectedContentHash").jsonPrimitive.content
             assertEquals("Content hash mismatch for $id", expectedHash, computeNoteContentHash(note))
-        }
-
-        // 4. OHP-v1 golden vectors
-        val ohp = root.getValue("ohpV1Vectors").jsonObject
-        val hs = ohp.getValue("handshake").jsonObject
-        assertEquals(
-            hs.getValue("expectedProof").jsonPrimitive.content,
-            OcrClient.computeHandshakeProof(
-                ts = hs.getValue("timestamp").jsonPrimitive.long,
-                clientNonce = hs.getValue("clientNonce").jsonPrimitive.content,
-                clientName = hs.getValue("clientName").jsonPrimitive.content,
-            ),
-        )
-        val sk = ohp.getValue("sessionKeyDerivation").jsonObject
-        val derivedSk = OcrClient.deriveSessionKey(
-            sk.getValue("clientNonce").jsonPrimitive.content,
-            sk.getValue("serverNonce").jsonPrimitive.content,
-        )
-        assertEquals(sk.getValue("expectedSessionKey").jsonPrimitive.content, derivedSk)
-        for (srEl in ohp.getValue("signedRequests").jsonArray) {
-            val sr = srEl.jsonObject
-            val hdrs = OcrClient.buildHmacHeaders(
-                sessionKey = derivedSk,
-                method = sr.getValue("method").jsonPrimitive.content,
-                pathWithQuery = sr.getValue("pathWithQuery").jsonPrimitive.content,
-                body = VaultCrypto.b64Decode(sr.getValue("bodyBase64").jsonPrimitive.content),
-                ticket = sr.getValue("ticket").jsonPrimitive.content,
-                timestamp = sr.getValue("timestamp").jsonPrimitive.content.toLong(),
-                nonce = sr.getValue("nonce").jsonPrimitive.content,
-            )
-            val expHdrs = sr.getValue("expectedHeaders").jsonObject
-            assertEquals(expHdrs.getValue("X-OCR-Signature").jsonPrimitive.content, hdrs["X-OCR-Signature"])
-            assertEquals(expHdrs.getValue("X-OCR-Ticket").jsonPrimitive.content, hdrs["X-OCR-Ticket"])
         }
     }
 

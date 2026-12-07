@@ -15,12 +15,8 @@ import com.yellowdking.synctool.envelope.TransferCheckpoint
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -28,18 +24,12 @@ import java.util.zip.ZipOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.mockwebserver.Dispatcher
-import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -414,84 +404,37 @@ class LtsStabilityTest {
     }
 
     @Test
-    fun ocrExecuteCancellableAbortsBlockedSocketAndIgnoresAbsurdServerTime() = runBlocking {
-        OcrClient.clearSessionCache()
-
-        // 1. Verify absurd X-OCR-Server-Time (1e30 / -999) does NOT poison clock offset or overflow Long
+    fun ocrPureOnDeviceZeroOutboundNetworkAndValidationBounds() = runBlocking {
         val mockSrv = MockWebServer()
         mockSrv.start()
         try {
-            val hsCalls = AtomicInteger(0)
-            mockSrv.dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse {
-                    return when (request.path) {
-                        "/v1/handshake" -> {
-                            val c = hsCalls.incrementAndGet()
-                            if (c == 1) {
-                                MockResponse()
-                                    .setResponseCode(409)
-                                    .addHeader("X-OCR-Server-Time", "1e30")
-                                    .setBody("""{"server_time":1e30}""")
-                            } else {
-                                val nowSec = System.currentTimeMillis() / 1000L
-                                MockResponse()
-                                    .setResponseCode(200)
-                                    .setBody("""{"ticket":"t_ok","server_nonce":"00112233445566778899aabbccddeeff","server_time":$nowSec,"expires_in":300}""")
-                            }
-                        }
-                        "/v1/models" -> MockResponse().setResponseCode(200).setBody("""{"capabilities":["zones_v1"]}""")
-                        else -> MockResponse().setResponseCode(404)
-                    }
-                }
-            }
-            val firstPing = OcrClient.ping("127.0.0.1", mockSrv.port)
-            assertFalse("1e30 server_time must be rejected rather than triggering bogus skew retry", firstPing.ok)
-            assertEquals(1, hsCalls.get())
-            val secondPing = OcrClient.ping("127.0.0.1", mockSrv.port)
-            assertTrue(secondPing.ok)
+            val legacyCustomCfg = OcrConfig(
+                host = mockSrv.hostName,
+                port = mockSrv.port,
+                autoIndex = true,
+                mode = "custom",
+            )
+            assertTrue(legacyCustomCfg.configured)
+            assertEquals("offline", normalizeOcrMode(legacyCustomCfg.mode))
+            assertTrue(OcrClient.fetchCapabilities(legacyCustomCfg).isEmpty())
+
+            val emptyRes = OcrClient.recognizeBytes(ByteArray(0), "image/png", legacyCustomCfg)
+            assertFalse(emptyRes.ok)
+            assertEquals("INVALID_IMAGE", emptyRes.code)
+
+            val hugeRes = OcrClient.enqueueAutoIndex(
+                ByteArray(OcrClient.MAX_RAW_UPLOAD_BYTES + 1),
+                "image/png",
+                legacyCustomCfg,
+            )
+            assertFalse(hugeRes.ok)
+            assertEquals("PAYLOAD_TOO_LARGE", hugeRes.code)
+
+            assertEquals("Must send zero network packets even when legacy host/port are set", 0, mockSrv.requestCount)
         } finally {
             mockSrv.shutdown()
         }
-
-        // 2. Verify cancelling enqueueAutoIndex aborts a stalled TCP socket in < 1.5s and frees autoIndexMutex
-        val acceptedLatch = CountDownLatch(1)
-        val releaseSocketLatch = CountDownLatch(1)
-        val stalledServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-        val serverThread = Thread {
-            runCatching {
-                stalledServer.accept().use { sock ->
-                    acceptedLatch.countDown()
-                    releaseSocketLatch.await(5, TimeUnit.SECONDS)
-                    sock.close()
-                }
-            }
-        }.apply { isDaemon = true; start() }
-
-        try {
-            val cfg = OcrConfig(host = "127.0.0.1", port = stalledServer.localPort, autoIndex = true, mode = "custom")
-            val tinyPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
-            var caughtCancel = false
-            val tStart = System.nanoTime()
-            val job = launch(Dispatchers.IO) {
-                try {
-                    OcrClient.enqueueAutoIndex(tinyPng, "image/png", cfg)
-                } catch (_: CancellationException) {
-                    caughtCancel = true
-                    throw CancellationException("propagated")
-                }
-            }
-            assertTrue("Expected stalled server to accept connection", acceptedLatch.await(3, TimeUnit.SECONDS))
-            job.cancel()
-            job.join()
-            val elapsedMs = (System.nanoTime() - tStart) / 1_000_000L
-            assertTrue("Expected CancellationException propagation on cancelled OCR socket", caughtCancel)
-            assertTrue("Cancelled OCR socket should abort quickly (< 2000ms), took ${elapsedMs}ms", elapsedMs < 2000L)
-        } finally {
-            releaseSocketLatch.countDown()
-            runCatching { stalledServer.close() }
-            serverThread.join(500)
-            OcrClient.clearSessionCache()
-        }
+        Unit
     }
 
     @Test
@@ -597,69 +540,22 @@ class LtsStabilityTest {
 
     @Test
     fun v320VoiceNoteClientAndInlineVoiceBlockRoundTrip() = runBlocking {
-        val expectedVoiceHost = listOf("43", "155", "231", "14").joinToString(".")
-        val (uHost, uPort) = VoiceClient.unsealBuiltinEndpoint()
-        assertEquals(expectedVoiceHost, uHost)
-        assertEquals(18630, uPort)
-        assertFalse(expectedVoiceHost in VoiceClient.redactBuiltinVoice("http://$expectedVoiceHost:18630/v1"))
-
         val mockServer = MockWebServer()
-        val sessions = HashMap<String, String>()
-        mockServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.path ?: "/"
-                val body = request.body.readByteArray()
-                if (path == "/v1/handshake") {
-                    val obj = RunNoteJson.parseToJsonElement(String(body, Charsets.UTF_8)) as kotlinx.serialization.json.JsonObject
-                    val ts = obj["ts"]!!.jsonPrimitive.content.toLong()
-                    val cNonce = obj["client_nonce"]!!.jsonPrimitive.content
-                    val client = obj["client"]!!.jsonPrimitive.content
-                    if (request.getHeader("X-VHP-Proof") != VoiceClient.computeHandshakeProof(ts, cNonce, client)) {
-                        return MockResponse().setResponseCode(401)
-                    }
-                    val sNonce = "00112233445566778899aabbccddeeff"
-                    val tkt = "tkt-${cNonce.take(8)}"
-                    sessions[tkt] = VoiceClient.deriveSessionKey(cNonce, sNonce)
-                    return MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "application/json")
-                        .setBody("""{"ticket":"$tkt","server_nonce":"$sNonce","expires_in":600,"server_time":${System.currentTimeMillis() / 1000}}""")
-                }
-                val tkt = request.getHeader("X-VHP-Ticket").orEmpty()
-                val skey = sessions[tkt] ?: return MockResponse().setResponseCode(401)
-                val ts = request.getHeader("X-VHP-Timestamp")?.toLongOrNull() ?: 0L
-                val nonce = request.getHeader("X-VHP-Nonce").orEmpty()
-                val expectedSig = VoiceClient.signRequest(skey, ts, nonce, request.method ?: "GET", path, body)
-                if (request.getHeader("X-VHP-Signature") != expectedSig) {
-                    return MockResponse().setResponseCode(401)
-                }
-                return when {
-                    path == "/v1/capabilities" -> MockResponse()
-                        .setResponseCode(200)
-                        .setBody("""{"ok":true,"asr_langs":["zh"],"translate_langs":["zh","en","ja","ko"]}""")
-                    path.startsWith("/v1/transcribe") -> MockResponse()
-                        .setResponseCode(200)
-                        .setBody("""{"ok":true,"text":"普通话长会议识别结果","segments":[{"start":0.0,"end":3.6,"text":"普通话长会议识别结果"}],"duration_sec":3.6}""")
-                    path == "/v1/translate" -> MockResponse()
-                        .setResponseCode(200)
-                        .setBody("""{"ok":true,"text":"Translated Output","source_lang":"zh","target_lang":"en"}""")
-                    else -> MockResponse().setResponseCode(404)
-                }
-            }
-        }
         mockServer.start()
         try {
-            VoiceClient.clearSessionCache()
             val cfg = VoiceConfig(host = mockServer.hostName, port = mockServer.port, mode = "custom")
-            val pingRes = VoiceClient.ping(cfg)
-            assertTrue(pingRes.ok)
-            val asrRes = VoiceClient.transcribeBytes(byteArrayOf(1, 2, 3, 4), "audio/mp4", cfg)
-            assertTrue(asrRes.ok)
-            assertEquals("普通话长会议识别结果", asrRes.text)
-            assertEquals(3600L, asrRes.segments.single().endMs)
-            val trRes = VoiceClient.translateText("你好", "en", "auto", cfg)
-            assertTrue(trRes.ok)
-            assertEquals("Translated Output", trRes.text)
+            assertTrue(cfg.configured)
+            assertEquals("offline", normalizeVoiceMode(cfg.mode))
+
+            val emptyAsr = VoiceClient.transcribeBytes(ByteArray(0), "audio/mp4", cfg)
+            assertFalse(emptyAsr.ok)
+            assertEquals("ERR_EMPTY", emptyAsr.code)
+
+            val trRes = VoiceClient.translateText("今天下午三点开会。", "en", "zh", cfg)
+            assertTrue("Expected local translation to succeed: ${trRes.error}", trRes.ok)
+            assertTrue(trRes.text.any { it in 'a'..'z' || it in 'A'..'Z' })
+
+            assertEquals(0, mockServer.requestCount)
         } finally {
             mockServer.shutdown()
         }
@@ -1153,62 +1049,42 @@ class LtsStabilityTest {
     }
 
     @Test
-    fun v343DefaultDisabledBuiltinRelaysAndCnUnlock() = runBlocking {
+    fun v343DefaultDisabledBuiltinSyncRelayAndPureLocalOcrVoice() = runBlocking {
         assertEquals("", RelayConfig.unsealBuiltinRelayUri())
         assertTrue(RelayConfig.unsealCnBuiltinRelayUri().isNotEmpty())
         assertTrue(RelayConfig.hasBuiltinRelay())
 
         val defaultOcr = OcrConfig(mode = "builtin")
-        assertFalse(defaultOcr.configured)
-        val ocrPing = OcrClient.ping(defaultOcr)
-        assertFalse(ocrPing.ok)
-        assertEquals("连接失败", ocrPing.error)
+        assertTrue(defaultOcr.configured)
+        assertEquals("offline", normalizeOcrMode(defaultOcr.mode))
+        assertEquals("" to 0, defaultOcr.effectiveEndpoint())
 
-        val cnOcr = OcrConfig(mode = "builtin_cn")
-        assertTrue(cnOcr.configured)
-        val (ocrHost, ocrPort) = cnOcr.effectiveEndpoint()
-        assertTrue(ocrHost.isNotBlank())
-        assertEquals(OcrClient.BUILTIN_OCR_PORT, ocrPort)
-
-        // v3.4.4 Voice & Translation default-disabled ("builtin") & "builtin_cn" unlock
         val mockSrv = MockWebServer()
         mockSrv.start()
         try {
             val defaultVoice = VoiceConfig(host = mockSrv.hostName, port = mockSrv.port, mode = "builtin")
-            assertFalse(defaultVoice.configured)
-            assertEquals("" to DEFAULT_VOICE_PORT, defaultVoice.effectiveEndpoint())
-            val voicePing = VoiceClient.ping(defaultVoice)
-            assertFalse(voicePing.ok)
-            assertEquals("连接失败", voicePing.error)
-            val voiceAsr = VoiceClient.transcribeBytes(byteArrayOf(1, 2, 3, 4), "audio/mp4", defaultVoice)
-            assertFalse(voiceAsr.ok)
-            assertEquals("连接失败", voiceAsr.error)
-            val voiceTr = VoiceClient.translateText("测试文本", "en", "auto", defaultVoice)
-            assertFalse(voiceTr.ok)
-            assertEquals("连接失败", voiceTr.error)
+            assertTrue(defaultVoice.configured)
+            assertEquals("offline", normalizeVoiceMode(defaultVoice.mode))
+            assertEquals("" to 0, defaultVoice.effectiveEndpoint())
+            val voiceTr = VoiceClient.translateText("早上好，谢谢你的帮助。", "en", "auto", defaultVoice)
+            assertTrue("Expected pure local translation to succeed: ${voiceTr.error}", voiceTr.ok)
             assertEquals(0, mockSrv.requestCount)
         } finally {
             mockSrv.shutdown()
         }
 
-        assertTrue(VoiceClient.hasBuiltinVoice())
-        val cnVoice = VoiceConfig(mode = "builtin_cn")
-        assertTrue(cnVoice.configured)
-        val (voiceHost, voicePort) = cnVoice.effectiveEndpoint()
-        assertTrue(voiceHost.isNotBlank())
-        assertEquals(VoiceClient.BUILTIN_VOICE_PORT, voicePort)
-        assertEquals(VoiceClient.unsealBuiltinEndpoint(), cnVoice.effectiveEndpoint())
-
-        val vDir = tmpDir.newFolder("vault_v344_voice")
+        val vDir = tmpDir.newFolder("vault_v440_pure_local_voice")
         val vm = VaultManager(vDir, kdfIterations = 1_000)
         vm.initVault("local")
-        assertEquals("builtin", vm.getConfig().voice.mode)
-        assertFalse(vm.getConfig().voice.configured)
-        val savedVoiceCn = vm.saveVoiceConfig("192.168.1.99", 18630, mode = "builtin_cn")
-        assertEquals("builtin_cn", savedVoiceCn.mode)
-        assertTrue(savedVoiceCn.configured)
-        val savedVoiceDef = vm.saveVoiceConfig("", 18630, mode = "builtin")
-        assertEquals("builtin", savedVoiceDef.mode)
-        assertFalse(savedVoiceDef.configured)
+        assertEquals("offline", vm.getConfig().ocr.mode)
+        assertTrue(vm.getConfig().ocr.configured)
+        assertEquals("offline", vm.getConfig().voice.mode)
+        assertTrue(vm.getConfig().voice.configured)
+        val savedVoiceLegacy = vm.saveVoiceConfig("192.168.1.99", 18630, mode = "builtin_cn")
+        assertEquals("offline", savedVoiceLegacy.mode)
+        assertEquals("", savedVoiceLegacy.host)
+        assertEquals(0, savedVoiceLegacy.port)
+        assertTrue(savedVoiceLegacy.configured)
+        vm.forceClearMemory()
     }
 }
