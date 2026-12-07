@@ -317,6 +317,109 @@ data class TopologyLink(
     val color: String = "#4B8B78",
 )
 
+@Serializable
+data class VideoMarker(
+    val id: String,
+    val timeMs: Long,
+    val text: String,
+)
+
+@Serializable
+data class VideoAttachmentData(
+    val id: String,
+    val assetId: String,
+    val posterAssetId: String = "",
+    val fileName: String,
+    val mime: String = "video/mp4",
+    val durationMs: Long = 0L,
+    val sizeBytes: Long = 0L,
+    val markers: List<VideoMarker> = emptyList(),
+    val transcript: String = "",
+    val segments: List<TranscriptSegment> = emptyList(),
+)
+
+fun parseTextVideoAttachments(content: JsonObject): List<VideoAttachmentData> {
+    val arr = content["videoAttachments"] as? JsonArray ?: return emptyList()
+    return arr.mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val aid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        if (id.isEmpty() || !SAFE_ID_REGEX.matches(id) || !ASSET_ID_REGEX.matches(aid)) return@mapNotNull null
+        val posterAid = obj["posterAssetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            ?.takeIf { ASSET_ID_REGEX.matches(it) }.orEmpty()
+        val fileName = obj["fileName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "视频.mp4" }
+        val mime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { "video/mp4" } ?: "video/mp4"
+        val dur = obj["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+        val sz = obj["sizeBytes"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+        val markers = (obj["markers"] as? JsonArray)?.mapNotNull { mEl ->
+            val mObj = mEl as? JsonObject ?: return@mapNotNull null
+            val mTxt = mObj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (mTxt.isEmpty()) return@mapNotNull null
+            val mId = mObj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                .ifEmpty { "vmk-${System.nanoTime()}" }
+            val mTime = mObj["timeMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+            VideoMarker(id = mId, timeMs = mTime.coerceAtLeast(0L), text = mTxt)
+        }?.sortedBy { it.timeMs }.orEmpty()
+        val transcript = obj["transcript"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val segs = (obj["segments"] as? JsonArray)?.mapNotNull { sEl ->
+            val sObj = sEl as? JsonObject ?: return@mapNotNull null
+            val sTxt = sObj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (sTxt.isEmpty()) return@mapNotNull null
+            val st = sObj["startMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+            val ed = sObj["endMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: st
+            val spk = sObj["speaker"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            TranscriptSegment(
+                startMs = st.coerceAtLeast(0L),
+                endMs = ed.coerceAtLeast(st),
+                text = sTxt,
+                speaker = spk,
+            )
+        }.orEmpty()
+        VideoAttachmentData(
+            id = id,
+            assetId = aid,
+            posterAssetId = posterAid,
+            fileName = fileName,
+            mime = mime,
+            durationMs = dur.coerceAtLeast(0L),
+            sizeBytes = sz.coerceAtLeast(0L),
+            markers = markers,
+            transcript = transcript,
+            segments = segs,
+        )
+    }
+}
+
+fun encodeVideoAttachmentJson(video: VideoAttachmentData): JsonObject = buildJsonObject {
+    put("id", video.id)
+    put("assetId", video.assetId.lowercase())
+    if (video.posterAssetId.isNotBlank()) put("posterAssetId", video.posterAssetId.lowercase())
+    put("fileName", video.fileName)
+    put("mime", video.mime.ifBlank { "video/mp4" })
+    put("durationMs", video.durationMs.coerceAtLeast(0L))
+    put("sizeBytes", video.sizeBytes.coerceAtLeast(0L))
+    put("markers", buildJsonArray {
+        video.markers.sortedBy { it.timeMs }.forEach { mk ->
+            add(buildJsonObject {
+                put("id", mk.id)
+                put("timeMs", mk.timeMs.coerceAtLeast(0L))
+                put("text", mk.text)
+            })
+        }
+    })
+    put("transcript", video.transcript)
+    put("segments", buildJsonArray {
+        video.segments.forEach { ts ->
+            add(buildJsonObject {
+                put("startMs", ts.startMs)
+                put("endMs", ts.endMs)
+                put("text", ts.text)
+                if (ts.speaker.isNotBlank()) put("speaker", ts.speaker)
+            })
+        }
+    })
+}
+
 fun utcNowIso(): String =
     Instant.now().truncatedTo(ChronoUnit.SECONDS).toString()
 
@@ -486,6 +589,8 @@ private val MD_VOICE_BLOCK_REGEX = Regex("^!\\[([^\\]]*)\\]\\(voice://([A-Za-z0-
 private val MD_INLINE_VOICE_REGEX = Regex("!\\[[^\\]]*\\]\\(voice://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
 private val MD_DOC_BLOCK_REGEX = Regex("^!\\[([^\\]]*)\\]\\(doc://([A-Za-z0-9_-]{1,96})\\)$")
 private val MD_INLINE_DOC_REGEX = Regex("!\\[[^\\]]*\\]\\(doc://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
+private val MD_VIDEO_BLOCK_REGEX = Regex("^!\\[([^\\]]*)\\]\\(video://([A-Za-z0-9_-]{1,96})\\)$")
+private val MD_INLINE_VIDEO_REGEX = Regex("!\\[[^\\]]*\\]\\(video://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
 private val MD_LINKED_DIAGRAM_FOOTER_REGEX = Regex(
     "(?:^|\\n+)(?:---\\s*\\n+)?##\\s*关联图示\\s*\\n+(?:-\\s*\\[[^\\]]*\\]\\(runnote://note/[^)]*\\)(?:\\s*\\([^)]*\\))?\\s*\\n*)+",
     RegexOption.MULTILINE,
@@ -935,6 +1040,15 @@ fun markdownToHtml(mdText: String): String {
             continue
         }
 
+        val videoMatch = MD_VIDEO_BLOCK_REGEX.matchEntire(stripped)
+        if (videoMatch != null) {
+            closeList()
+            val vid = escapeHtml(videoMatch.groupValues[2].trim())
+            out.add("""<div class="rn-video-block" contenteditable="false" data-video-id="$vid"></div>""")
+            idx++
+            continue
+        }
+
         val imgMatch = MD_ASSET_IMG_REGEX.matchEntire(stripped)
         if (imgMatch != null) {
             closeList()
@@ -1134,6 +1248,9 @@ fun htmlToMarkdown(htmlText: String): String {
     s = Regex("""<div[^>]*data-doc-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .replace(s) { m -> "\n![文档](doc://${m.groupValues[1].trim()})\n" }
 
+    s = Regex("""<div[^>]*data-video-id=["']([A-Za-z0-9_-]{1,96})["'][^>]*>.*?</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .replace(s) { m -> "\n![视频](video://${m.groupValues[1].trim()})\n" }
+
     val figWidthRegex = Regex("""data-width=["'](\d+)["']""", RegexOption.IGNORE_CASE)
     val figWrapRegex = Regex("""data-wrap=["'](none|left|right)["']""", RegexOption.IGNORE_CASE)
     val figAltRegex = Regex("""<img[^>]*\balt=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
@@ -1264,6 +1381,23 @@ private fun formatVoiceClipExportMarkdown(vc: VoiceClipData): String {
     return lines.joinToString("\n")
 }
 
+private fun formatVideoAttachmentExportMarkdown(video: VideoAttachmentData): String {
+    val lines = ArrayList<String>()
+    val durTag = if (video.durationMs > 0L) "（${formatAudioDurationMs(video.durationMs)}）" else ""
+    lines.add("> **[视频]** ${video.fileName.ifBlank { "视频" }}$durTag")
+    for (mk in video.markers) {
+        if (mk.text.isNotBlank()) {
+            lines.add("> - **[${formatAudioDurationMs(mk.timeMs)}]** ${mk.text.trim()}")
+        }
+    }
+    if (video.transcript.isNotBlank()) {
+        video.transcript.trim().lines().filter { it.isNotBlank() }.forEach { ln ->
+            lines.add("> ${ln.trim()}")
+        }
+    }
+    return lines.joinToString("\n")
+}
+
 fun exportNoteAsMarkdown(note: Note): String {
     val sb = StringBuilder()
     val title = note.title.ifBlank { "未命名笔记" }
@@ -1282,10 +1416,13 @@ fun exportNoteAsMarkdown(note: Note): String {
             val docById = docs.associateBy { it.id }
             val voices = parseTextVoiceClips(sanitized)
             val voiceById = voices.associateBy { it.id }
+            val videos = parseTextVideoAttachments(sanitized)
+            val videoById = videos.associateBy { it.id }
             val diagrams = parseLinkedDiagramEmbeds(sanitized)
 
             val usedDocIds = HashSet<String>()
             val usedVoiceIds = HashSet<String>()
+            val usedVideoIds = HashSet<String>()
 
             var body = mdStr.trim().ifBlank { htmlToMarkdown(htmlStr) }
             body = Regex("""!\[([^\]]*)\]\(doc://([A-Za-z0-9_-]{1,96})\)""", RegexOption.IGNORE_CASE)
@@ -1312,6 +1449,18 @@ fun exportNoteAsMarkdown(note: Note): String {
                         "> **[语音]** ${alt.ifBlank { "语音片段" }}"
                     }
                 }
+            body = Regex("""!\[([^\]]*)\]\(video://([A-Za-z0-9_-]{1,96})\)""", RegexOption.IGNORE_CASE)
+                .replace(body) { m ->
+                    val alt = m.groupValues[1].trim()
+                    val vid = m.groupValues[2].trim()
+                    val matched = videoById[vid] ?: videos.firstOrNull { it.id.equals(vid, ignoreCase = true) }
+                    if (matched != null) {
+                        usedVideoIds.add(matched.id)
+                        formatVideoAttachmentExportMarkdown(matched)
+                    } else {
+                        "> **[视频]** ${alt.ifBlank { "视频" }}"
+                    }
+                }
 
             val sections = ArrayList<String>()
             if (body.isNotBlank()) {
@@ -1325,6 +1474,11 @@ fun exportNoteAsMarkdown(note: Note): String {
             for (vc in voices) {
                 if (vc.id !in usedVoiceIds) {
                     sections.add(formatVoiceClipExportMarkdown(vc))
+                }
+            }
+            for (vd in videos) {
+                if (vd.id !in usedVideoIds) {
+                    sections.add(formatVideoAttachmentExportMarkdown(vd))
                 }
             }
             if (diagrams.isNotEmpty()) {
@@ -1621,7 +1775,7 @@ fun buildSeedNotes(): List<Note> {
     )
 }
 
-private val INLINE_MEDIA_MD_BLOCK_REGEX = Regex("""!\[([^\]]*)\]\((asset|voice|doc)://([A-Za-z0-9_-]+)\)""")
+private val INLINE_MEDIA_MD_BLOCK_REGEX = Regex("""!\[([^\]]*)\]\((asset|voice|doc|video)://([A-Za-z0-9_-]+)\)""")
 
 sealed interface NoteBodyBlock {
     data class Text(val text: String) : NoteBodyBlock
@@ -1633,24 +1787,28 @@ sealed interface NoteBodyBlock {
     ) : NoteBodyBlock
     data class Voice(val voiceId: String) : NoteBodyBlock
     data class Doc(val docId: String) : NoteBodyBlock
+    data class Video(val videoId: String) : NoteBodyBlock
 }
 
 /**
- * Splits note Markdown into alternating [NoteBodyBlock.Text], [NoteBodyBlock.Image], [NoteBodyBlock.Voice], and [NoteBodyBlock.Doc] blocks
- * so editors render inline visual media cards with zero raw `![图片](asset://...)` / `![语音](voice://...)` / `![文档](doc://...)` syntax exposed,
+ * Splits note Markdown into alternating [NoteBodyBlock.Text], [NoteBodyBlock.Image], [NoteBodyBlock.Voice], [NoteBodyBlock.Doc], and [NoteBodyBlock.Video] blocks
+ * so editors render inline visual media cards with zero raw `![图片](asset://...)` / `![语音](voice://...)` / `![文档](doc://...)` / `![视频](video://...)` syntax exposed,
  * while guaranteeing a [NoteBodyBlock.Text] slot before, between, and after every media block.
  */
+@JvmOverloads
 fun parseNoteBodyBlocks(
     markdown: String,
     knownAssetIds: List<String> = emptyList(),
     knownVoiceIds: List<String> = emptyList(),
     knownDocIds: List<String> = emptyList(),
+    knownVideoIds: List<String> = emptyList(),
 ): List<NoteBodyBlock> {
     val norm = markdown.replace("\r\n", "\n").replace('\r', '\n')
     val matches = INLINE_MEDIA_MD_BLOCK_REGEX.findAll(norm).toList()
     val referencedIds = HashSet<String>(matches.size)
     val referencedVoiceIds = HashSet<String>(matches.size)
     val referencedDocIds = HashSet<String>(matches.size)
+    val referencedVideoIds = HashSet<String>(matches.size)
     val out = ArrayList<NoteBodyBlock>(matches.size * 2 + 3)
 
     if (matches.isEmpty()) {
@@ -1666,7 +1824,11 @@ fun parseNoteBodyBlocks(
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-        if (extras.isEmpty() && voiceExtras.isEmpty() && docExtras.isEmpty()) {
+        val videoExtras = knownVideoIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (extras.isEmpty() && voiceExtras.isEmpty() && docExtras.isEmpty() && videoExtras.isEmpty()) {
             out.add(NoteBodyBlock.Text(norm))
             return out
         }
@@ -1682,6 +1844,10 @@ fun parseNoteBodyBlocks(
         }
         for (did in docExtras) {
             out.add(NoteBodyBlock.Doc(docId = did))
+            out.add(NoteBodyBlock.Text(""))
+        }
+        for (vid in videoExtras) {
+            out.add(NoteBodyBlock.Video(videoId = vid))
             out.add(NoteBodyBlock.Text(""))
         }
         return out
@@ -1709,6 +1875,11 @@ fun parseNoteBodyBlocks(
                 val did = m.groupValues[3].trim()
                 referencedDocIds.add(did)
                 out.add(NoteBodyBlock.Doc(docId = did))
+            }
+            "video" -> {
+                val vid = m.groupValues[3].trim()
+                referencedVideoIds.add(vid)
+                out.add(NoteBodyBlock.Video(videoId = vid))
             }
             else -> {
                 val (baseAlt, imgW, imgWrap) = parseImageAltMeta(m.groupValues[1])
@@ -1747,12 +1918,21 @@ fun parseNoteBodyBlocks(
             out.add(NoteBodyBlock.Text(""))
         }
     }
+    for (rawVid in knownVideoIds) {
+        val vid = rawVid.trim()
+        if (vid.isNotEmpty() && referencedVideoIds.add(vid)) {
+            out.add(NoteBodyBlock.Video(videoId = vid))
+            out.add(NoteBodyBlock.Text(""))
+        }
+    }
     return out
 }
 
 fun serializeNoteBodyBlocks(blocks: List<NoteBodyBlock>): String {
     if (blocks.isEmpty()) return ""
-    val hasMedia = blocks.any { it is NoteBodyBlock.Image || it is NoteBodyBlock.Voice || it is NoteBodyBlock.Doc }
+    val hasMedia = blocks.any {
+        it is NoteBodyBlock.Image || it is NoteBodyBlock.Voice || it is NoteBodyBlock.Doc || it is NoteBodyBlock.Video
+    }
     if (!hasMedia) {
         return blocks.filterIsInstance<NoteBodyBlock.Text>().joinToString("\n") { it.text }
     }
@@ -1783,6 +1963,12 @@ fun serializeNoteBodyBlocks(blocks: List<NoteBodyBlock>): String {
                     parts.add("![文档](doc://$cleanDid)")
                 }
             }
+            is NoteBodyBlock.Video -> {
+                val cleanVid = b.videoId.trim()
+                if (cleanVid.isNotEmpty()) {
+                    parts.add("![视频](video://$cleanVid)")
+                }
+            }
         }
     }
     return parts.joinToString("\n")
@@ -1799,4 +1985,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-

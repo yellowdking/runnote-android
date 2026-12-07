@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
+import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -122,6 +123,10 @@ internal fun collectNoteAssetRefsFromModel(note: Note, out: MutableSet<String>) 
         }
     }
     collect(note.content)
+    for (aid in NoteBlockRegistry.extractAssetIds(note)) {
+        val clean = aid.trim().lowercase()
+        if (ASSET_ID_REGEX.matches(clean)) out.add(clean)
+    }
     for (aid in note.syncMeta.ocrAssetIds) {
         val clean = aid.trim().lowercase()
         if (ASSET_ID_REGEX.matches(clean)) out.add(clean)
