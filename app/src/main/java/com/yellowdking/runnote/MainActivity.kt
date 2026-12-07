@@ -1806,9 +1806,6 @@ private fun RunNoteApp(
                                 onShare = onShareActive,
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
-                                onVoiceConfigUpdated = { updatedVoice ->
-                                    config = config.copy(voice = updatedVoice)
-                                },
                             )
                             else -> TextNoteEditor(
                                 note = activeNote,
@@ -1821,9 +1818,6 @@ private fun RunNoteApp(
                                 onShare = onShareActive,
                                 onSaveNote = onSaveNote,
                                 onDeleteNote = onDeleteActive,
-                                onVoiceConfigUpdated = { updatedVoice ->
-                                    config = config.copy(voice = updatedVoice)
-                                },
                                 onOpenLinkedNote = { targetNoteId ->
                                     openLinkedNoteFromActive(targetNoteId)
                                 },
