@@ -29,6 +29,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +49,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -632,7 +635,9 @@ fun TextNoteEditor(
         commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(mutable)), newEmbeds = nextEmbeds)
     }
 
-    fun updateImageSegmentLayout(segIndex: Int, nextWidth: Int? = null, nextWrap: String? = null) {
+    fun updateImageSegmentLayoutByUid(segUid: Long, nextWidth: Int? = null, nextWrap: String? = null) {
+        val segIndex = editSegments.indexOfFirst { it.uid == segUid }
+        if (segIndex < 0) return
         val updated = applyImageLayoutUpdate(editSegments, segIndex, nextWidth, nextWrap) ?: return
         editSegments = updated
         bodyRevision++
@@ -640,8 +645,9 @@ fun TextNoteEditor(
         saveStatus = "未保存"
     }
 
-    fun moveImageSegment(segIndex: Int, direction: Int) {
-        if (editSegments.getOrNull(segIndex) !is EditableNoteSegment.Image) return
+    fun moveImageSegmentByUid(segUid: Long, direction: Int) {
+        val segIndex = editSegments.indexOfFirst { it.uid == segUid }
+        if (segIndex < 0 || editSegments.getOrNull(segIndex) !is EditableNoteSegment.Image) return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
         val updated = moveImageSegmentInList(editSegments, segIndex, direction) ?: return
         editSegments = updated
@@ -649,7 +655,8 @@ fun TextNoteEditor(
         commitSave(newBody = serializeNoteBodyBlocks(segmentsToBlocks(updated)))
     }
 
-    fun removeImageSegmentAt(segIndex: Int) {
+    fun removeImageSegmentByUid(segUid: Long) {
+        val segIndex = editSegments.indexOfFirst { it.uid == segUid }
         val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
         val (mutable, nextFocus) = removeMediaSegmentAndMergeNeighbors(editSegments, segIndex, focusedSegUid)
@@ -1260,12 +1267,20 @@ fun TextNoteEditor(
 
             HorizontalDivider(color = colors.borderSubtle)
 
+            var bodyContainerBounds by remember(note.id) { mutableStateOf(NoteBodyContainerBounds()) }
+            CompositionLocalProvider(LocalNoteBodyContainerBounds provides bodyContainerBounds) {
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .onGloballyPositioned { coords ->
+                        bodyContainerBounds = NoteBodyContainerBounds(
+                            leftInRootPx = coords.positionInRoot().x,
+                            widthPx = coords.size.width.toFloat(),
+                        )
+                    },
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (editorMode == "edit") {
@@ -1287,33 +1302,36 @@ fun TextNoteEditor(
                         if (seg is EditableNoteSegment.Image && nextWrappedText != null) {
                             val imgIdx = segIdx
                             val txtIdx = segIdx + 1
+                            val imgUid = seg.uid
                             val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
                                 ?: TextEmbedItem(seg.assetId, "image/png", "image")
+                            val canUp = imgIdx > 0 && ((editSegments.getOrNull(imgIdx - 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true || imgIdx >= 2)
+                            val canDown = txtIdx < editSegments.lastIndex || nextWrappedText.field.text.isNotEmpty()
                             key(seg.uid) {
                                 WrappedImageAndTextSegmentRow(
                                     imgSeg = seg,
                                     wrappedTextSeg = nextWrappedText,
                                     vault = vault,
                                     ocrBusy = ocrBusyId == seg.assetId,
-                                    canMoveUp = imgIdx > 0,
-                                    canMoveDown = txtIdx < editSegments.lastIndex || nextWrappedText.field.text.isNotEmpty(),
+                                    canMoveUp = canUp,
+                                    canMoveDown = canDown,
                                     onPreview = { previewImageItem = item },
                                     onOcr = { runOcrForAssets(listOf(seg.assetId)) },
                                     onRecognizeTable = { runOcrForAssets(listOf(seg.assetId), forceFormat = "table") },
                                     onRectify = { openCropForAsset(seg.assetId) },
-                                    onRemove = { removeImageSegmentAt(imgIdx) },
+                                    onRemove = { removeImageSegmentByUid(imgUid) },
                                     onResizeStart = {
                                         notifyUserActivity()
                                         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
                                     },
-                                    onResizeChange = { w -> updateImageSegmentLayout(imgIdx, nextWidth = w) },
+                                    onResizeChange = { w -> updateImageSegmentLayoutByUid(imgUid, nextWidth = w) },
                                     onWrapChange = { wr ->
                                         notifyUserActivity()
                                         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-                                        updateImageSegmentLayout(imgIdx, nextWrap = wr)
+                                        updateImageSegmentLayoutByUid(imgUid, nextWrap = wr)
                                     },
-                                    onMoveUp = { moveImageSegment(imgIdx, -1) },
-                                    onMoveDown = { moveImageSegment(imgIdx, 1) },
+                                    onMoveUp = { moveImageSegmentByUid(imgUid, -1) },
+                                    onMoveDown = { moveImageSegmentByUid(imgUid, 1) },
                                     onTextChange = { nextVal -> updateSegmentText(txtIdx, nextVal) },
                                     onTextFocused = { focusedSegUid = nextWrappedText.uid },
                                 )
@@ -1375,6 +1393,7 @@ fun TextNoteEditor(
                                     )
                                 }
                                 is EditableNoteSegment.Image -> {
+                                    val imgUid = seg.uid
                                     val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
                                         ?: TextEmbedItem(seg.assetId, "image/png", "image")
                                     val canUp = curIdx > 0 && ((editSegments.getOrNull(curIdx - 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true || curIdx >= 2)
@@ -1391,19 +1410,19 @@ fun TextNoteEditor(
                                         onOcr = { runOcrForAssets(listOf(seg.assetId)) },
                                         onRecognizeTable = { runOcrForAssets(listOf(seg.assetId), forceFormat = "table") },
                                         onRectify = { openCropForAsset(seg.assetId) },
-                                        onRemove = { removeImageSegmentAt(curIdx) },
+                                        onRemove = { removeImageSegmentByUid(imgUid) },
                                         onResizeStart = {
                                             notifyUserActivity()
                                             pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
                                         },
-                                        onResizeChange = { w -> updateImageSegmentLayout(curIdx, nextWidth = w) },
+                                        onResizeChange = { w -> updateImageSegmentLayoutByUid(imgUid, nextWidth = w) },
                                         onWrapChange = { wr ->
                                             notifyUserActivity()
                                             pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-                                            updateImageSegmentLayout(curIdx, nextWrap = wr)
+                                            updateImageSegmentLayoutByUid(imgUid, nextWrap = wr)
                                         },
-                                        onMoveUp = { moveImageSegment(curIdx, -1) },
-                                        onMoveDown = { moveImageSegment(curIdx, 1) },
+                                        onMoveUp = { moveImageSegmentByUid(imgUid, -1) },
+                                        onMoveDown = { moveImageSegmentByUid(imgUid, 1) },
                                     )
                                 }
                                 is EditableNoteSegment.Voice -> {
@@ -1503,6 +1522,7 @@ fun TextNoteEditor(
                         docAttachments = docAttachments,
                         videoAttachments = videoAttachments,
                         voiceConfig = voiceConfig,
+                        ocrBusyAssetId = ocrBusyId,
                         onPreviewAssetItem = { previewImageItem = it },
                         onToggleTodoLine = { lineIdx ->
                             val lines = serializedMarkdown.split('\n').toMutableList()
@@ -1569,6 +1589,45 @@ fun TextNoteEditor(
                             replaceSegmentsFromMarkdown(nextText, embeds)
                             commitSave(newBody = nextText)
                         },
+                        onWrapImageAtLine = { lineIdx, matchRange, baseAlt, assetId, currentPct, nextWrap ->
+                            notifyUserActivity()
+                            val cleanWrap = if (nextWrap == "left" || nextWrap == "right") nextWrap else "none"
+                            val effPct = when {
+                                (cleanWrap == "left" || cleanWrap == "right") && currentPct > 65 -> 45
+                                cleanWrap == "left" || cleanWrap == "right" -> currentPct.coerceIn(20, 65)
+                                else -> currentPct.coerceIn(20, 100)
+                            }
+                            val lines = serializedMarkdown.split('\n').toMutableList()
+                            if (lineIdx in lines.indices) {
+                                val line = lines[lineIdx]
+                                if (matchRange.first >= 0 && matchRange.last < line.length) {
+                                    pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                                    val formattedAlt = formatImageAltMeta(baseAlt, effPct, cleanWrap)
+                                    val replacement = "![$formattedAlt](asset://$assetId)"
+                                    lines[lineIdx] = line.substring(0, matchRange.first) +
+                                        replacement +
+                                        line.substring(matchRange.last + 1)
+                                    val nextText = lines.joinToString("\n")
+                                    replaceSegmentsFromMarkdown(nextText, embeds)
+                                    commitSave(newBody = nextText)
+                                }
+                            }
+                        },
+                        onWrapUnreferencedAsset = { assetId, nextWrap ->
+                            notifyUserActivity()
+                            val cleanWrap = if (nextWrap == "left" || nextWrap == "right") nextWrap else "none"
+                            val effPct = if (cleanWrap == "left" || cleanWrap == "right") 45 else 100
+                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                            val formattedAlt = formatImageAltMeta("图片", effPct, cleanWrap)
+                            val token = "![$formattedAlt](asset://${assetId.trim().lowercase()})"
+                            val nextText = if (serializedMarkdown.isBlank()) token else "${serializedMarkdown.trimEnd()}\n$token"
+                            replaceSegmentsFromMarkdown(nextText, embeds)
+                            commitSave(newBody = nextText)
+                        },
+                        onOcrAsset = { assetId ->
+                            notifyUserActivity()
+                            runOcrForAssets(listOf(assetId))
+                        },
                     )
                 }
 
@@ -1611,6 +1670,7 @@ fun TextNoteEditor(
                     },
                     modifier = Modifier.padding(top = 4.dp, bottom = 36.dp),
                 )
+            }
             }
         }
     }
