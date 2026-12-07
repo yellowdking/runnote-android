@@ -1279,6 +1279,13 @@ class FtsSearchEngine {
         val attachParts = ArrayList<String>()
         for (video in parseTextVideoAttachments(note.content)) {
             if (video.fileName.isNotBlank()) attachParts.add(video.fileName)
+            for (mk in video.markers) {
+                if (mk.text.isNotBlank()) attachParts.add(mk.text)
+            }
+            if (video.transcript.isNotBlank()) attachParts.add(video.transcript)
+            for (seg in video.segments) {
+                if (seg.text.isNotBlank() && seg.text !in video.transcript) attachParts.add(seg.text)
+            }
         }
         val docs = parseTextDocAttachments(note.content)
         for (doc in docs) {
