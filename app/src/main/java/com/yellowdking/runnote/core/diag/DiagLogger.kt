@@ -165,8 +165,9 @@ object DiagLogger {
         buffer.size
     }
 
-    fun clear() = lock.withLock {
+    fun clear(): Unit = lock.withLock {
         buffer.clear()
+        Unit
     }
 
     fun exportJson(versionName: String): String {

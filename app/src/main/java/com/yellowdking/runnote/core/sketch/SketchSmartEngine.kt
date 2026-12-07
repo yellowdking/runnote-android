@@ -9,7 +9,6 @@ import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModelIdentifier
 import com.google.mlkit.vision.digitalink.DigitalInkRecognizerOptions
 import com.google.mlkit.vision.digitalink.Ink
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
-import com.yellowdking.runnote.data.OcrClient
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.RunNoteJson
@@ -23,7 +22,6 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -122,21 +120,12 @@ object SketchSmartEngine {
             ?: return@withContext OcrRecognizeResult(ok = false, error = "画布为空", code = "EMPTY_SKETCH")
 
         try {
-            if (ocrConfig.mode.equals("offline", ignoreCase = true) || !ocrConfig.configured) {
-                OfflineAiEngine.recognizeBytes(
-                    bytes = pngBytes,
-                    mime = "image/png",
-                    format = "text",
-                    context = context,
-                )
-            } else {
-                OcrClient.recognizeBytes(
-                    imageBytes = pngBytes,
-                    mime = "image/png",
-                    config = ocrConfig,
-                    format = "text",
-                )
-            }
+            OfflineAiEngine.recognizeBytes(
+                bytes = pngBytes,
+                mime = "image/png",
+                format = "text",
+                context = context,
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {

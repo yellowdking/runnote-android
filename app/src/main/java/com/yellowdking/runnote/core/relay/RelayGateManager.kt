@@ -1,7 +1,7 @@
 package com.yellowdking.runnote.core.relay
 
 import android.os.SystemClock
-import com.yellowdking.runnote.data.OcrClient
+import com.yellowdking.runnote.sync.RelayConfig
 
 /**
  * Deterministic multi-tap detector (default: 7 taps within 2500ms inter-tap window)
@@ -73,7 +73,7 @@ object RelayGateManager {
     }
 
     fun verifyUnlockPasscode(input: String): Boolean =
-        OcrClient.verifyCnRelayPasscode(input)
+        RelayConfig.verifyCnRelayPasscode(input)
 
     fun statusLabel(
         mode: String,
