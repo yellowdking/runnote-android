@@ -127,7 +127,6 @@ fun TextNoteEditor(
     onOpenLinkedNote: ((String) -> Unit)? = null,
     onReplaceNoteAsset: (suspend (oldAssetId: String, newBytes: ByteArray, mime: String) -> ReplacedAssetResult)? = null,
     backgroundScope: CoroutineScope? = null,
-    onVoiceConfigUpdated: ((VoiceConfig) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
@@ -813,12 +812,7 @@ fun TextNoteEditor(
         indexToVaultOnSuccess: Boolean = false,
         forceFormat: String? = null,
     ) {
-        if (payloads.isEmpty()) return
-        if (!ocrConfig.configured) {
-            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-            return
-        }
-        if (ocrBusyId != null) return
+        if (payloads.isEmpty() || ocrBusyId != null) return
         ocrBusyId = busyTag
         scope.launch {
             val (session, errMsg) = recognizeBatchPayloads(
@@ -840,10 +834,6 @@ fun TextNoteEditor(
 
     fun runOcrForAssets(assetIds: List<String>, forceFormat: String? = null) {
         if (assetIds.isEmpty() || ocrBusyId != null) return
-        if (!ocrConfig.configured) {
-            scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-            return
-        }
         scope.launch {
             val payloads = withContext(Dispatchers.IO) {
                 assetIds.mapNotNull { id ->
@@ -874,10 +864,15 @@ fun TextNoteEditor(
                 if (!notifyMessage.isNullOrBlank()) {
                     snackbarHostState.showSnackbar(notifyMessage)
                 }
-                if (!item.mime.equals("image/gif", ignoreCase = true) && ocrConfig.autoIndex && ocrConfig.configured) {
+                if (!item.mime.equals("image/gif", ignoreCase = true) && ocrConfig.autoIndex) {
                     bgScope.launch(Dispatchers.IO) {
                         runCatching {
-                            val res = OcrClient.enqueueAutoIndex(imageBytes = bytes, mime = item.mime, config = ocrConfig)
+                            val res = OcrClient.enqueueAutoIndex(
+                                imageBytes = bytes,
+                                mime = item.mime,
+                                config = ocrConfig,
+                                context = context,
+                            )
                             if (res.ok && res.text.isNotBlank()) {
                                 vault.updateNoteOcrText(note.id, res.text.trim(), append = true)
                                 vault.recordNoteOcrAsset(note.id, item.assetId)
@@ -1191,13 +1186,7 @@ fun TextNoteEditor(
                 onOpenVoicePickerSheet = { showVoicePickerSheet = true },
                 onImportInlineAudio = { inlineAudioPicker.launch("audio/*") },
                 onImportInlineVideo = { inlineVideoPicker.launch("video/*") },
-                onOpenOcrSheet = {
-                    if (!ocrConfig.configured) {
-                        scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-                    } else {
-                        showOcrPickerSheet = true
-                    }
-                },
+                onOpenOcrSheet = { showOcrPickerSheet = true },
                 onOpenWikiLinkPicker = {
                     wikiTriggerTarget = null
                     showWikiLinkPicker = true
@@ -1436,7 +1425,6 @@ fun TextNoteEditor(
                                             }
                                         },
                                         onMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                                        onVoiceConfigUpdated = onVoiceConfigUpdated,
                                     )
                                 }
                                 is EditableNoteSegment.Doc -> {
