@@ -77,7 +77,7 @@ class V440PureLocalAiTest {
                 }
             """.trimIndent()
             val encryptedLegacy = VaultCrypto.encryptEnvelope(
-                plaintext = legacyConfigJson.toByteArray(Charsets.UTF_8),
+                data = legacyConfigJson.toByteArray(Charsets.UTF_8),
                 dek = dek,
                 kind = VaultCrypto.KIND_CONFIG,
                 fileId = "config",
