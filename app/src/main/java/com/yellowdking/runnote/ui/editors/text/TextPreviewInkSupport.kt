@@ -61,6 +61,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VideoAttachmentData
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.isGfmTableSeparator
@@ -72,6 +73,7 @@ import com.yellowdking.runnote.ui.theme.RunNoteTheme
 private val PREVIEW_INLINE_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
 private val PREVIEW_INLINE_VOICE_REGEX = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]+)\)""")
 private val PREVIEW_INLINE_DOC_REGEX = Regex("""!\[([^\]]*)\]\(doc://([A-Za-z0-9_-]+)\)""")
+private val PREVIEW_INLINE_VIDEO_REGEX = Regex("""!\[([^\]]*)\]\(video://([A-Za-z0-9_-]+)\)""")
 private val PREVIEW_ORDERED_LIST_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
 private val PREVIEW_HR_LINE_REGEX = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
 private val PREVIEW_HEADING_BREAK_REGEX = Regex("""^#{1,3}\s+.*$""")
@@ -266,9 +268,12 @@ internal fun TextLockedPreviewSection(
     vault: VaultManager,
     voiceClips: List<VoiceClipData>,
     docAttachments: List<DocAttachmentData>,
+    videoAttachments: List<VideoAttachmentData> = emptyList(),
+    voiceConfig: VoiceConfig = VoiceConfig(),
     onPreviewAssetItem: (TextEmbedItem) -> Unit,
     onToggleTodoLine: (Int) -> Unit,
     onUpdateDoc: (DocAttachmentData) -> Unit,
+    onUpdateVideo: ((VideoAttachmentData) -> Unit)? = null,
     onOpenWikiLink: ((String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
@@ -359,7 +364,10 @@ internal fun TextLockedPreviewSection(
                 onToggleTodoLine = onToggleTodoLine,
                 voiceClips = voiceClips,
                 docAttachments = docAttachments,
+                videoAttachments = videoAttachments,
+                voiceConfig = voiceConfig,
                 onUpdateDoc = onUpdateDoc,
+                onUpdateVideo = onUpdateVideo,
                 onOpenWikiLink = onOpenWikiLink,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -405,7 +413,10 @@ internal fun MarkdownPreviewView(
     readOnly: Boolean = false,
     voiceClips: List<VoiceClipData> = emptyList(),
     docAttachments: List<DocAttachmentData> = emptyList(),
+    videoAttachments: List<VideoAttachmentData> = emptyList(),
+    voiceConfig: VoiceConfig = VoiceConfig(),
     onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
+    onUpdateVideo: ((VideoAttachmentData) -> Unit)? = null,
     onOpenWikiLink: ((String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
@@ -426,6 +437,8 @@ internal fun MarkdownPreviewView(
     ) {
         var inCodeBlock = false
         val codeBuffer = mutableListOf<String>()
+        var inMathBlock = false
+        val mathBuffer = mutableListOf<String>()
         var idx = 0
 
         while (idx < lines.size) {
@@ -455,6 +468,55 @@ internal fun MarkdownPreviewView(
                 idx++
             } else if (inCodeBlock) {
                 codeBuffer.add(rawLine)
+                idx++
+            } else if (trimmed.trim() == "$$") {
+                if (!inMathBlock) {
+                    inMathBlock = true
+                    mathBuffer.clear()
+                } else {
+                    inMathBlock = false
+                    val exprText = mathBuffer.joinToString("\n").trim()
+                    if (exprText.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.sm),
+                            color = colors.bgInset,
+                            border = BorderStroke(1.dp, colors.borderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = exprText,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontFamily = FontFamily.Serif,
+                                    fontStyle = FontStyle.Italic,
+                                ),
+                                color = colors.textPrimary,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+                idx++
+            } else if (inMathBlock) {
+                mathBuffer.add(rawLine)
+                idx++
+            } else if (trimmed.startsWith("$$") && trimmed.trimEnd().endsWith("$$") && trimmed.trim().length > 4) {
+                val singleMath = trimmed.trim().removeSurrounding("$$").trim()
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.sm),
+                    color = colors.bgInset,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = singleMath,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontFamily = FontFamily.Serif,
+                            fontStyle = FontStyle.Italic,
+                        ),
+                        color = colors.textPrimary,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
                 idx++
             } else if (idx + 1 < lines.size && isGfmTableSeparator(lines[idx + 1])) {
                 val headerCells = parseGfmTableCells(trimmed)
@@ -499,11 +561,17 @@ internal fun MarkdownPreviewView(
                 val lineIdx = idx
                 val voiceMatches = PREVIEW_INLINE_VOICE_REGEX.findAll(trimmed).toList()
                 val docMatches = PREVIEW_INLINE_DOC_REGEX.findAll(trimmed).toList()
+                val videoMatches = PREVIEW_INLINE_VIDEO_REGEX.findAll(trimmed).toList()
                 val imgMatches = PREVIEW_INLINE_IMAGE_REGEX.findAll(trimmed).toList()
-                val textWithoutImages = if (imgMatches.isNotEmpty() || voiceMatches.isNotEmpty() || docMatches.isNotEmpty()) {
-                    PREVIEW_INLINE_DOC_REGEX.replace(
-                        PREVIEW_INLINE_VOICE_REGEX.replace(
-                            PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, ""),
+                val textWithoutImages = if (
+                    imgMatches.isNotEmpty() || voiceMatches.isNotEmpty() || docMatches.isNotEmpty() || videoMatches.isNotEmpty()
+                ) {
+                    PREVIEW_INLINE_VIDEO_REGEX.replace(
+                        PREVIEW_INLINE_DOC_REGEX.replace(
+                            PREVIEW_INLINE_VOICE_REGEX.replace(
+                                PREVIEW_INLINE_IMAGE_REGEX.replace(trimmed, ""),
+                                "",
+                            ),
                             "",
                         ),
                         "",
@@ -729,6 +797,19 @@ internal fun MarkdownPreviewView(
                         )
                     }
                 }
+                for (vdm in videoMatches) {
+                    val vid = vdm.groupValues[2]
+                    val targetVideo = videoAttachments.firstOrNull { it.id == vid }
+                    if (targetVideo != null) {
+                        InlineVideoAttachmentCard(
+                            video = targetVideo,
+                            vault = vault,
+                            voiceConfig = voiceConfig,
+                            readOnly = readOnly || onUpdateVideo == null,
+                            onUpdateVideo = onUpdateVideo,
+                        )
+                    }
+                }
                 idx++
             }
         }
@@ -805,6 +886,18 @@ internal fun parseInlineMarkdown(
                         append(text.substring(i + 2, end))
                     }
                     i = end + 2
+                } else {
+                    append(text[i])
+                    i++
+                }
+            }
+            text[i] == '$' && i + 1 < text.length && text[i + 1] != '$' && !text[i + 1].isWhitespace() -> {
+                val end = text.indexOf('$', i + 1)
+                if (end > i + 1 && !text[end - 1].isWhitespace()) {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic, background = codeBg)) {
+                        append(" ${text.substring(i + 1, end)} ")
+                    }
+                    i = end + 1
                 } else {
                     append(text[i])
                     i++

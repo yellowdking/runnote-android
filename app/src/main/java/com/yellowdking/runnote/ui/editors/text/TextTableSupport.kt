@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.HorizontalRule
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -69,6 +70,7 @@ import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.NoteBodyBlock
 import com.yellowdking.runnote.data.OcrConfig
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VideoAttachmentData
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.escapeHtml
@@ -104,6 +106,10 @@ internal sealed interface EditableNoteSegment {
         override val uid: Long,
         val docId: String,
     ) : EditableNoteSegment
+    data class Video(
+        override val uid: Long,
+        val videoId: String,
+    ) : EditableNoteSegment
 }
 
 private var nextEditableSegmentUid: Long = 1L
@@ -116,12 +122,14 @@ internal fun buildEditableSegments(
     docAttachments: List<DocAttachmentData> = emptyList(),
     targetBlockIndex: Int = -1,
     targetSelection: TextRange? = null,
+    videoAttachments: List<VideoAttachmentData> = emptyList(),
 ): List<EditableNoteSegment> {
     val parsed = parseNoteBodyBlocks(
         markdown = markdown,
         knownAssetIds = embeds.map { it.assetId },
         knownVoiceIds = voiceClips.map { it.id },
         knownDocIds = docAttachments.map { it.id },
+        knownVideoIds = videoAttachments.map { it.id },
     )
     return parsed.mapIndexed { idx, block ->
         when (block) {
@@ -151,6 +159,10 @@ internal fun buildEditableSegments(
                 allocateSegmentUid(),
                 block.docId,
             )
+            is NoteBodyBlock.Video -> EditableNoteSegment.Video(
+                allocateSegmentUid(),
+                block.videoId,
+            )
         }
     }
 }
@@ -161,6 +173,7 @@ internal fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBod
         is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt, it.widthPercent, it.wrapMode)
         is EditableNoteSegment.Voice -> NoteBodyBlock.Voice(it.voiceId)
         is EditableNoteSegment.Doc -> NoteBodyBlock.Doc(it.docId)
+        is EditableNoteSegment.Video -> NoteBodyBlock.Video(it.videoId)
     }
 }
 
@@ -536,6 +549,7 @@ internal fun TextEditorBottomBar(
     onStartInlineVoiceRecord: () -> Unit,
     onOpenVoicePickerSheet: () -> Unit,
     onImportInlineAudio: () -> Unit,
+    onImportInlineVideo: () -> Unit = {},
     onOpenOcrSheet: () -> Unit,
     onOpenWikiLinkPicker: () -> Unit = {},
     onSaveClick: () -> Unit,
@@ -722,6 +736,16 @@ internal fun TextEditorBottomBar(
                             )
                         }
                     }
+                    TextButton(onClick = onImportInlineVideo) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("视频", color = colors.textPrimary)
+                    }
                     TextButton(
                         onClick = onOpenOcrSheet,
                         enabled = !ocrBusy,
@@ -787,6 +811,7 @@ internal fun TextEditorActionSheets(
     bgScope: CoroutineScope,
     onDismissOcrPicker: () -> Unit,
     onOcrAssets: (List<String>) -> Unit,
+    onRecognizeTableAssets: ((List<String>) -> Unit)? = null,
     onCaptureRectify: () -> Unit,
     onPickExternalOcrFile: () -> Unit,
     onRectifyAsset: (String) -> Unit,
@@ -810,6 +835,7 @@ internal fun TextEditorActionSheets(
             vault = vault,
             onDismiss = onDismissOcrPicker,
             onOcrAssets = onOcrAssets,
+            onRecognizeTableAssets = onRecognizeTableAssets,
             onCaptureRectify = onCaptureRectify,
             onPickExternalFile = onPickExternalOcrFile,
             onRectifyAsset = onRectifyAsset,
