@@ -831,6 +831,17 @@ fun computeLinearImageResizePercent(
     return (clampedStart + deltaPct).coerceIn(20, maxPct)
 }
 
+fun computePinchLinearImageResizeFloat(
+    startPct: Float,
+    cumulativeScale: Float,
+    wrapMode: String = "none",
+): Float {
+    val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
+    val safeStart = startPct.coerceIn(20f, maxPct)
+    val safeScale = if (cumulativeScale.isFinite() && cumulativeScale > 0f) cumulativeScale else 1f
+    return (safeStart * safeScale).coerceIn(20f, maxPct)
+}
+
 fun formatImageAltMeta(baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none"): String {
     val cleanBase = baseAlt.substringBefore('|').replace("]", "").trim().ifBlank { "图片" }
     val w = widthPercent.coerceIn(20, 100)
