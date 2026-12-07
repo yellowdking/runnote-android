@@ -101,6 +101,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yellowdking.runnote.core.sketch.SketchSmartEngine
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.OcrClient
@@ -110,6 +111,7 @@ import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.SketchStroke
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.normalizeOcrMode
 import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.MorandiPalette
@@ -448,6 +450,34 @@ fun SketchCanvasEditor(
                 extraActions = {
                     TextButton(
                         onClick = {
+                            if (strokes.none { it.tool != "eraser" }) {
+                                scope.launch { snackbarHostState.showSnackbar("画布为空") }
+                                return@TextButton
+                            }
+                            val (snappedStrokes, snappedCount) = SketchSmartEngine.beautifyStrokeList(strokes.toList())
+                            if (snappedCount > 0) {
+                                pushUndoSnapshot()
+                                strokes.clear()
+                                strokes.addAll(snappedStrokes)
+                                hasDirtyChanges = true
+                                scope.launch { snackbarHostState.showSnackbar("已规整 $snappedCount 处图形") }
+                            } else {
+                                scope.launch { snackbarHostState.showSnackbar("未检测到可规整图形") }
+                            }
+                        },
+                        enabled = !ocrBusy,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = "图形规整",
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("图形规整", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
+                    }
+                    TextButton(
+                        onClick = {
                             if (ocrBusy) return@TextButton
                             if (strokes.none { it.tool != "eraser" } && shapes.isEmpty()) {
                                 scope.launch { snackbarHostState.showSnackbar("画布为空") }
@@ -460,12 +490,27 @@ fun SketchCanvasEditor(
                             flushIfDirty()
                             val strokeSnap = strokes.toList()
                             val shapeSnap = shapes.toList()
+                            val contentSnap = buildUpdatedNote().content
                             ocrBusy = true
                             scope.launch {
                                 val resPair = withContext(Dispatchers.IO) {
                                     val pngBytes = rasterizeSketchForOcr(strokeSnap, shapeSnap)
-                                    if (pngBytes == null || pngBytes.isEmpty()) {
-                                        null to OcrRecognizeResult(ok = false, error = "画布为空")
+                                    val hwText = if (normalizeOcrMode(ocrConfig.mode) == "offline") {
+                                        runCatching {
+                                            val hwRes = SketchSmartEngine.recognizeHandwriting(context, contentSnap, ocrConfig)
+                                            if (hwRes.ok) hwRes.text else ""
+                                        }.getOrDefault("")
+                                    } else {
+                                        ""
+                                    }
+                                    if (hwText.isNotBlank() && pngBytes != null && pngBytes.isNotEmpty()) {
+                                        pngBytes to OcrRecognizeResult(ok = true, text = hwText)
+                                    } else if (pngBytes == null || pngBytes.isEmpty()) {
+                                        if (hwText.isNotBlank()) {
+                                            ByteArray(0) to OcrRecognizeResult(ok = true, text = hwText)
+                                        } else {
+                                            null to OcrRecognizeResult(ok = false, error = "画布为空")
+                                        }
                                     } else {
                                         pngBytes to runCatching {
                                             OcrClient.recognizeBytes(
@@ -484,12 +529,17 @@ fun SketchCanvasEditor(
                                 val res = resPair.second
                                 if (pngBytes != null && res.ok && res.text.isNotBlank()) {
                                     val clean = res.text.trim()
+                                    val payloads = if (pngBytes.isNotEmpty()) {
+                                        listOf(OcrSourcePayload(bytes = pngBytes, mime = "image/png"))
+                                    } else {
+                                        emptyList()
+                                    }
                                     ocrSession = OcrSheetSession(
                                         sessionId = System.currentTimeMillis(),
-                                        payloads = listOf(OcrSourcePayload(bytes = pngBytes, mime = "image/png")),
+                                        payloads = payloads,
                                         initialFormat = "text",
                                         initialTextResult = clean,
-                                        allLongImages = OcrClient.isLongScreenshot(pngBytes),
+                                        allLongImages = pngBytes.isNotEmpty() && OcrClient.isLongScreenshot(pngBytes),
                                     )
                                 } else {
                                     snackbarHostState.showSnackbar(res.error.ifBlank { "未识别到文字" })
@@ -507,13 +557,13 @@ fun SketchCanvasEditor(
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.DocumentScanner,
-                                contentDescription = "识图",
+                                contentDescription = "手写转文字",
                                 tint = colors.accent,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
                         Spacer(Modifier.width(4.dp))
-                        Text("识图", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
+                        Text("手写转文字", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
                     }
                 },
             )

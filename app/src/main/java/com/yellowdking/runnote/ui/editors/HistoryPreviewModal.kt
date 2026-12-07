@@ -320,6 +320,10 @@ internal fun HistoryTextPreviewPane(
         parseTextDocAttachments(sanitizedContent)
     }
 
+    val videoAttachments = remember(sanitizedContent) {
+        com.yellowdking.runnote.data.parseTextVideoAttachments(sanitizedContent)
+    }
+
     val linkedDiagrams = remember(sanitizedContent) {
         parseLinkedDiagramEmbeds(sanitizedContent)
     }
@@ -355,6 +359,7 @@ internal fun HistoryTextPreviewPane(
                 readOnly = true,
                 voiceClips = voiceClips,
                 docAttachments = docAttachments,
+                videoAttachments = videoAttachments,
             )
 
             extraEmbeds.forEach { embed ->
