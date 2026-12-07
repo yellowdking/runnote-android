@@ -373,14 +373,27 @@ object SlanetTableEngine {
 
         val remainingLines = orderedLines.filterIndexed { idx, _ -> idx !in consumedIndices }
         if (remainingLines.isNotEmpty()) {
-            val grouped = OcrPreprocessEngine.groupVisualLines(remainingLines)
-            for (row in grouped) {
-                val rawRowText = OcrPreprocessEngine.joinRowSegments(row)
-                if (rawRowText.isBlank()) continue
-                val (fmtLine, extracted) = OcrLayoutEngine.formatLineWithMath(rawRowText, inlineOnly = false)
-                allFormulas.addAll(extracted)
-                val yTop = row.minOf { it.top }.toFloat()
-                blocks.add(PageBlock(yTop = yTop, kind = "text", markdown = fmtLine))
+            val tableTops = blocks.map { it.yTop }.sorted()
+            val bands = LinkedHashMap<Int, MutableList<OcrLineItem>>()
+            for (ln in remainingLines) {
+                val cy = 0.5f * (ln.top + ln.bottom)
+                val bandIdx = tableTops.count { cy > it }
+                bands.getOrPut(bandIdx) { ArrayList() }.add(ln)
+            }
+            for ((_, bandLines) in bands) {
+                val (_, reflowedBandText) = OcrPreprocessEngine.sortLinesReadingOrder(bandLines, enableXyCut = true)
+                if (reflowedBandText.isBlank()) continue
+                val formattedParagraphs = ArrayList<String>()
+                for (para in reflowedBandText.split('\n')) {
+                    if (para.isBlank()) continue
+                    val (fmtLine, extracted) = OcrLayoutEngine.formatLineWithMath(para, inlineOnly = false)
+                    allFormulas.addAll(extracted)
+                    if (fmtLine.isNotBlank()) formattedParagraphs.add(fmtLine)
+                }
+                if (formattedParagraphs.isNotEmpty()) {
+                    val yTop = bandLines.minOf { it.top }.toFloat()
+                    blocks.add(PageBlock(yTop = yTop, kind = "text", markdown = formattedParagraphs.joinToString("\n")))
+                }
             }
         }
 
@@ -620,7 +633,7 @@ object SlanetTableEngine {
             val idxs = matched[cellIdx] ?: return ""
             val cellLines = idxs.map { ocrLines[it] }
             val rawTxt = if (cellLines.size == 1) {
-                cellLines[0].text
+                OcrSmartFormatter.proofreadText(cellLines[0].text)
             } else {
                 OcrPreprocessEngine.sortLinesReadingOrder(cellLines, enableXyCut = false).second
                     .replace('\n', ' ')

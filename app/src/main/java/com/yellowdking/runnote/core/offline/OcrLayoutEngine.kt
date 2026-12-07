@@ -492,13 +492,9 @@ object OcrLayoutEngine {
             row.boxes.sortBy { it.left }
         }
 
-        val plainLines = rows.map { row ->
-            row.boxes.joinToString(if (row.boxes.size > 1) "  " else "") { it.text }
-        }
-        val plainText = plainLines.joinToString("\n").trim()
-
         val blocks = segmentBlocksAndReconstructTables(rows, medH, gridRules)
         val allFormulas = ArrayList<String>()
+        val plainParts = ArrayList<String>()
         val mdParts = ArrayList<String>()
         val tableMdParts = ArrayList<String>()
         val tableHtmlParts = ArrayList<String>()
@@ -506,9 +502,48 @@ object OcrLayoutEngine {
         for (block in blocks) {
             when (block) {
                 is LayoutBlock.Paragraph -> {
-                    val paraLines = ArrayList<String>(block.rows.size)
-                    for (row in block.rows) {
-                        val rawLine = row.boxes.joinToString(" ") { it.text }.trim()
+                    val visualRows = block.rows.map { row ->
+                        val sb = StringBuilder()
+                        var hasWide = false
+                        for ((bIdx, b) in row.boxes.withIndex()) {
+                            if (bIdx > 0) {
+                                val gap = b.left - row.boxes[bIdx - 1].right
+                                val prevTxt = row.boxes[bIdx - 1].text
+                                val currTxt = b.text
+                                when {
+                                    gap >= (medH * 1.8).toInt() -> {
+                                        sb.append("  ")
+                                        hasWide = true
+                                    }
+                                    prevTxt.isNotEmpty() && currTxt.isNotEmpty() &&
+                                        (OcrPreprocessEngine.isCjkOrFullwidth(prevTxt.last()) || OcrPreprocessEngine.isCjkOrFullwidth(currTxt.first())) -> {
+                                        if (gap >= (medH * 1.1).toInt()) sb.append(' ')
+                                    }
+                                    else -> sb.append(' ')
+                                }
+                            }
+                            sb.append(b.text)
+                        }
+                        val rowText = sb.toString().trim()
+                        val boxHeights = row.boxes.map { it.height }.sorted()
+                        val rowH = boxHeights[boxHeights.size / 2].coerceAtLeast(1).toFloat()
+                        OcrVisualRow(
+                            text = rowText,
+                            left = row.boxes.minOf { it.left }.toFloat(),
+                            right = row.boxes.maxOf { it.right }.toFloat(),
+                            top = row.top.toFloat(),
+                            bottom = row.bottom.toFloat(),
+                            height = rowH,
+                            segmentCount = row.boxes.size,
+                            hasWideGap = hasWide,
+                        )
+                    }
+                    val reflowedPara = OcrSmartFormatter.reflowVisualRows(visualRows, proofread = true)
+                    if (reflowedPara.isNotBlank()) {
+                        plainParts.add(reflowedPara)
+                    }
+                    val paraLines = ArrayList<String>()
+                    for (rawLine in reflowedPara.split('\n')) {
                         val (formatted, extracted) = formatLineWithMath(rawLine, inlineOnly = false)
                         allFormulas.addAll(extracted)
                         if (formatted.isNotBlank()) paraLines.add(formatted)
@@ -518,12 +553,20 @@ object OcrLayoutEngine {
                     }
                 }
                 is LayoutBlock.Table -> {
-                    val normHeaders = block.headers.map { cell ->
+                    val proofHeaders = block.headers.map { OcrSmartFormatter.proofreadText(it) }
+                    val proofBody = block.bodyRows.map { r -> r.map { OcrSmartFormatter.proofreadText(it) } }
+                    plainParts.add(
+                        buildList {
+                            add(proofHeaders.joinToString("  "))
+                            proofBody.forEach { add(it.joinToString("  ")) }
+                        }.joinToString("\n")
+                    )
+                    val normHeaders = proofHeaders.map { cell ->
                         val (fmt, ex) = formatLineWithMath(cell, inlineOnly = true)
                         allFormulas.addAll(ex)
                         fmt
                     }
-                    val normBody = block.bodyRows.map { r ->
+                    val normBody = proofBody.map { r ->
                         r.map { cell ->
                             val (fmt, ex) = formatLineWithMath(cell, inlineOnly = true)
                             allFormulas.addAll(ex)
@@ -538,6 +581,8 @@ object OcrLayoutEngine {
                 }
             }
         }
+
+        val plainText = plainParts.joinToString("\n").trim()
 
         return OcrLayoutResult(
             plainText = plainText,
