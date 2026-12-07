@@ -310,7 +310,7 @@ class PdfPreviewSession private constructor(
     suspend fun renderPageCropJpeg(
         pageIndexZeroBased: Int,
         normRect: NormalizedRect? = null,
-        maxDim: Int = 2200,
+        maxDim: Int = 2600,
     ): Pair<ByteArray, Boolean> = withContext(Dispatchers.IO) {
         val (fullBmp, isLandscape) = renderPageBitmap(pageIndexZeroBased, maxDim = maxDim)
         try {
