@@ -95,11 +95,13 @@ import com.yellowdking.runnote.data.OfficeCodec
 import com.yellowdking.runnote.data.PdfPreviewSession
 import com.yellowdking.runnote.data.ReplacedAssetResult
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VideoAttachmentData
 import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceSegment
 import com.yellowdking.runnote.data.computeLinearImageResizePercent
 import com.yellowdking.runnote.data.encodeDocAttachmentJson
+import com.yellowdking.runnote.data.encodeVideoAttachmentJson
 import com.yellowdking.runnote.data.encodeVoiceNoteContent
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.markdownToHtml
@@ -256,6 +258,7 @@ internal fun EditorInlineImageCard(
     canMoveDown: Boolean = false,
     onPreview: () -> Unit,
     onOcr: () -> Unit,
+    onRecognizeTable: (() -> Unit)? = null,
     onRectify: () -> Unit,
     onRemove: () -> Unit,
     onResizeChange: ((Int) -> Unit)? = null,
@@ -463,6 +466,23 @@ internal fun EditorInlineImageCard(
                 )
             }
 
+            if (onRecognizeTable != null && !assetState.isAnimatedGif) {
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.clip(RoundedCornerShape(RunNoteRadii.pill)).clickable(enabled = !ocrBusy, onClick = onRecognizeTable),
+                ) {
+                    Text(
+                        text = "识表",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
             if (!assetState.isAnimatedGif) {
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -493,6 +513,7 @@ internal fun WrappedImageAndTextSegmentRow(
     canMoveDown: Boolean,
     onPreview: () -> Unit,
     onOcr: () -> Unit,
+    onRecognizeTable: (() -> Unit)? = null,
     onRectify: () -> Unit,
     onRemove: () -> Unit,
     onResizeChange: (Int) -> Unit,
@@ -520,6 +541,7 @@ internal fun WrappedImageAndTextSegmentRow(
                 canMoveDown = canMoveDown,
                 onPreview = onPreview,
                 onOcr = onOcr,
+                onRecognizeTable = onRecognizeTable,
                 onRectify = onRectify,
                 onRemove = onRemove,
                 onResizeChange = onResizeChange,
@@ -897,6 +919,7 @@ internal fun buildSerializedTextNote(
     newDiagrams: List<LinkedDiagramEmbed>,
     newVoiceClips: List<VoiceClipData>,
     newDocAttachments: List<DocAttachmentData>,
+    newVideoAttachments: List<VideoAttachmentData> = emptyList(),
     base: Note,
 ): Note {
     val inlineIds = MD_INLINE_IMAGE_REGEX.findAll(newBody).map { it.groupValues[2].lowercase() }.toSet()
@@ -910,7 +933,7 @@ internal fun buildSerializedTextNote(
             }
         }
     }
-    val knownKeys = setOf("html", "markdown", "embeds", "voiceClips", "docAttachments")
+    val knownKeys = setOf("html", "markdown", "embeds", "voiceClips", "docAttachments", "videoAttachments")
     val newContent = buildJsonObject {
         for ((k, v) in base.content) {
             if (k !in knownKeys) put(k, v)
@@ -940,6 +963,13 @@ internal fun buildSerializedTextNote(
             put("docAttachments", buildJsonArray {
                 for (da in newDocAttachments) {
                     add(encodeDocAttachmentJson(da))
+                }
+            })
+        }
+        if (newVideoAttachments.isNotEmpty()) {
+            put("videoAttachments", buildJsonArray {
+                for (va in newVideoAttachments) {
+                    add(encodeVideoAttachmentJson(va))
                 }
             })
         }
@@ -1064,9 +1094,14 @@ internal suspend fun recognizeBatchPayloads(
     noteId: String,
     vault: VaultManager,
     indexToVaultOnSuccess: Boolean,
+    forceFormat: String? = null,
 ): Pair<OcrSheetSession?, String> = withContext(Dispatchers.IO) {
     val hasPdf = payloads.any { OcrClient.isPdfPayload(it.bytes, it.mime) }
-    val fetchFmt = if (hasPdf) "markdown" else "text"
+    val fetchFmt = when {
+        !forceFormat.isNullOrBlank() -> forceFormat
+        hasPdf -> "markdown"
+        else -> "text"
+    }
     val texts = ArrayList<String>()
     var lastError = ""
     var allLong = payloads.isNotEmpty()
@@ -1074,10 +1109,10 @@ internal suspend fun recognizeBatchPayloads(
         if (!OcrClient.isLongScreenshot(item.bytes)) {
             allLong = false
         }
-        val reqFmt = if (fetchFmt == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
-            "text"
-        } else {
-            fetchFmt
+        val reqFmt = when {
+            (fetchFmt == "markdown" || fetchFmt == "table") && OcrClient.isLongScreenshot(item.bytes) -> "text"
+            fetchFmt == "table" && OcrClient.isPdfPayload(item.bytes, item.mime) -> "markdown"
+            else -> fetchFmt
         }
         val res = runCatching {
             OcrClient.recognizeBytes(
@@ -1106,14 +1141,15 @@ internal suspend fun recognizeBatchPayloads(
     }
     if (texts.isNotEmpty()) {
         val joined = texts.joinToString("\n\n")
-        val hasTable = hasPdf && joined.lineSequence().any { isGfmTableSeparator(it) }
-        val uiInitFmt = if (hasTable) "markdown" else "text"
+        val wantMarkdownMode = fetchFmt == "table" || fetchFmt == "markdown"
+        val hasTable = joined.lineSequence().any { isGfmTableSeparator(it) }
+        val uiInitFmt = if (wantMarkdownMode || (hasPdf && hasTable)) "markdown" else "text"
         OcrSheetSession(
             sessionId = System.currentTimeMillis(),
             payloads = payloads,
             initialFormat = uiInitFmt,
             initialTextResult = if (uiInitFmt == "text") joined else null,
-            initialMarkdownResult = if (fetchFmt == "markdown") joined else null,
+            initialMarkdownResult = if (uiInitFmt == "markdown") joined else null,
             allLongImages = allLong,
         ) to ""
     } else {
@@ -1128,6 +1164,7 @@ internal fun TextOcrSourcePickerSheet(
     vault: VaultManager,
     onDismiss: () -> Unit,
     onOcrAssets: (List<String>) -> Unit,
+    onRecognizeTableAssets: ((List<String>) -> Unit)? = null,
     onCaptureRectify: () -> Unit,
     onPickExternalFile: () -> Unit,
     onRectifyAsset: (String) -> Unit,
@@ -1154,18 +1191,31 @@ internal fun TextOcrSourcePickerSheet(
             ) {
                 Text("识图", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
                 if (embeds.isNotEmpty()) {
-                    Button(
-                        onClick = {
-                            onDismiss()
-                            onOcrAssets(embeds.map { it.assetId })
-                        },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.onAccent,
-                        ),
-                    ) {
-                        Text(if (embeds.size == 1) "识图当前图片" else "全部识图 (${embeds.size})")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onRecognizeTableAssets != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onDismiss()
+                                    onRecognizeTableAssets(embeds.map { it.assetId })
+                                },
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                            ) {
+                                Text("识表", color = colors.textPrimary)
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                onOcrAssets(embeds.map { it.assetId })
+                            },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent,
+                            ),
+                        ) {
+                            Text(if (embeds.size == 1) "识图当前图片" else "全部识图 (${embeds.size})")
+                        }
                     }
                 }
             }
@@ -1213,6 +1263,14 @@ internal fun TextOcrSourcePickerSheet(
                             onRectify = {
                                 onDismiss()
                                 onRectifyAsset(item.assetId)
+                            },
+                            onRecognizeTable = if (onRecognizeTableAssets != null) {
+                                {
+                                    onDismiss()
+                                    onRecognizeTableAssets(listOf(item.assetId))
+                                }
+                            } else {
+                                null
                             },
                         )
                     }

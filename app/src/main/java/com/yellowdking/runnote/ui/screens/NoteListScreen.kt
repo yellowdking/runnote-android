@@ -472,6 +472,7 @@ fun NoteListScreen(
                     "voice" to "语音",
                     "attachment" to "附件",
                     "ocr" to "图片",
+                    "image_semantic" to "搜图",
                 )
                 Row(
                     modifier = Modifier
@@ -1226,6 +1227,7 @@ private fun NoteCard(
                     val matchBadgeText = when (matchSource) {
                         "attachment" -> "附件"
                         "ocr" -> "图片"
+                        "image_semantic" -> "画面"
                         "voice" -> "语音"
                         else -> null
                     }
