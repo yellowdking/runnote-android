@@ -1221,7 +1221,8 @@ object OcrClient {
         if (imageBytes.size > MAX_RAW_UPLOAD_BYTES) {
             return@withContext OcrRecognizeResult(ok = false, error = "文件体积过大", code = "PAYLOAD_TOO_LARGE")
         }
-        val cleanFmt = format.trim().lowercase().takeIf { it in setOf("text", "json", "markdown") } ?: "text"
+        val normalizedFmt = if (format.trim().equals("table", ignoreCase = true)) "markdown" else format.trim().lowercase()
+        val cleanFmt = normalizedFmt.takeIf { it in setOf("text", "json", "markdown") } ?: "text"
         val pathWithQuery = "/v1/ocr?format=$cleanFmt"
         val origCt = mime.trim().ifEmpty { "application/octet-stream" }
         val (uploadBytes, ct) = preprocessImageForOcr(imageBytes, origCt)

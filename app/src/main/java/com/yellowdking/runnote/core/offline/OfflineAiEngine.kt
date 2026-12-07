@@ -23,9 +23,9 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineParaformerModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
@@ -57,6 +57,7 @@ data class OfflineOcrResult(
     val text: String,
     val lines: List<String>,
     val elapsedMs: Int,
+    val layout: OcrLayoutResult? = null,
 )
 
 /**
@@ -84,6 +85,10 @@ object OfflineAiEngine {
     private val SENTENCE_TERMINATORS: Set<Char> = setOf('。', '！', '？', '.', '!', '?', '；', ';')
     private val TRAILING_CLOSERS: Set<Char> = setOf('”', '’', '）', ')', '】', '』', '」', '"', '\'', ']')
     private val CLAUSE_SEPARATORS: Set<Char> = setOf('，', ',', '、', '：', ':', ' ')
+    private val SENSE_VOICE_TAG_REGEX = Regex("""<\|[^|>]+\|>""")
+
+    fun cleanSenseVoiceText(raw: String): String =
+        SENSE_VOICE_TAG_REGEX.replace(raw, "").trim()
 
     @Volatile
     private var appContext: Context? = null
@@ -296,10 +301,103 @@ object OfflineAiEngine {
         }
     }
 
+    private fun collectVisionBoxes(
+        visionText: com.google.mlkit.vision.text.Text,
+        yOffset: Int,
+        allLinesOut: MutableList<String>,
+        paragraphsOut: MutableList<String>,
+        boxesOut: MutableList<OcrTextBox>,
+    ) {
+        val sortedBlocks = visionText.textBlocks.sortedWith(
+            compareBy({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 })
+        )
+        for (block in sortedBlocks) {
+            val blockLines = ArrayList<String>()
+            val sortedLines = block.lines.sortedBy { it.boundingBox?.top ?: 0 }
+            for (line in sortedLines) {
+                val lineText = line.text.trim()
+                if (lineText.isEmpty()) continue
+                blockLines.add(lineText)
+                val lBox = line.boundingBox
+                val elems = line.elements.filter { it.text.isNotBlank() && it.boundingBox != null }
+                    .sortedBy { it.boundingBox?.left ?: 0 }
+                if (elems.size >= 2) {
+                    val elemHeights = elems.map { (it.boundingBox!!.bottom - it.boundingBox!!.top).coerceAtLeast(8) }.sorted()
+                    val medElemH = elemHeights[elemHeights.size / 2]
+                    val splitGapPx = (medElemH * 1.65f).roundToInt().coerceAtLeast(18)
+                    var curTexts = StringBuilder()
+                    var curL = elems[0].boundingBox!!.left
+                    var curT = elems[0].boundingBox!!.top
+                    var curR = elems[0].boundingBox!!.right
+                    var curB = elems[0].boundingBox!!.bottom
+                    curTexts.append(elems[0].text.trim())
+
+                    for (k in 1 until elems.size) {
+                        val eb = elems[k].boundingBox!!
+                        val gap = eb.left - curR
+                        if (gap >= splitGapPx) {
+                            boxesOut.add(
+                                OcrTextBox(
+                                    text = curTexts.toString().trim(),
+                                    left = curL,
+                                    top = curT + yOffset,
+                                    right = curR,
+                                    bottom = curB + yOffset,
+                                )
+                            )
+                            curTexts = StringBuilder(elems[k].text.trim())
+                            curL = eb.left
+                            curT = eb.top
+                            curR = eb.right
+                            curB = eb.bottom
+                        } else {
+                            val prevLast = curTexts.lastOrNull()
+                            val nextFirst = elems[k].text.trim().firstOrNull()
+                            if (prevLast != null && nextFirst != null && needsSpaceJoin(prevLast, nextFirst)) {
+                                curTexts.append(' ')
+                            }
+                            curTexts.append(elems[k].text.trim())
+                            curL = minOf(curL, eb.left)
+                            curT = minOf(curT, eb.top)
+                            curR = maxOf(curR, eb.right)
+                            curB = maxOf(curB, eb.bottom)
+                        }
+                    }
+                    if (curTexts.isNotEmpty()) {
+                        boxesOut.add(
+                            OcrTextBox(
+                                text = curTexts.toString().trim(),
+                                left = curL,
+                                top = curT + yOffset,
+                                right = curR,
+                                bottom = curB + yOffset,
+                            )
+                        )
+                    }
+                } else if (lBox != null) {
+                    boxesOut.add(
+                        OcrTextBox(
+                            text = lineText,
+                            left = lBox.left,
+                            top = lBox.top + yOffset,
+                            right = lBox.right,
+                            bottom = lBox.bottom + yOffset,
+                        )
+                    )
+                }
+            }
+            if (blockLines.isNotEmpty()) {
+                allLinesOut.addAll(blockLines)
+                paragraphsOut.add(blockLines.joinToString("\n"))
+            }
+        }
+    }
+
     suspend fun recognizeImage(bitmap: Bitmap): OfflineOcrResult = withContext(Dispatchers.IO) {
         val t0 = System.nanoTime()
         val allLines = ArrayList<String>()
         val paragraphs = ArrayList<String>()
+        val collectedBoxes = ArrayList<OcrTextBox>()
 
         ocrMutex.withLock {
             val recognizer = getOrCreateOcrRecognizerLocked()
@@ -308,18 +406,7 @@ object OfflineAiEngine {
             val isTallStrip = bitmap.height > MAX_OCR_STRIP_HEIGHT && bitmap.height >= bitmap.width * 2
             if (!isTallStrip) {
                 val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(bitmap, 0)))
-                val sortedBlocks = visionText.textBlocks.sortedWith(
-                    compareBy({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 })
-                )
-                for (block in sortedBlocks) {
-                    val blockLines = block.lines
-                        .sortedBy { it.boundingBox?.top ?: 0 }
-                        .mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
-                    if (blockLines.isNotEmpty()) {
-                        allLines.addAll(blockLines)
-                        paragraphs.add(blockLines.joinToString("\n"))
-                    }
-                }
+                collectVisionBoxes(visionText, 0, allLines, paragraphs, collectedBoxes)
             } else {
                 var y = 0
                 while (y < bitmap.height) {
@@ -327,18 +414,7 @@ object OfflineAiEngine {
                     val stripBmp = Bitmap.createBitmap(bitmap, 0, y, bitmap.width, stripH)
                     try {
                         val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(stripBmp, 0)))
-                        val sortedBlocks = visionText.textBlocks.sortedWith(
-                            compareBy({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 })
-                        )
-                        for (block in sortedBlocks) {
-                            val blockLines = block.lines
-                                .sortedBy { it.boundingBox?.top ?: 0 }
-                                .mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
-                            if (blockLines.isNotEmpty()) {
-                                allLines.addAll(blockLines)
-                                paragraphs.add(blockLines.joinToString("\n"))
-                            }
-                        }
+                        collectVisionBoxes(visionText, y, allLines, paragraphs, collectedBoxes)
                     } finally {
                         if (stripBmp !== bitmap) {
                             runCatching { stripBmp.recycle() }
@@ -349,9 +425,25 @@ object OfflineAiEngine {
             }
         }
 
+        val gridRules = if (collectedBoxes.size >= 4) {
+            OcrLayoutEngine.detectGridRulesFromBitmap(bitmap)
+        } else {
+            DetectedGridRules()
+        }
+        val layoutResult = if (collectedBoxes.isNotEmpty()) {
+            OcrLayoutEngine.analyzeLayout(collectedBoxes, gridRules)
+        } else {
+            null
+        }
+
         val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
         val joined = paragraphs.joinToString("\n\n").trim()
-        OfflineOcrResult(text = joined, lines = allLines, elapsedMs = elapsedMs)
+        OfflineOcrResult(
+            text = joined,
+            lines = allLines,
+            elapsedMs = elapsedMs,
+            layout = layoutResult,
+        )
     }
 
     suspend fun recognizeBytes(
@@ -380,10 +472,13 @@ object OfflineAiEngine {
             decoded = decodeOrientedBitmap(bytes)
                 ?: return@withContext OcrRecognizeResult(ok = false, error = "图片格式不支持", code = "BAD_REQUEST")
             val res = recognizeImage(decoded)
-            val formatted = if (format.equals("markdown", ignoreCase = true)) {
-                res.text
-            } else {
-                res.text
+            val normFmt = format.trim().lowercase()
+            val formatted = when (normFmt) {
+                "table" -> res.layout?.tableMarkdown?.ifBlank {
+                    res.layout.richMarkdown.ifBlank { res.text }
+                } ?: res.text
+                "markdown" -> res.layout?.richMarkdown?.ifBlank { res.text } ?: res.text
+                else -> res.text
             }
             OcrRecognizeResult(ok = true, text = formatted, elapsedMs = res.elapsedMs)
         } catch (ce: CancellationException) {
@@ -529,9 +624,12 @@ object OfflineAiEngine {
             config = OfflineRecognizerConfig(
                 featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
                 modelConfig = OfflineModelConfig(
-                    paraformer = OfflineParaformerModelConfig(model = ASR_MODEL_ASSET),
+                    senseVoice = OfflineSenseVoiceModelConfig(
+                        model = ASR_MODEL_ASSET,
+                        language = "",
+                        useInverseTextNormalization = true,
+                    ),
                     tokens = ASR_TOKENS_ASSET,
-                    modelType = "paraformer",
                     numThreads = 2,
                     provider = "cpu",
                 ),
@@ -582,6 +680,8 @@ object OfflineAiEngine {
             runCatching { ocrRecognizer?.close() }
             ocrRecognizer = null
         }
+        runCatching { OfflineVoicePlusEngine.unloadNativeHandles() }
+        runCatching { OfflineTtsPlayer.stopAndUnload() }
     }
 
     suspend fun pingVoice(context: Context? = appContext): VoicePingResult = withContext(Dispatchers.IO) {
@@ -713,7 +813,7 @@ object OfflineAiEngine {
                     val segText = try {
                         stream.acceptWaveform(segSamples, SAMPLE_RATE)
                         recognizer.decode(stream)
-                        recognizer.getResult(stream).text.trim()
+                        cleanSenseVoiceText(recognizer.getResult(stream).text)
                     } finally {
                         runCatching { stream.release() }
                     }
@@ -735,12 +835,22 @@ object OfflineAiEngine {
                     }
                 }
 
+                val annotatedSegments = OfflineVoicePlusEngine.annotateSpeakersIfAvailable(
+                    context = ctx,
+                    samples16k = samples,
+                    segments = segments,
+                )
+                val formattedText = OfflineVoicePlusEngine.formatTranscriptWithSpeakers(
+                    segments = annotatedSegments,
+                    fallbackPlain = fullParts.joinToString(" ").trim(),
+                )
+
                 touchNativeIdleTimer()
                 val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 VoiceTranscribeResult(
                     ok = true,
-                    text = fullParts.joinToString(" ").trim(),
-                    segments = segments,
+                    text = formattedText,
+                    segments = annotatedSegments,
                     durationSec = durationSec,
                     language = cleanLang,
                     elapsedMs = elapsedMs,

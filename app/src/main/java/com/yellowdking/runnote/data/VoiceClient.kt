@@ -80,6 +80,7 @@ data class TranscriptSegment(
     val startMs: Long = 0L,
     val endMs: Long = 0L,
     val text: String = "",
+    val speaker: String = "",
 ) {
     val start: Double get() = startMs / 1000.0
     val end: Double get() = endMs / 1000.0
@@ -203,7 +204,13 @@ fun parseVoiceNoteContent(content: JsonObject): VoiceClipData {
         val ed = obj["endMs"]?.jsonPrimitive?.longOrNull
             ?: obj["endMs"]?.jsonPrimitive?.doubleOrNull?.toLong()
             ?: st
-        TranscriptSegment(startMs = st.coerceAtLeast(0L), endMs = ed.coerceAtLeast(st), text = txt)
+        val spk = obj["speaker"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        TranscriptSegment(
+            startMs = st.coerceAtLeast(0L),
+            endMs = ed.coerceAtLeast(st),
+            text = txt,
+            speaker = spk,
+        )
     }.orEmpty()
 
     val trObj = content["translation"] as? JsonObject
@@ -265,6 +272,7 @@ fun encodeVoiceNoteContent(data: VoiceClipData, includeClipMeta: Boolean = false
                 put("startMs", ts.startMs)
                 put("endMs", ts.endMs)
                 put("text", ts.text)
+                if (ts.speaker.isNotBlank()) put("speaker", ts.speaker)
             })
         }
     })
@@ -801,7 +809,8 @@ object VoiceClient {
                     ?: stSec
                 val stMs = (stSec * 1000.0).toLong().coerceAtLeast(0L)
                 val edMs = (edSec * 1000.0).toLong().coerceAtLeast(stMs)
-                TranscriptSegment(startMs = stMs, endMs = edMs, text = sTxt)
+                val spk = sObj["speaker"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                TranscriptSegment(startMs = stMs, endMs = edMs, text = sTxt, speaker = spk)
             }.orEmpty()
             VoiceTranscribeResult(ok = true, text = text, segments = segs, durationSec = durSec)
         } catch (ce: CancellationException) {

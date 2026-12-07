@@ -1,6 +1,7 @@
 package com.yellowdking.runnote.sync
 
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
+import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import com.yellowdking.runnote.data.IncomingMergeResult
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.RunNoteJson
@@ -150,6 +151,11 @@ object ParcelCodec {
         "audio/mp3" to ".mp3",
         "audio/wav" to ".wav",
         "audio/x-wav" to ".wav",
+        "video/mp4" to ".mp4",
+        "video/webm" to ".webm",
+        "video/quicktime" to ".mov",
+        "video/3gpp" to ".3gp",
+        "video/x-matroska" to ".mkv",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to ".docx",
         "application/msword" to ".doc",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to ".xlsx",
@@ -178,6 +184,10 @@ object ParcelCodec {
         ".ogg" to "audio/ogg",
         ".mp3" to "audio/mpeg",
         ".wav" to "audio/wav",
+        ".mp4" to "video/mp4",
+        ".mov" to "video/quicktime",
+        ".3gp" to "video/3gpp",
+        ".mkv" to "video/x-matroska",
         ".docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".doc" to "application/msword",
         ".xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -205,6 +215,11 @@ object ParcelCodec {
 
     fun collectNoteAssetIds(note: Note): List<String> {
         val found = LinkedHashSet<String>()
+        for (aid in NoteBlockRegistry.extractAssetIds(note)) {
+            if (ASSET_ID_RE.matches(aid)) {
+                found.add(aid.lowercase())
+            }
+        }
         fun walk(el: Any?) {
             when (el) {
                 is JsonObject -> el.values.forEach { walk(it) }
