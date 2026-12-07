@@ -216,16 +216,16 @@ class V431TopBarAndDirectOfflineTest {
         // Ultra-minimalist UI copy check: zero model/framework names in UI string literals
         val uiDir = File(javaRoot, "ui")
         val forbiddenTerms = listOf("ONNX", "Marian", "Bergamot", "Opus", "SenseVoice", "SentencePiece")
-        val literalRegex = Regex(""""([^"\\]|\\.)*"""")
         uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { ktFile ->
-            val content = ktFile.readText(Charsets.UTF_8)
-            for (match in literalRegex.findAll(content)) {
-                val lit = match.value
-                for (term in forbiddenTerms) {
-                    assertFalse(
-                        "Forbidden technical term '$term' found in UI string literal $lit (${ktFile.name})",
-                        lit.contains(term, ignoreCase = true),
-                    )
+            ktFile.readLines(Charsets.UTF_8).forEachIndexed { lineIdx, rawLine ->
+                val trimmed = rawLine.trim()
+                if (!trimmed.startsWith("//") && !trimmed.startsWith("*") && !trimmed.startsWith("import ") && '"' in trimmed) {
+                    for (term in forbiddenTerms) {
+                        assertFalse(
+                            "Forbidden technical term '$term' found in UI file ${ktFile.name}:${lineIdx + 1}: $trimmed",
+                            trimmed.contains(term, ignoreCase = true),
+                        )
+                    }
                 }
             }
         }
