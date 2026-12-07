@@ -28,3 +28,8 @@ keystore.properties
 app/libs/*.aar
 app/src/main/assets/offline_asr/*.onnx
 app/src/main/assets/offline_asr/tokens.txt
+app/src/main/assets/offline_ocr/*.onnx
+app/src/main/assets/offline_mt/**
+app/src/main/assets/offline_diarization/**
+app/src/main/assets/offline_denoiser/**
+app/src/main/assets/offline_tts/**
