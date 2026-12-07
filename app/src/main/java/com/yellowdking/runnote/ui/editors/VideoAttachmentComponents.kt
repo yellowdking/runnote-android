@@ -392,6 +392,8 @@ internal fun InlineVideoAttachmentCard(
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = colors.accent,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
@@ -432,7 +434,7 @@ internal fun InlineVideoAttachmentCard(
                             ) {
                                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(14.dp), tint = colors.accent)
                                 Spacer(Modifier.width(2.dp))
-                                Text("打点", style = MaterialTheme.typography.labelSmall, color = colors.textPrimary)
+                                Text("打点", style = MaterialTheme.typography.labelSmall, color = colors.textPrimary, maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 onClick = { runExtractSubtitles() },
@@ -450,7 +452,7 @@ internal fun InlineVideoAttachmentCard(
                                 } else {
                                     Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(14.dp), tint = colors.accent)
                                     Spacer(Modifier.width(3.dp))
-                                    Text("提取字幕", style = MaterialTheme.typography.labelSmall, color = colors.textPrimary)
+                                    Text("提取字幕", style = MaterialTheme.typography.labelSmall, color = colors.textPrimary, maxLines = 1, softWrap = false)
                                 }
                             }
                         }

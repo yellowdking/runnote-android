@@ -97,7 +97,7 @@ internal fun NotePresentationModal(
                     )
                 }
                 TextButton(onClick = onDismiss) {
-                    Text("退出", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                    Text("退出", color = colors.accent, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                 }
             }
 
