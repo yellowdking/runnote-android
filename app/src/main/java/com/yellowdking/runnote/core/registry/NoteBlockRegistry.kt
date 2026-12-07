@@ -9,6 +9,7 @@ import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.parseGfmTableCells
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseTextDocAttachments
+import com.yellowdking.runnote.data.parseTextVideoAttachments
 import com.yellowdking.runnote.data.parseTextVoiceClips
 import com.yellowdking.runnote.data.parseVoiceNoteContent
 import com.yellowdking.runnote.data.sanitizeTextNoteContent
@@ -19,6 +20,7 @@ import kotlin.concurrent.write
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -34,6 +36,7 @@ data class InlineBlockExtractor(
     val kind: String,
     val priority: Int = 100,
     val stripMarkdownPattern: Regex? = null,
+    val extractAssetIds: ((content: JsonObject, html: String, markdown: String) -> List<String>)? = null,
     val extract: (content: JsonObject, html: String, markdown: String) -> InlineBlockExtractResult,
 )
 
@@ -55,10 +58,12 @@ object NoteBlockRegistry {
     private val inlineExtractors = LinkedHashMap<String, InlineBlockExtractor>()
 
     private val WS_RE = Regex("\\s+")
+    private val ASSET_HEX_RE = Regex("^[a-f0-9]{64}$", RegexOption.IGNORE_CASE)
     private val TEXT_ASSET_REF_RE = Regex("""(?:data-asset-id=["']|asset://)([a-f0-9]{64})""", RegexOption.IGNORE_CASE)
     private val MD_INLINE_ASSET_IMG_RE = Regex("!\\[[^\\]]*\\]\\(asset://[a-f0-9]{64}\\)", RegexOption.IGNORE_CASE)
     private val MD_INLINE_VOICE_RE = Regex("!\\[[^\\]]*\\]\\(voice://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
     private val MD_INLINE_DOC_RE = Regex("!\\[[^\\]]*\\]\\(doc://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
+    private val MD_INLINE_VIDEO_RE = Regex("!\\[[^\\]]*\\]\\(video://[A-Za-z0-9_-]{1,96}\\)", RegexOption.IGNORE_CASE)
     private val HTML_TABLE_CHECK_RE = Regex("<table\\b", RegexOption.IGNORE_CASE)
 
     init {
@@ -137,6 +142,45 @@ object NoteBlockRegistry {
         return rawFallback.take(4000) to rawFallback.take(96)
     }
 
+    fun extractIndexableText(note: Note): String =
+        extractNoteSearchAndExcerpt(note).first
+
+    fun extractAssetIds(note: Note): List<String> {
+        val found = LinkedHashSet<String>()
+        val sanitized = if (note.type.equals("text", ignoreCase = true)) {
+            sanitizeTextNoteContent(note.content)
+        } else {
+            note.content
+        }
+        val htmlStr = sanitized["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val mdStr = sanitized["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        for (ext in listInlineExtractors()) {
+            val extractorIds = ext.extractAssetIds?.invoke(sanitized, htmlStr, mdStr).orEmpty()
+            for (aid in extractorIds) {
+                val clean = aid.trim().lowercase()
+                if (ASSET_HEX_RE.matches(clean)) found.add(clean)
+            }
+        }
+        fun walk(el: Any?) {
+            when (el) {
+                is JsonObject -> el.values.forEach(::walk)
+                is JsonArray -> el.forEach(::walk)
+                is JsonPrimitive -> {
+                    if (el.isString) {
+                        val s = el.content
+                        if (ASSET_HEX_RE.matches(s)) {
+                            found.add(s.lowercase())
+                        } else {
+                            TEXT_ASSET_REF_RE.findAll(s).forEach { found.add(it.groupValues[1].lowercase()) }
+                        }
+                    }
+                }
+            }
+        }
+        walk(sanitized)
+        return found.toList()
+    }
+
     fun resetDefaults() {
         rwLock.write {
             noteTypes.clear()
@@ -151,6 +195,9 @@ object NoteBlockRegistry {
             kind = "doc",
             priority = 10,
             stripMarkdownPattern = MD_INLINE_DOC_RE,
+            extractAssetIds = { sanitized, _, _ ->
+                parseTextDocAttachments(sanitized).map { it.assetId }
+            },
             extract = { sanitized, _, _ ->
                 val docs = parseTextDocAttachments(sanitized)
                 if (docs.isEmpty()) {
@@ -189,10 +236,61 @@ object NoteBlockRegistry {
             },
         )
 
+        inlineExtractors["video"] = InlineBlockExtractor(
+            kind = "video",
+            priority = 15,
+            stripMarkdownPattern = MD_INLINE_VIDEO_RE,
+            extractAssetIds = { sanitized, _, _ ->
+                buildList {
+                    for (video in parseTextVideoAttachments(sanitized)) {
+                        if (video.assetId.isNotBlank()) add(video.assetId)
+                        if (video.posterAssetId.isNotBlank()) add(video.posterAssetId)
+                    }
+                }
+            },
+            extract = { sanitized, _, _ ->
+                val videos = parseTextVideoAttachments(sanitized)
+                if (videos.isEmpty()) {
+                    InlineBlockExtractResult()
+                } else {
+                    val terms = ArrayList<String>()
+                    for (video in videos) {
+                        if (video.fileName.isNotBlank()) terms.add(video.fileName)
+                        for (mk in video.markers) {
+                            if (mk.text.isNotBlank()) terms.add(mk.text)
+                        }
+                        if (video.transcript.isNotBlank()) terms.add(video.transcript)
+                        for (seg in video.segments) {
+                            if (seg.text.isNotBlank() && seg.text !in video.transcript) {
+                                terms.add(seg.text)
+                            }
+                        }
+                    }
+                    val firstSub = videos.firstNotNullOfOrNull { it.transcript.takeIf(String::isNotBlank) }
+                    val fallback = when {
+                        firstSub != null -> firstSub.take(96)
+                        videos.size == 1 -> {
+                            val v = videos[0]
+                            val dur = if (v.durationMs > 0L) " · ${formatAudioDurationMs(v.durationMs)}" else ""
+                            "[视频$dur] ${v.fileName}".trim()
+                        }
+                        else -> "[视频 · ${videos.size}]"
+                    }
+                    InlineBlockExtractResult(
+                        searchTerms = terms,
+                        fallbackExcerpt = fallback,
+                    )
+                }
+            },
+        )
+
         inlineExtractors["voice"] = InlineBlockExtractor(
             kind = "voice",
             priority = 20,
             stripMarkdownPattern = MD_INLINE_VOICE_RE,
+            extractAssetIds = { sanitized, _, _ ->
+                parseTextVoiceClips(sanitized).flatMap { vc -> vc.segments.map { it.assetId } }
+            },
             extract = { sanitized, _, _ ->
                 val clips = parseTextVoiceClips(sanitized)
                 if (clips.isEmpty()) {
@@ -262,6 +360,13 @@ object NoteBlockRegistry {
             kind = "image",
             priority = 30,
             stripMarkdownPattern = MD_INLINE_ASSET_IMG_RE,
+            extractAssetIds = { _, htmlStr, mdStr ->
+                TEXT_ASSET_REF_RE
+                    .findAll("$htmlStr\n$mdStr")
+                    .map { it.groupValues[1].lowercase() }
+                    .distinct()
+                    .toList()
+            },
             extract = { _, htmlStr, mdStr ->
                 val imgCount = TEXT_ASSET_REF_RE
                     .findAll("$htmlStr\n$mdStr")
