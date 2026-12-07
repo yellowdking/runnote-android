@@ -38,6 +38,7 @@ import com.yellowdking.runnote.data.TopologyLink
 import com.yellowdking.runnote.data.TopologyNode
 import com.yellowdking.runnote.data.VaultLockedException
 import com.yellowdking.runnote.data.VaultManager
+import com.yellowdking.runnote.data.VideoAttachmentData
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.formatAudioDurationMs
 import com.yellowdking.runnote.data.htmlToMarkdown
@@ -46,6 +47,7 @@ import com.yellowdking.runnote.data.parseGfmTableCells
 import com.yellowdking.runnote.data.parseImageAltMeta
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseTextDocAttachments
+import com.yellowdking.runnote.data.parseTextVideoAttachments
 import com.yellowdking.runnote.data.parseTextVoiceClips
 import com.yellowdking.runnote.data.parseVoiceNoteContent
 import com.yellowdking.runnote.data.sanitizeTextNoteContent
@@ -99,6 +101,7 @@ object NotePdfImageExporter {
     private val INLINE_IMG_RE = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
     private val INLINE_VOICE_RE = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]+)\)""")
     private val INLINE_DOC_RE = Regex("""!\[([^\]]*)\]\(doc://([A-Za-z0-9_-]+)\)""")
+    private val INLINE_VIDEO_RE = Regex("""!\[([^\]]*)\]\(video://([A-Za-z0-9_-]+)\)""")
     private val ORDERED_LIST_RE = Regex("""^(\d+)\.\s+(.*)$""")
     private val HR_LINE_RE = Regex("""^(-{3,}|\*{3,}|_{3,})\s*$""")
     private val HEADING_BREAK_RE = Regex("""^#{1,3}\s+.*$""")
@@ -317,6 +320,20 @@ object NotePdfImageExporter {
                         i++
                     }
                 }
+                raw[i] == '$' && i + 1 < raw.length && raw[i + 1] != '$' && !raw[i + 1].isWhitespace() -> {
+                    val end = raw.indexOf('$', i + 1)
+                    if (end > i + 1 && !raw[end - 1].isWhitespace()) {
+                        val startOut = ssb.length
+                        ssb.append(" ${raw.substring(i + 1, end)} ")
+                        ssb.setSpan(TypefaceSpan("serif"), startOut, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(StyleSpan(Typeface.ITALIC), startOut, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(BackgroundColorSpan(COLOR_CODE_BG), startOut, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        i = end + 1
+                    } else {
+                        ssb.append(raw[i])
+                        i++
+                    }
+                }
                 raw[i] == '`' -> {
                     val end = raw.indexOf('`', i + 1)
                     if (end > i + 1) {
@@ -475,11 +492,76 @@ object NotePdfImageExporter {
                 bodyLines.add(ssb)
             }
         }
-        if (clip.transcript.isNotBlank()) {
+        if (clip.transcriptSegments.any { it.speaker.isNotBlank() && it.text.isNotBlank() }) {
+            for (seg in clip.transcriptSegments) {
+                if (seg.text.isBlank()) continue
+                if (seg.speaker.isNotBlank()) {
+                    val ssb = SpannableStringBuilder("[${seg.speaker}] ")
+                    ssb.setSpan(StyleSpan(Typeface.BOLD), 0, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    ssb.setSpan(ForegroundColorSpan(COLOR_ACCENT), 0, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    ssb.append(seg.text.trim())
+                    bodyLines.add(ssb)
+                } else {
+                    bodyLines.add(seg.text.trim())
+                }
+            }
+        } else if (clip.transcript.isNotBlank()) {
             bodyLines.add(clip.transcript.trim())
         }
         clip.translation?.takeIf { it.text.isNotBlank() }?.let { tr ->
             bodyLines.add("译文 (${tr.targetLang})：${tr.text.trim()}")
+        }
+
+        val innerW = CONTENT_WIDTH_PX - 48
+        val titlePaint = newTextPaint(sizePx = 24f, color = COLOR_ACCENT, bold = true)
+        val titleLayout = buildStaticLayout(headerStr, titlePaint, innerW, lineMult = 1.3f)
+        val bodyPaint = newTextPaint(sizePx = 23f, color = COLOR_TEXT_PRIMARY)
+        val subLayouts = bodyLines.map { buildStaticLayout(it, bodyPaint, innerW, lineMult = 1.38f) }
+        val totalInnerH = titleLayout.height + subLayouts.sumOf { it.height + 12 }
+        val cardH = totalInnerH + 40f
+
+        ctx.emit(cardH) { canvas, y0 ->
+            val rect = RectF(PAGE_PAD_X, y0, PAGE_PAD_X + CONTENT_WIDTH_PX, y0 + cardH)
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_CARD_BG; style = Paint.Style.FILL }
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_BORDER; style = Paint.Style.STROKE; strokeWidth = 2f }
+            canvas.drawRoundRect(rect, 22f, 22f, fillPaint)
+            canvas.drawRoundRect(rect, 22f, 22f, borderPaint)
+
+            var ty = y0 + 20f
+            canvas.save()
+            canvas.translate(PAGE_PAD_X + 24f, ty)
+            titleLayout.draw(canvas)
+            canvas.restore()
+            ty += titleLayout.height
+            for (sl in subLayouts) {
+                ty += 12f
+                canvas.save()
+                canvas.translate(PAGE_PAD_X + 24f, ty)
+                sl.draw(canvas)
+                canvas.restore()
+                ty += sl.height
+            }
+        }
+        ctx.addSpace(18f)
+    }
+
+    private fun appendVideoCardBlock(ctx: LayoutBuilderContext, video: VideoAttachmentData) {
+        if (video.posterAssetId.isNotBlank()) {
+            appendAssetImageBlock(ctx, video.posterAssetId, 100)
+        }
+        val bodyLines = ArrayList<CharSequence>()
+        val headerStr = "视频 · ${video.fileName.ifBlank { "视频" }} · ${formatAudioDurationMs(video.durationMs)}"
+        for (mk in video.markers) {
+            if (mk.text.isNotBlank()) {
+                val ssb = SpannableStringBuilder("[${formatAudioDurationMs(mk.timeMs)}] ")
+                ssb.setSpan(StyleSpan(Typeface.BOLD), 0, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(ForegroundColorSpan(COLOR_AMBER), 0, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.append(mk.text.trim())
+                bodyLines.add(ssb)
+            }
+        }
+        if (video.transcript.isNotBlank()) {
+            bodyLines.add(video.transcript.trim())
         }
 
         val innerW = CONTENT_WIDTH_PX - 48
@@ -611,16 +693,20 @@ object NotePdfImageExporter {
         val resolvedMd = mdStr.ifBlank { htmlToMarkdown(htmlStr) }
         val docs = parseTextDocAttachments(sanitized)
         val voices = parseTextVoiceClips(sanitized)
+        val videos = parseTextVideoAttachments(sanitized)
         val diagrams = parseLinkedDiagramEmbeds(sanitized)
 
         val referencedAssetIds = HashSet<String>()
         val referencedDocIds = HashSet<String>()
         val referencedVoiceIds = HashSet<String>()
+        val referencedVideoIds = HashSet<String>()
 
         val lines = resolvedMd.replace("\r\n", "\n").replace('\r', '\n').split('\n')
         var idx = 0
         var inCode = false
         val codeLines = ArrayList<String>()
+        var inMath = false
+        val mathLines = ArrayList<String>()
 
         val bodyPaint = newTextPaint(sizePx = 26f, color = COLOR_TEXT_PRIMARY)
         val mutedStrikePaint = newTextPaint(sizePx = 26f, color = COLOR_TEXT_MUTED)
@@ -629,6 +715,11 @@ object NotePdfImageExporter {
         val h3Paint = newTextPaint(sizePx = 27f, color = COLOR_TEXT_PRIMARY, bold = true)
         val quotePaint = newTextPaint(sizePx = 25f, color = COLOR_TEXT_SECONDARY)
         val codePaint = newTextPaint(sizePx = 22f, color = COLOR_TEXT_PRIMARY, mono = true)
+        val mathPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            textSize = 26f
+            color = COLOR_TEXT_PRIMARY
+            typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+        }
 
         while (idx < lines.size) {
             val rawLine = lines[idx]
@@ -661,6 +752,57 @@ object NotePdfImageExporter {
             }
             if (inCode) {
                 codeLines.add(rawLine)
+                idx++
+                continue
+            }
+            if (trimmed.trim() == "$$") {
+                if (!inMath) {
+                    inMath = true
+                    mathLines.clear()
+                } else {
+                    inMath = false
+                    val expr = mathLines.joinToString("\n").trim()
+                    if (expr.isNotEmpty()) {
+                        val layout = buildStaticLayout(expr, mathPaint, CONTENT_WIDTH_PX - 48, lineMult = 1.35f, align = Layout.Alignment.ALIGN_CENTER)
+                        val boxH = layout.height + 32f
+                        ctx.emit(boxH) { canvas, y0 ->
+                            val r = RectF(PAGE_PAD_X, y0, PAGE_PAD_X + CONTENT_WIDTH_PX, y0 + boxH)
+                            val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_CARD_BG; style = Paint.Style.FILL }
+                            val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_BORDER; style = Paint.Style.STROKE; strokeWidth = 1.5f }
+                            canvas.drawRoundRect(r, 14f, 14f, fp)
+                            canvas.drawRoundRect(r, 14f, 14f, bp)
+                            canvas.save()
+                            canvas.translate(PAGE_PAD_X + 24f, y0 + 16f)
+                            layout.draw(canvas)
+                            canvas.restore()
+                        }
+                        ctx.addSpace(16f)
+                    }
+                }
+                idx++
+                continue
+            }
+            if (inMath) {
+                mathLines.add(rawLine)
+                idx++
+                continue
+            }
+            if (trimmed.startsWith("$$") && trimmed.trimEnd().endsWith("$$") && trimmed.trim().length > 4) {
+                val expr = trimmed.trim().removeSurrounding("$$").trim()
+                val layout = buildStaticLayout(expr, mathPaint, CONTENT_WIDTH_PX - 48, lineMult = 1.35f, align = Layout.Alignment.ALIGN_CENTER)
+                val boxH = layout.height + 32f
+                ctx.emit(boxH) { canvas, y0 ->
+                    val r = RectF(PAGE_PAD_X, y0, PAGE_PAD_X + CONTENT_WIDTH_PX, y0 + boxH)
+                    val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_CARD_BG; style = Paint.Style.FILL }
+                    val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_BORDER; style = Paint.Style.STROKE; strokeWidth = 1.5f }
+                    canvas.drawRoundRect(r, 14f, 14f, fp)
+                    canvas.drawRoundRect(r, 14f, 14f, bp)
+                    canvas.save()
+                    canvas.translate(PAGE_PAD_X + 24f, y0 + 16f)
+                    layout.draw(canvas)
+                    canvas.restore()
+                }
+                ctx.addSpace(16f)
                 idx++
                 continue
             }
@@ -698,11 +840,17 @@ object NotePdfImageExporter {
             val imgMatches = INLINE_IMG_RE.findAll(trimmed).toList()
             val voiceMatches = INLINE_VOICE_RE.findAll(trimmed).toList()
             val docMatches = INLINE_DOC_RE.findAll(trimmed).toList()
+            val videoMatches = INLINE_VIDEO_RE.findAll(trimmed).toList()
 
-            val cleanText = if (imgMatches.isNotEmpty() || voiceMatches.isNotEmpty() || docMatches.isNotEmpty()) {
-                INLINE_DOC_RE.replace(
-                    INLINE_VOICE_RE.replace(
-                        INLINE_IMG_RE.replace(trimmed, ""),
+            val cleanText = if (
+                imgMatches.isNotEmpty() || voiceMatches.isNotEmpty() || docMatches.isNotEmpty() || videoMatches.isNotEmpty()
+            ) {
+                INLINE_VIDEO_RE.replace(
+                    INLINE_DOC_RE.replace(
+                        INLINE_VOICE_RE.replace(
+                            INLINE_IMG_RE.replace(trimmed, ""),
+                            "",
+                        ),
                         "",
                     ),
                     "",
@@ -711,7 +859,7 @@ object NotePdfImageExporter {
                 trimmed
             }
 
-            if (cleanText.isEmpty() && imgMatches.isEmpty() && voiceMatches.isEmpty() && docMatches.isEmpty()) {
+            if (cleanText.isEmpty() && imgMatches.isEmpty() && voiceMatches.isEmpty() && docMatches.isEmpty() && videoMatches.isEmpty()) {
                 ctx.addSpace(14f)
                 idx++
                 continue
@@ -858,6 +1006,13 @@ object NotePdfImageExporter {
                     appendDocCardBlock(ctx, it)
                 }
             }
+            for (vdm in videoMatches) {
+                val vid = vdm.groupValues[2].trim()
+                videos.firstOrNull { it.id == vid }?.let {
+                    referencedVideoIds.add(it.id)
+                    appendVideoCardBlock(ctx, it)
+                }
+            }
 
             idx++
         }
@@ -882,6 +1037,11 @@ object NotePdfImageExporter {
         for (vc in voices) {
             if (vc.id !in referencedVoiceIds) {
                 appendVoiceCardBlock(ctx, vc)
+            }
+        }
+        for (vd in videos) {
+            if (vd.id !in referencedVideoIds) {
+                appendVideoCardBlock(ctx, vd)
             }
         }
         for (diag in diagrams) {

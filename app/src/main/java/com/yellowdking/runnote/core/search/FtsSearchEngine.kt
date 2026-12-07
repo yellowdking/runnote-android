@@ -11,6 +11,7 @@ import com.yellowdking.runnote.data.SearchResult
 import com.yellowdking.runnote.data.markdownToHtml
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseTextDocAttachments
+import com.yellowdking.runnote.data.parseTextVideoAttachments
 import com.yellowdking.runnote.data.parseTextVoiceClips
 import com.yellowdking.runnote.data.parseVoiceNoteContent
 import com.yellowdking.runnote.data.sanitizeTextNoteContent
@@ -24,6 +25,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.zip.Inflater
 import kotlin.concurrent.read
 import kotlin.concurrent.write
+import kotlin.math.ln
+import kotlin.math.sqrt
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -60,12 +63,14 @@ class FtsSearchEngine {
         val ocrText: String,
         val attachmentText: String,
         val voiceText: String,
+        val visualText: String,
         val titleTokens: Set<String>,
         val tagsTokens: Set<String>,
         val bodyTokens: Set<String>,
         val ocrTokens: Set<String>,
         val attachmentTokens: Set<String>,
         val voiceTokens: Set<String>,
+        val visualTokens: Set<String>,
         val allTokens: Set<String>,
     )
 
@@ -83,6 +88,7 @@ class FtsSearchEngine {
         const val SCOPE_VOICE = "voice"
         const val SCOPE_ATTACHMENT = "attachment"
         const val SCOPE_OCR = "ocr"
+        const val SCOPE_IMAGE_SEMANTIC = "image_semantic"
 
         const val WEIGHT_TITLE = 10
         const val WEIGHT_TAGS = 5
@@ -90,6 +96,7 @@ class FtsSearchEngine {
         const val WEIGHT_VOICE = 3
         const val WEIGHT_BODY = 2
         const val WEIGHT_OCR = 2
+        const val WEIGHT_VISUAL = 2
 
         private const val MAX_EXTRACTED_DOC_CHARS = 24_000
         private const val MAX_PDF_INFLATE_BYTES = 4 * 1024 * 1024
@@ -100,6 +107,7 @@ class FtsSearchEngine {
             SCOPE_VOICE -> SCOPE_VOICE
             SCOPE_ATTACHMENT -> SCOPE_ATTACHMENT
             SCOPE_OCR -> SCOPE_OCR
+            SCOPE_IMAGE_SEMANTIC -> SCOPE_IMAGE_SEMANTIC
             else -> SCOPE_ALL
         }
 
@@ -574,7 +582,7 @@ class FtsSearchEngine {
         val fts5Ok = runCatching {
             db.execSQL(
                 "CREATE VIRTUAL TABLE notes_fts USING fts5(" +
-                    "note_id UNINDEXED, title_tok, tags_tok, body_tok, ocr_tok, attach_tok, voice_tok, " +
+                    "note_id UNINDEXED, title_tok, tags_tok, body_tok, ocr_tok, attach_tok, voice_tok, visual_tok, " +
                     "tokenize='unicode61')"
             )
             db.rawQuery("SELECT count(*) FROM notes_fts", null)?.use { it.moveToFirst() } == true
@@ -589,7 +597,7 @@ class FtsSearchEngine {
         val fts4Ok = runCatching {
             db.execSQL(
                 "CREATE VIRTUAL TABLE notes_fts USING fts4(" +
-                    "note_id, title_tok, tags_tok, body_tok, ocr_tok, attach_tok, voice_tok, " +
+                    "note_id, title_tok, tags_tok, body_tok, ocr_tok, attach_tok, voice_tok, visual_tok, " +
                     "tokenize=unicode61)"
             )
             db.rawQuery("SELECT count(*) FROM notes_fts", null)?.use { it.moveToFirst() } == true
@@ -611,6 +619,7 @@ class FtsSearchEngine {
         summary: NoteSummary,
         note: Note?,
         isLockedEffective: Boolean = summary.noteLocked,
+        visualTagsText: String = "",
         resolveAttachmentText: (DocAttachmentData) -> String = { "" },
     ) {
         if (summary.trashed) {
@@ -628,6 +637,11 @@ class FtsSearchEngine {
         } else {
             summary.ocrText.ifEmpty { note?.syncMeta?.ocrText.orEmpty() }
         }
+        val effVisualText = if (isLockedEffective) {
+            ""
+        } else {
+            visualTagsText.replace(WS_RE, " ").trim()
+        }
 
         val titleTokList = tokenizeForFts(summary.title)
         val tagsTokList = tokenizeForFts(tagsText)
@@ -635,6 +649,7 @@ class FtsSearchEngine {
         val ocrTokList = tokenizeForFts(ocrText)
         val attachTokList = tokenizeForFts(attachmentText)
         val voiceTokList = tokenizeForFts(voiceText)
+        val visualTokList = tokenizeForFts(effVisualText)
 
         val titleSet = titleTokList.toSet()
         val tagsSet = tagsTokList.toSet()
@@ -642,9 +657,10 @@ class FtsSearchEngine {
         val ocrSet = ocrTokList.toSet()
         val attachSet = attachTokList.toSet()
         val voiceSet = voiceTokList.toSet()
+        val visualSet = visualTokList.toSet()
 
         val unionSet = HashSet<String>(
-            titleSet.size + tagsSet.size + bodySet.size + ocrSet.size + attachSet.size + voiceSet.size
+            titleSet.size + tagsSet.size + bodySet.size + ocrSet.size + attachSet.size + voiceSet.size + visualSet.size
         ).apply {
             addAll(titleSet)
             addAll(tagsSet)
@@ -652,6 +668,7 @@ class FtsSearchEngine {
             addAll(ocrSet)
             addAll(attachSet)
             addAll(voiceSet)
+            addAll(visualSet)
         }
 
         val doc = IndexedNoteDoc(
@@ -663,12 +680,14 @@ class FtsSearchEngine {
             ocrText = ocrText,
             attachmentText = attachmentText,
             voiceText = voiceText,
+            visualText = effVisualText,
             titleTokens = titleSet,
             tagsTokens = tagsSet,
             bodyTokens = bodySet,
             ocrTokens = ocrSet,
             attachmentTokens = attachSet,
             voiceTokens = voiceSet,
+            visualTokens = visualSet,
             allTokens = unionSet,
         )
 
@@ -682,7 +701,7 @@ class FtsSearchEngine {
             sqliteDb?.let { db ->
                 runCatching {
                     db.delete("notes_fts", "note_id = ?", arrayOf(summary.id))
-                    val cv = ContentValues(7).apply {
+                    val cv = ContentValues(8).apply {
                         put("note_id", summary.id)
                         put("title_tok", titleTokList.joinToString(" "))
                         put("tags_tok", tagsTokList.joinToString(" "))
@@ -690,6 +709,7 @@ class FtsSearchEngine {
                         put("ocr_tok", ocrTokList.joinToString(" "))
                         put("attach_tok", attachTokList.joinToString(" "))
                         put("voice_tok", voiceTokList.joinToString(" "))
+                        put("visual_tok", visualTokList.joinToString(" "))
                     }
                     db.insert("notes_fts", null, cv)
                 }
@@ -713,12 +733,14 @@ class FtsSearchEngine {
             val tagsText = summary.tags.joinToString(" ")
             val titleTokList = tokenizeForFts(summary.title)
             val tagsTokList = tokenizeForFts(tagsText)
-            val lockedEff = prev.isLockedEffective
+            val lockedEff = prev.isLockedEffective || summary.noteLocked
             val effOcrText = if (lockedEff) "" else (rawOcrOverride ?: summary.ocrText.ifEmpty { prev.ocrText })
             val ocrTokList = if (lockedEff) emptyList() else tokenizeForFts(effOcrText)
             val effBodyTokens = if (lockedEff) emptySet() else prev.bodyTokens
             val effAttachTokens = if (lockedEff) emptySet() else prev.attachmentTokens
             val effVoiceTokens = if (lockedEff) emptySet() else prev.voiceTokens
+            val effVisualText = if (lockedEff) "" else prev.visualText
+            val effVisualTokens = if (lockedEff) emptySet() else prev.visualTokens
 
             val titleSet = titleTokList.toSet()
             val tagsSet = tagsTokList.toSet()
@@ -730,21 +752,25 @@ class FtsSearchEngine {
                 addAll(ocrSet)
                 addAll(effAttachTokens)
                 addAll(effVoiceTokens)
+                addAll(effVisualTokens)
             }
             val nextDoc = prev.copy(
                 summary = summary,
+                isLockedEffective = lockedEff,
                 title = summary.title,
                 tagsText = tagsText,
                 bodyText = if (lockedEff) "" else prev.bodyText,
                 ocrText = effOcrText,
                 attachmentText = if (lockedEff) "" else prev.attachmentText,
                 voiceText = if (lockedEff) "" else prev.voiceText,
+                visualText = effVisualText,
                 titleTokens = titleSet,
                 tagsTokens = tagsSet,
                 bodyTokens = effBodyTokens,
                 ocrTokens = ocrSet,
                 attachmentTokens = effAttachTokens,
                 voiceTokens = effVoiceTokens,
+                visualTokens = effVisualTokens,
                 allTokens = unionSet,
             )
             docs[summary.id] = nextDoc
@@ -754,7 +780,7 @@ class FtsSearchEngine {
             sqliteDb?.let { db ->
                 runCatching {
                     db.delete("notes_fts", "note_id = ?", arrayOf(summary.id))
-                    val cv = ContentValues(7).apply {
+                    val cv = ContentValues(8).apply {
                         put("note_id", summary.id)
                         put("title_tok", titleTokList.joinToString(" "))
                         put("tags_tok", tagsTokList.joinToString(" "))
@@ -762,6 +788,7 @@ class FtsSearchEngine {
                         put("ocr_tok", ocrTokList.joinToString(" "))
                         put("attach_tok", effAttachTokens.joinToString(" "))
                         put("voice_tok", effVoiceTokens.joinToString(" "))
+                        put("visual_tok", effVisualTokens.joinToString(" "))
                     }
                     db.insert("notes_fts", null, cv)
                 }
@@ -819,6 +846,10 @@ class FtsSearchEngine {
                 when (normScope) {
                     SCOPE_TEXT -> summary.type == "text"
                     SCOPE_VOICE -> summary.type == "voice"
+                    SCOPE_IMAGE_SEMANTIC -> rwLock.read {
+                        val d = docs[summary.id]
+                        d != null && !d.isLockedEffective && d.visualTokens.isNotEmpty()
+                    }
                     else -> true
                 }
             }.take(20).map {
@@ -826,7 +857,7 @@ class FtsSearchEngine {
                 SearchResult(
                     summary = it,
                     snippet = if (lockedEff || it.noteLocked) "已加锁" else it.excerpt,
-                    matchSource = "content",
+                    matchSource = if (normScope == SCOPE_IMAGE_SEMANTIC) "image_semantic" else "content",
                 )
             }
         }
@@ -929,7 +960,10 @@ class FtsSearchEngine {
         val checkBody = scope == SCOPE_ALL || scope == SCOPE_TEXT
         val checkAttachment = scope == SCOPE_ALL || scope == SCOPE_ATTACHMENT
         val checkVoice = scope == SCOPE_ALL || scope == SCOPE_VOICE
-        val checkOcr = scope == SCOPE_ALL || scope == SCOPE_OCR
+        val checkOcr = scope == SCOPE_ALL || scope == SCOPE_OCR || scope == SCOPE_IMAGE_SEMANTIC
+        val checkVisual = scope == SCOPE_ALL || scope == SCOPE_IMAGE_SEMANTIC
+
+        if (scope == SCOPE_IMAGE_SEMANTIC && doc.isLockedEffective) return null
 
         var score = 0
         var inTitle = false
@@ -938,6 +972,7 @@ class FtsSearchEngine {
         var inAttachment = false
         var inVoice = false
         var inOcr = false
+        var inVisual = false
 
         for (qt in queryTokens) {
             var matchedAnywhereInScope = false
@@ -990,6 +1025,14 @@ class FtsSearchEngine {
                     score += if (exact) WEIGHT_OCR * 2 else WEIGHT_OCR
                 }
             }
+            if (checkVisual) {
+                val (m, exact) = tokenMatchesField(qt, doc.visualTokens)
+                if (m) {
+                    matchedAnywhereInScope = true
+                    inVisual = true
+                    score += if (exact) WEIGHT_VISUAL * 2 else WEIGHT_VISUAL
+                }
+            }
 
             if (!matchedAnywhereInScope) return null
         }
@@ -1001,6 +1044,7 @@ class FtsSearchEngine {
         val attachLc = doc.attachmentText.lowercase(Locale.ROOT)
         val voiceLc = doc.voiceText.lowercase(Locale.ROOT)
         val ocrLc = doc.ocrText.lowercase(Locale.ROOT)
+        val visualLc = doc.visualText.lowercase(Locale.ROOT)
 
         for (rt in rawTerms) {
             if (checkTitle && rt in titleLc) score += WEIGHT_TITLE
@@ -1009,12 +1053,21 @@ class FtsSearchEngine {
             if (checkVoice && rt in voiceLc) score += WEIGHT_VOICE
             if (checkBody && rt in bodyLc) score += WEIGHT_BODY
             if (checkOcr && rt in ocrLc) score += WEIGHT_OCR
+            if (checkVisual && rt in visualLc) score += WEIGHT_VISUAL
         }
 
         val matchSource: String
         val snippet: String
 
         when {
+            scope == SCOPE_IMAGE_SEMANTIC -> {
+                matchSource = "image_semantic"
+                snippet = if (inVisual) {
+                    buildContextualSnippet(doc.visualText, rawTerms, queryTokens, doc.summary.excerpt)
+                } else {
+                    buildContextualSnippet(doc.ocrText, rawTerms, queryTokens, doc.summary.excerpt)
+                }
+            }
             scope == SCOPE_ATTACHMENT -> {
                 matchSource = "attachment"
                 snippet = buildContextualSnippet(doc.attachmentText, rawTerms, queryTokens, doc.summary.excerpt)
@@ -1053,6 +1106,10 @@ class FtsSearchEngine {
                         matchSource = "ocr"
                         snippet = buildContextualSnippet(doc.ocrText, rawTerms, queryTokens, doc.summary.excerpt)
                     }
+                    inVisual && !inTitle && !inTags && !inBody && !inAttachment && !inVoice && !inOcr -> {
+                        matchSource = "image_semantic"
+                        snippet = buildContextualSnippet(doc.visualText, rawTerms, queryTokens, doc.summary.excerpt)
+                    }
                     inTitle -> {
                         matchSource = "title"
                         snippet = when {
@@ -1088,6 +1145,11 @@ class FtsSearchEngine {
         for (doc in docs.values) {
             if (doc.summary.trashed) continue
             val candidateFields = when (scope) {
+                SCOPE_IMAGE_SEMANTIC -> if (doc.isLockedEffective) {
+                    emptyList()
+                } else {
+                    listOf("image_semantic" to doc.visualText, "image_semantic" to doc.ocrText)
+                }
                 SCOPE_ATTACHMENT -> listOf("attachment" to doc.attachmentText)
                 SCOPE_VOICE -> listOf("voice" to doc.voiceText)
                 SCOPE_OCR -> listOf("ocr" to doc.ocrText)
@@ -1099,6 +1161,7 @@ class FtsSearchEngine {
                     "attachment" to doc.attachmentText,
                     "voice" to doc.voiceText,
                     "ocr" to doc.ocrText,
+                    "image_semantic" to doc.visualText,
                 )
             }
             val joined = candidateFields.joinToString("\n") { it.second.lowercase(Locale.ROOT) }
@@ -1199,11 +1262,24 @@ class FtsSearchEngine {
                     if (ann.text.isNotBlank()) voiceParts.add(ann.text)
                 }
             }
+            val videos = parseTextVideoAttachments(note.content)
+            for (video in videos) {
+                for (mk in video.markers) {
+                    if (mk.text.isNotBlank()) voiceParts.add(mk.text)
+                }
+                if (video.transcript.isNotBlank()) voiceParts.add(video.transcript)
+                for (seg in video.segments) {
+                    if (seg.text.isNotBlank() && seg.text !in video.transcript) voiceParts.add(seg.text)
+                }
+            }
         }
         val voiceText = voiceParts.joinToString(" ").replace(WS_RE, " ").trim()
 
-        // 2. Attachment text (fileName, summary, PDF metadata + deep extracted document text)
+        // 2. Attachment text (fileName, summary, PDF/video metadata + deep extracted document text)
         val attachParts = ArrayList<String>()
+        for (video in parseTextVideoAttachments(note.content)) {
+            if (video.fileName.isNotBlank()) attachParts.add(video.fileName)
+        }
         val docs = parseTextDocAttachments(note.content)
         for (doc in docs) {
             if (doc.fileName.isNotBlank()) attachParts.add(doc.fileName)
@@ -1251,5 +1327,89 @@ class FtsSearchEngine {
         }
 
         return Triple(bodyText, attachmentText, voiceText)
+    }
+
+    internal fun computeRelatedSummaries(
+        targetNoteId: String,
+        excludedIds: Set<String>,
+        limit: Int,
+    ): List<NoteSummary> = rwLock.read {
+        val targetDoc = docs[targetNoteId] ?: return@read emptyList()
+        if (targetDoc.isLockedEffective || targetDoc.summary.noteLocked || targetDoc.summary.trashed) {
+            return@read emptyList()
+        }
+
+        val activeDocs = docs.values.filter { d ->
+            !d.summary.trashed && !d.isLockedEffective && !d.summary.noteLocked
+        }
+        if (activeDocs.size <= 1) return@read emptyList()
+        val nDocs = activeDocs.size.toDouble()
+
+        fun buildWeightedTf(d: IndexedNoteDoc): Map<String, Double> {
+            val weights = HashMap<String, Double>()
+            fun addField(tokens: Set<String>, w: Double) {
+                for (tok in tokens) {
+                    if (tok.length == 1 && !isCjkCodePoint(tok.codePointAt(0))) continue
+                    weights[tok] = (weights[tok] ?: 0.0) + w
+                }
+            }
+            addField(d.titleTokens, 3.0)
+            addField(d.tagsTokens, 3.5)
+            addField(d.visualTokens, 2.6)
+            addField(d.bodyTokens, 1.2)
+            addField(d.ocrTokens, 1.2)
+            addField(d.voiceTokens, 1.2)
+            addField(d.attachmentTokens, 1.0)
+            return weights
+        }
+
+        val targetTf = buildWeightedTf(targetDoc)
+        if (targetTf.isEmpty()) return@read emptyList()
+
+        // Compute IDF over corpus using invertedIndex posting sizes
+        fun idf(tok: String): Double {
+            val df = (invertedIndex[tok]?.size ?: 1).coerceAtLeast(1).toDouble()
+            return ln(1.0 + (nDocs + 1.0) / (df + 0.5))
+        }
+
+        val targetVec = HashMap<String, Double>(targetTf.size)
+        var targetNormSq = 0.0
+        for ((tok, tf) in targetTf) {
+            val v = tf * idf(tok)
+            targetVec[tok] = v
+            targetNormSq += v * v
+        }
+        val targetNorm = sqrt(targetNormSq)
+        if (targetNorm <= 1e-9) return@read emptyList()
+
+        val scored = ArrayList<Pair<Double, NoteSummary>>()
+        for (cand in activeDocs) {
+            if (cand.summary.id in excludedIds) continue
+            val candTf = buildWeightedTf(cand)
+            if (candTf.isEmpty()) continue
+            var dot = 0.0
+            var candNormSq = 0.0
+            for ((tok, tf) in candTf) {
+                val cv = tf * idf(tok)
+                candNormSq += cv * cv
+                val tv = targetVec[tok]
+                if (tv != null) {
+                    dot += tv * cv
+                }
+            }
+            if (dot <= 0.0 || candNormSq <= 1e-9) continue
+            val cosine = dot / (targetNorm * sqrt(candNormSq))
+            if (cosine >= 0.04) {
+                scored.add(cosine to cand.summary)
+            }
+        }
+
+        scored
+            .sortedWith(
+                compareByDescending<Pair<Double, NoteSummary>> { it.first }
+                    .thenByDescending { it.second.updatedAt }
+            )
+            .take(limit)
+            .map { it.second }
     }
 }
