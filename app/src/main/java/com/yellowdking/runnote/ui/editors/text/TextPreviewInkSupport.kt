@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -275,6 +276,9 @@ internal fun TextLockedPreviewSection(
     onUpdateDoc: (DocAttachmentData) -> Unit,
     onUpdateVideo: ((VideoAttachmentData) -> Unit)? = null,
     onOpenWikiLink: ((String) -> Unit)? = null,
+    onResizeImageStart: (() -> Unit)? = null,
+    onResizeImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, wrapMode: String, nextWidthPercent: Int) -> Unit)? = null,
+    onResizeUnreferencedAsset: ((assetId: String, nextWidthPercent: Int) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var inkTool by remember { mutableStateOf("browse") }
@@ -369,6 +373,8 @@ internal fun TextLockedPreviewSection(
                 onUpdateDoc = onUpdateDoc,
                 onUpdateVideo = onUpdateVideo,
                 onOpenWikiLink = onOpenWikiLink,
+                onResizeImageStart = if (inkTool == "browse") onResizeImageStart else null,
+                onResizeImageAtLine = if (inkTool == "browse") onResizeImageAtLine else null,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -384,6 +390,12 @@ internal fun TextLockedPreviewSection(
                             assetId = item.assetId,
                             vault = vault,
                             onClick = { onPreviewAssetItem(item) },
+                            onResizeStart = if (inkTool == "browse") onResizeImageStart else null,
+                            onResizeChange = if (inkTool == "browse" && onResizeUnreferencedAsset != null) {
+                                { nextPct -> onResizeUnreferencedAsset(item.assetId, nextPct) }
+                            } else {
+                                null
+                            },
                         )
                     }
                 }
@@ -418,6 +430,8 @@ internal fun MarkdownPreviewView(
     onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
     onUpdateVideo: ((VideoAttachmentData) -> Unit)? = null,
     onOpenWikiLink: ((String) -> Unit)? = null,
+    onResizeImageStart: (() -> Unit)? = null,
+    onResizeImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, wrapMode: String, nextWidthPercent: Int) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     if (markdown.isBlank()) {
@@ -705,7 +719,7 @@ internal fun MarkdownPreviewView(
 
                 if (textWithoutImages.isEmpty() && imgMatches.size == 1 && idx + 1 < lines.size) {
                     val onlyMatch = imgMatches[0]
-                    val (_, imgW, imgWrap) = parseImageAltMeta(onlyMatch.groupValues[1])
+                    val (baseAlt, imgW, imgWrap) = parseImageAltMeta(onlyMatch.groupValues[1])
                     val onlyAid = onlyMatch.groupValues[2]
                     val nextRaw = lines[idx + 1].trim()
                     if (
@@ -717,25 +731,51 @@ internal fun MarkdownPreviewView(
                         !PREVIEW_INLINE_IMAGE_REGEX.containsMatchIn(nextRaw) &&
                         !(idx + 2 < lines.size && isGfmTableSeparator(lines[idx + 2]))
                     ) {
-                        val imgFrac = (imgW.coerceIn(20, 65)) / 100f
+                        var wrapPinching by remember(onlyAid, lineIdx) { mutableStateOf(false) }
+                        var liveWrapPct by remember(onlyAid, lineIdx) { mutableFloatStateOf(imgW.coerceIn(20, 65).toFloat()) }
+                        LaunchedEffect(imgW, wrapPinching) {
+                            if (!wrapPinching) {
+                                liveWrapPct = imgW.coerceIn(20, 65).toFloat()
+                            }
+                        }
+                        val imgWeight = (liveWrapPct.coerceIn(20f, 65f)) / 100f
+                        val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
+                        val resizeCb: ((Int) -> Unit)? = if (!readOnly && onResizeImageAtLine != null) {
+                            { nextPct ->
+                                onResizeImageAtLine(lineIdx, onlyMatch.range, baseAlt, onlyAid, imgWrap, nextPct)
+                            }
+                        } else {
+                            null
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.Top,
                         ) {
                             if (imgWrap == "left") {
-                                InlineAssetImageBlock(
-                                    assetId = onlyAid,
-                                    vault = vault,
-                                    onClick = { onPreviewAsset(onlyAid) },
-                                    widthFraction = imgFrac,
-                                )
+                                Box(modifier = Modifier.weight(imgWeight)) {
+                                    InlineAssetImageBlock(
+                                        assetId = onlyAid,
+                                        vault = vault,
+                                        onClick = { onPreviewAsset(onlyAid) },
+                                        widthFraction = 1f,
+                                        wrapMode = imgWrap,
+                                        fillContainerWidth = true,
+                                        initialWidthPercent = imgW,
+                                        onResizeStart = if (!readOnly) onResizeImageStart else null,
+                                        onLivePctChange = { pct, active ->
+                                            wrapPinching = active
+                                            liveWrapPct = pct.coerceIn(20f, 65f)
+                                        },
+                                        onResizeChange = resizeCb,
+                                    )
+                                }
                                 WikiLinkAnnotatedText(
                                     text = parseInlineMarkdown(nextRaw, colors.accent, colors.bgInset, highlightBg),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colors.textPrimary,
                                     onOpenWikiLink = onOpenWikiLink,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(txtWeight),
                                 )
                             } else {
                                 WikiLinkAnnotatedText(
@@ -743,14 +783,25 @@ internal fun MarkdownPreviewView(
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colors.textPrimary,
                                     onOpenWikiLink = onOpenWikiLink,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(txtWeight),
                                 )
-                                InlineAssetImageBlock(
-                                    assetId = onlyAid,
-                                    vault = vault,
-                                    onClick = { onPreviewAsset(onlyAid) },
-                                    widthFraction = imgFrac,
-                                )
+                                Box(modifier = Modifier.weight(imgWeight)) {
+                                    InlineAssetImageBlock(
+                                        assetId = onlyAid,
+                                        vault = vault,
+                                        onClick = { onPreviewAsset(onlyAid) },
+                                        widthFraction = 1f,
+                                        wrapMode = imgWrap,
+                                        fillContainerWidth = true,
+                                        initialWidthPercent = imgW,
+                                        onResizeStart = if (!readOnly) onResizeImageStart else null,
+                                        onLivePctChange = { pct, active ->
+                                            wrapPinching = active
+                                            liveWrapPct = pct.coerceIn(20f, 65f)
+                                        },
+                                        onResizeChange = resizeCb,
+                                    )
+                                }
                             }
                         }
                         idx += 2
@@ -759,7 +810,7 @@ internal fun MarkdownPreviewView(
                 }
 
                 for (match in imgMatches) {
-                    val (_, imgW, _) = parseImageAltMeta(match.groupValues[1])
+                    val (baseAlt, imgW, imgWrap) = parseImageAltMeta(match.groupValues[1])
                     val assetId = match.groupValues[2]
                     if (assetId.isNotBlank()) {
                         InlineAssetImageBlock(
@@ -767,6 +818,15 @@ internal fun MarkdownPreviewView(
                             vault = vault,
                             onClick = { onPreviewAsset(assetId) },
                             widthFraction = (imgW.coerceIn(20, 100)) / 100f,
+                            wrapMode = "none",
+                            onResizeStart = if (!readOnly) onResizeImageStart else null,
+                            onResizeChange = if (!readOnly && onResizeImageAtLine != null) {
+                                { nextPct ->
+                                    onResizeImageAtLine(lineIdx, match.range, baseAlt, assetId, imgWrap, nextPct)
+                                }
+                            } else {
+                                null
+                            },
                         )
                     }
                 }

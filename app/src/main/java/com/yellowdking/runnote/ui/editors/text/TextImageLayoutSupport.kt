@@ -10,11 +10,15 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -54,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,15 +76,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -99,7 +101,7 @@ import com.yellowdking.runnote.data.VideoAttachmentData
 import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceSegment
-import com.yellowdking.runnote.data.computeLinearImageResizePercent
+import com.yellowdking.runnote.data.computePinchLinearImageResizeFloat
 import com.yellowdking.runnote.data.encodeDocAttachmentJson
 import com.yellowdking.runnote.data.encodeVideoAttachmentJson
 import com.yellowdking.runnote.data.encodeVoiceNoteContent
@@ -117,6 +119,7 @@ import java.io.File
 import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -205,42 +208,177 @@ internal fun rememberVaultAssetState(
     return state
 }
 
+private fun Modifier.twoFingerLinearPinchResize(
+    enabled: Boolean,
+    key1: Any,
+    wrapMode: String,
+    getCurrentPctFloat: () -> Float,
+    onPinchStart: () -> Unit,
+    onPinchUpdate: (Float) -> Unit,
+    onPinchEnd: (Float) -> Unit,
+): Modifier {
+    if (!enabled) return this
+    return this.pointerInput(key1, wrapMode) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            var pinchActive = false
+            var initialSpan = 0f
+            var pinchStartPct = 100f
+            val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
+
+            while (true) {
+                val event = awaitPointerEvent()
+                val pressed = event.changes.filter { it.pressed }
+                if (pressed.isEmpty()) {
+                    break
+                }
+                if (pressed.size >= 2) {
+                    val p0 = pressed[0].position
+                    val p1 = pressed[1].position
+                    val span = (p0 - p1).getDistance()
+                    if (!pinchActive) {
+                        if (span >= 12f) {
+                            pinchActive = true
+                            initialSpan = span
+                            pinchStartPct = getCurrentPctFloat().coerceIn(20f, maxPct)
+                            onPinchStart()
+                        }
+                    } else if (initialSpan >= 12f && span > 0f) {
+                        val nextFloat = computePinchLinearImageResizeFloat(
+                            startPct = pinchStartPct,
+                            cumulativeScale = span / initialSpan,
+                            wrapMode = wrapMode,
+                        )
+                        onPinchUpdate(nextFloat)
+                    }
+                    event.changes.forEach { it.consume() }
+                } else if (pinchActive) {
+                    event.changes.forEach { it.consume() }
+                }
+            }
+
+            if (pinchActive) {
+                onPinchEnd(getCurrentPctFloat().coerceIn(20f, maxPct))
+            }
+        }
+    }
+}
+
 @Composable
 internal fun InlineAssetImageBlock(
     assetId: String,
     vault: VaultManager,
     onClick: () -> Unit,
     widthFraction: Float = 1f,
+    wrapMode: String = "none",
+    fillContainerWidth: Boolean = false,
+    initialWidthPercent: Int = (widthFraction * 100f).roundToInt(),
+    onResizeStart: (() -> Unit)? = null,
+    onLivePctChange: ((Float, Boolean) -> Unit)? = null,
+    onResizeChange: ((Int) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
+    val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
+    val targetPctFloat = if (fillContainerWidth) {
+        initialWidthPercent.toFloat().coerceIn(20f, maxPct)
+    } else {
+        (widthFraction * 100f).coerceIn(20f, maxPct)
+    }
+
+    var pinchingResize by remember(assetId) { mutableStateOf(false) }
+    var livePctFloat by remember(assetId) { mutableFloatStateOf(targetPctFloat) }
+    var lastPinchEndUptimeMs by remember(assetId) { mutableLongStateOf(0L) }
+    val latestOnResize by rememberUpdatedState(onResizeChange)
+    val latestOnResizeStart by rememberUpdatedState(onResizeStart)
+    val latestOnLivePct by rememberUpdatedState(onLivePctChange)
+    val latestLivePct by rememberUpdatedState(livePctFloat)
+
+    LaunchedEffect(targetPctFloat, pinchingResize) {
+        if (!pinchingResize) {
+            livePctFloat = targetPctFloat
+        }
+    }
+
+    val effFraction = if (fillContainerWidth) 1f else (livePctFloat.coerceIn(20f, 100f) / 100f)
 
     Surface(
         shape = RoundedCornerShape(RunNoteRadii.card),
         color = colors.bgInset,
-        border = BorderStroke(1.dp, colors.borderSubtle),
+        border = BorderStroke(
+            if (pinchingResize) 1.5.dp else 1.dp,
+            if (pinchingResize) colors.accent else colors.borderSubtle,
+        ),
         modifier = Modifier
-            .fillMaxWidth(widthFraction.coerceIn(0.20f, 1f))
-            .heightIn(min = 72.dp, max = 680.dp)
+            .fillMaxWidth(effFraction)
+            .heightIn(min = 56.dp)
             .clip(RoundedCornerShape(RunNoteRadii.card))
-            .clickable(onClick = onClick),
+            .clickable {
+                if (!pinchingResize && SystemClock.uptimeMillis() - lastPinchEndUptimeMs > 250L) {
+                    onClick()
+                }
+            }
+            .twoFingerLinearPinchResize(
+                enabled = onResizeChange != null,
+                key1 = assetId,
+                wrapMode = wrapMode,
+                getCurrentPctFloat = { latestLivePct },
+                onPinchStart = {
+                    pinchingResize = true
+                    latestOnResizeStart?.invoke()
+                    latestOnLivePct?.invoke(latestLivePct, true)
+                },
+                onPinchUpdate = { nextFloat ->
+                    livePctFloat = nextFloat
+                    latestOnLivePct?.invoke(nextFloat, true)
+                },
+                onPinchEnd = { finalFloat ->
+                    pinchingResize = false
+                    lastPinchEndUptimeMs = SystemClock.uptimeMillis()
+                    livePctFloat = finalFloat
+                    latestOnLivePct?.invoke(finalFloat, false)
+                    latestOnResize?.invoke(finalFloat.roundToInt())
+                },
+            ),
     ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(110.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp),
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(110.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                }
+            }
+
+            if (pinchingResize) {
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgSurface.copy(alpha = 0.92f),
+                    modifier = Modifier.align(Alignment.Center),
+                ) {
+                    Text(
+                        text = "${livePctFloat.roundToInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
     }
@@ -261,6 +399,8 @@ internal fun EditorInlineImageCard(
     onRecognizeTable: (() -> Unit)? = null,
     onRectify: () -> Unit,
     onRemove: () -> Unit,
+    onResizeStart: (() -> Unit)? = null,
+    onLivePctChange: ((Float, Boolean) -> Unit)? = null,
     onResizeChange: ((Int) -> Unit)? = null,
     onWrapChange: ((String) -> Unit)? = null,
     onMoveUp: (() -> Unit)? = null,
@@ -269,16 +409,28 @@ internal fun EditorInlineImageCard(
     val colors = RunNoteTheme.colors
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
-    var cardWidthPx by remember { mutableFloatStateOf(0f) }
-    var handleWinX by remember { mutableFloatStateOf(0f) }
-    var draggingResize by remember { mutableStateOf(false) }
-    var dragStartPointerWinX by remember { mutableFloatStateOf(0f) }
-    var dragStartFullWidthPx by remember { mutableFloatStateOf(960f) }
-    var dragStartPct by remember { mutableStateOf(widthPercent) }
+    val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
+    val clampedTarget = widthPercent.toFloat().coerceIn(20f, maxPct)
+
+    var pinchingResize by remember(assetId) { mutableStateOf(false) }
+    var livePctFloat by remember(assetId) { mutableFloatStateOf(clampedTarget) }
+    var lastPinchEndUptimeMs by remember(assetId) { mutableLongStateOf(0L) }
+    var lastDispatchedPct by remember(assetId) { mutableStateOf(widthPercent) }
+
     val latestWidthPct by rememberUpdatedState(widthPercent)
     val latestOnResize by rememberUpdatedState(onResizeChange)
+    val latestOnResizeStart by rememberUpdatedState(onResizeStart)
+    val latestOnLivePct by rememberUpdatedState(onLivePctChange)
+    val latestLivePct by rememberUpdatedState(livePctFloat)
 
-    val effFraction = if (fillContainerWidth) 1f else (widthPercent.coerceIn(20, 100) / 100f)
+    LaunchedEffect(clampedTarget, pinchingResize) {
+        if (!pinchingResize) {
+            livePctFloat = clampedTarget
+            lastDispatchedPct = clampedTarget.roundToInt()
+        }
+    }
+
+    val effFraction = if (fillContainerWidth) 1f else (livePctFloat.coerceIn(20f, 100f) / 100f)
 
     Column(
         modifier = Modifier.fillMaxWidth(effFraction),
@@ -287,23 +439,59 @@ internal fun EditorInlineImageCard(
         Surface(
             shape = RoundedCornerShape(RunNoteRadii.card),
             color = colors.bgInset,
-            border = BorderStroke(if (draggingResize) 1.5.dp else 1.dp, if (draggingResize) colors.accent else colors.borderSubtle),
+            border = BorderStroke(
+                if (pinchingResize) 1.5.dp else 1.dp,
+                if (pinchingResize) colors.accent else colors.borderSubtle,
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .onSizeChanged { cardWidthPx = it.width.toFloat() }
                 .clip(RoundedCornerShape(RunNoteRadii.card))
-                .clickable(onClick = onPreview),
+                .clickable {
+                    if (!pinchingResize && SystemClock.uptimeMillis() - lastPinchEndUptimeMs > 250L) {
+                        onPreview()
+                    }
+                }
+                .twoFingerLinearPinchResize(
+                    enabled = onResizeChange != null,
+                    key1 = assetId,
+                    wrapMode = wrapMode,
+                    getCurrentPctFloat = { latestLivePct },
+                    onPinchStart = {
+                        pinchingResize = true
+                        lastDispatchedPct = latestWidthPct
+                        latestOnResizeStart?.invoke()
+                        latestOnLivePct?.invoke(latestLivePct, true)
+                    },
+                    onPinchUpdate = { nextFloat ->
+                        livePctFloat = nextFloat
+                        latestOnLivePct?.invoke(nextFloat, true)
+                        val nextInt = nextFloat.roundToInt()
+                        if (nextInt != lastDispatchedPct) {
+                            lastDispatchedPct = nextInt
+                            latestOnResize?.invoke(nextInt)
+                        }
+                    },
+                    onPinchEnd = { finalFloat ->
+                        pinchingResize = false
+                        lastPinchEndUptimeMs = SystemClock.uptimeMillis()
+                        livePctFloat = finalFloat
+                        latestOnLivePct?.invoke(finalFloat, false)
+                        val finalInt = finalFloat.roundToInt()
+                        lastDispatchedPct = finalInt
+                        latestOnResize?.invoke(finalInt)
+                    },
+                ),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 72.dp, max = 680.dp),
+                    .heightIn(min = 56.dp),
             ) {
                 if (bitmap != null) {
                     Image(
                         bitmap = bitmap,
                         contentDescription = null,
-                        contentScale = ContentScale.Fit,
+                        contentScale = ContentScale.FillWidth,
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.Center),
@@ -336,66 +524,19 @@ internal fun EditorInlineImageCard(
                     )
                 }
 
-                if (draggingResize) {
+                if (pinchingResize) {
                     Surface(
                         shape = RoundedCornerShape(RunNoteRadii.pill),
                         color = colors.bgSurface.copy(alpha = 0.92f),
                         modifier = Modifier.align(Alignment.Center),
                     ) {
                         Text(
-                            text = "${widthPercent}%",
+                            text = "${livePctFloat.roundToInt()}%",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.accent,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
-                    }
-                }
-
-                if (onResizeChange != null) {
-                    val handleAlign = if (wrapMode == "right") Alignment.BottomStart else Alignment.BottomEnd
-                    Box(
-                        modifier = Modifier
-                            .align(handleAlign)
-                            .padding(6.dp)
-                            .size(26.dp)
-                            .onGloballyPositioned { coords ->
-                                handleWinX = coords.positionInWindow().x
-                            }
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(colors.accent.copy(alpha = 0.9f))
-                            .pointerInput(wrapMode) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { startOffset ->
-                                        val isWrapped = wrapMode == "left" || wrapMode == "right"
-                                        val effectiveStart = latestWidthPct.coerceIn(20, if (isWrapped) 65 else 100)
-                                        draggingResize = true
-                                        dragStartPct = effectiveStart
-                                        dragStartPointerWinX = handleWinX + startOffset.x
-                                        dragStartFullWidthPx = if (cardWidthPx > 40f) {
-                                            (cardWidthPx / (effectiveStart / 100f)).coerceAtLeast(280f)
-                                        } else {
-                                            960f
-                                        }
-                                    },
-                                    onDragEnd = { draggingResize = false },
-                                    onDragCancel = { draggingResize = false },
-                                    onHorizontalDrag = { change, _ ->
-                                        change.consume()
-                                        val totalDeltaWinX = (handleWinX + change.position.x) - dragStartPointerWinX
-                                        val nextPct = computeLinearImageResizePercent(
-                                            startPct = dragStartPct,
-                                            totalDeltaWinPx = totalDeltaWinX,
-                                            frozenFullWidthPx = dragStartFullWidthPx,
-                                            wrapMode = wrapMode,
-                                        )
-                                        latestOnResize?.invoke(nextPct)
-                                    },
-                                )
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("↔", color = colors.onAccent, fontSize = TextUnit.Unspecified, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -516,6 +657,7 @@ internal fun WrappedImageAndTextSegmentRow(
     onRecognizeTable: (() -> Unit)? = null,
     onRectify: () -> Unit,
     onRemove: () -> Unit,
+    onResizeStart: (() -> Unit)? = null,
     onResizeChange: (Int) -> Unit,
     onWrapChange: (String) -> Unit,
     onMoveUp: () -> Unit,
@@ -524,7 +666,14 @@ internal fun WrappedImageAndTextSegmentRow(
     onTextFocused: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
-    val imgWeight = (imgSeg.widthPercent.coerceIn(20, 65)) / 100f
+    var livePinching by remember(imgSeg.uid) { mutableStateOf(false) }
+    var livePct by remember(imgSeg.uid) { mutableFloatStateOf(imgSeg.widthPercent.coerceIn(20, 65).toFloat()) }
+    LaunchedEffect(imgSeg.widthPercent, livePinching) {
+        if (!livePinching) {
+            livePct = imgSeg.widthPercent.coerceIn(20, 65).toFloat()
+        }
+    }
+    val imgWeight = (livePct.coerceIn(20f, 65f)) / 100f
     val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
 
     @Composable
@@ -544,6 +693,11 @@ internal fun WrappedImageAndTextSegmentRow(
                 onRecognizeTable = onRecognizeTable,
                 onRectify = onRectify,
                 onRemove = onRemove,
+                onResizeStart = onResizeStart,
+                onLivePctChange = { pct, active ->
+                    livePinching = active
+                    livePct = pct.coerceIn(20f, 65f)
+                },
                 onResizeChange = onResizeChange,
                 onWrapChange = onWrapChange,
                 onMoveUp = onMoveUp,
@@ -664,22 +818,65 @@ private fun FullscreenImagePreviewBody(
     var offset by remember(item.assetId) { mutableStateOf(Offset.Zero) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
+    fun clampOffsetForScale(rawOffset: Offset, targetScale: Float): Offset {
+        if (targetScale <= 1f || stageSize.width <= 0 || stageSize.height <= 0) {
+            return Offset.Zero
+        }
+        val maxX = stageSize.width * (targetScale - 1f) * 0.5f
+        val maxY = stageSize.height * (targetScale - 1f) * 0.5f
+        return Offset(
+            x = rawOffset.x.coerceIn(-maxX, maxX),
+            y = rawOffset.y.coerceIn(-maxY, maxY),
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .onSizeChanged { stageSize = it }
             .pointerInput(item.assetId) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                detectTapGestures(
+                    onDoubleTap = { tapPos ->
+                        val startScale = scale
+                        val startOffset = offset
+                        val targetScale = if (startScale > 1.08f) 1f else 2.4f
+                        val targetOffset = if (targetScale <= 1f || stageSize.width <= 0 || stageSize.height <= 0) {
+                            Offset.Zero
+                        } else {
+                            val cx = stageSize.width * 0.5f
+                            val cy = stageSize.height * 0.5f
+                            val focusShift = Offset(
+                                x = (cx - tapPos.x) * (targetScale - 1f),
+                                y = (cy - tapPos.y) * (targetScale - 1f),
+                            )
+                            clampOffsetForScale(focusShift, targetScale)
+                        }
+                        scope.launch {
+                            val anim = Animatable(0f)
+                            anim.animateTo(1f, animationSpec = tween(durationMillis = 190)) {
+                                val t = value
+                                scale = startScale + (targetScale - startScale) * t
+                                offset = Offset(
+                                    x = startOffset.x + (targetOffset.x - startOffset.x) * t,
+                                    y = startOffset.y + (targetOffset.y - startOffset.y) * t,
+                                )
+                            }
+                        }
+                    },
+                )
+            }
+            .pointerInput(item.assetId) {
+                detectTransformGestures { centroid, pan, zoom, _ ->
+                    val prevScale = scale
+                    val nextScale = (prevScale * zoom).coerceIn(1f, 4f)
+                    val actualZoom = if (prevScale > 0f) (nextScale / prevScale) else 1f
                     scale = nextScale
                     if (nextScale > 1f && stageSize.width > 0 && stageSize.height > 0) {
-                        val maxX = stageSize.width * (nextScale - 1f) * 0.5f
-                        val maxY = stageSize.height * (nextScale - 1f) * 0.5f
-                        offset = Offset(
-                            x = (offset.x + pan.x).coerceIn(-maxX, maxX),
-                            y = (offset.y + pan.y).coerceIn(-maxY, maxY),
-                        )
+                        val center = Offset(stageSize.width * 0.5f, stageSize.height * 0.5f)
+                        val relCentroid = centroid - center - offset
+                        val zoomedOffset = offset + pan - relCentroid * (actualZoom - 1f)
+                        offset = clampOffsetForScale(zoomedOffset, nextScale)
                     } else {
                         offset = Offset.Zero
                     }
