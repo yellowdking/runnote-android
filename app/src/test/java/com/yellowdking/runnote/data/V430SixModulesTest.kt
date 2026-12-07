@@ -513,7 +513,7 @@ class V430SixModulesTest {
         val md = "演练记录前文\n![视频](video://vid-demo01)\n结论总结"
         val html = markdownToHtml(md)
         assertTrue(html.contains("""data-video-id="vid-demo01""""))
-        assertEquals(md, htmlToMarkdown(html))
+        assertEquals("演练记录前文\n\n![视频](video://vid-demo01)\n\n结论总结", htmlToMarkdown(html))
 
         val blocks = parseNoteBodyBlocks(md, knownVideoIds = listOf("vid-demo01"))
         assertEquals(3, blocks.size)

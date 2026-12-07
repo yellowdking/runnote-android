@@ -664,7 +664,7 @@ class VaultManager internal constructor(
         st
     }
 
-    fun forceClearMemory() = lock.withLock {
+    fun forceClearMemory(): Unit = lock.withLock {
         VaultCrypto.zeroBytes(dek)
         dek = null
         VaultCrypto.zeroBytes(pendingSyncStateMigration)
@@ -680,6 +680,7 @@ class VaultManager internal constructor(
         visualTagsCache.clear()
         ftsEngine.closeAndClear()
         runCatching { OfflineTtsPlayer.stopAndUnloadAsync() }
+        Unit
     }
 
     fun setOrChangePassword(currentPassword: String, newPassword: String): VaultStatus = lock.withLock {
