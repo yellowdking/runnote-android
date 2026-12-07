@@ -132,6 +132,8 @@ private fun DocKindBadge(kind: String) {
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             color = fg,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -570,15 +572,16 @@ internal fun DocPreviewAndEditDialog(
                                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
-                                    Text("保存", color = colors.onAccent)
+                                    Text("保存", color = colors.onAccent, maxLines = 1, softWrap = false)
                                 }
                                 TextButton(
                                     onClick = {
                                         parsed?.let { syncDraftFromParsed(it) }
                                         isEditing = false
                                     },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 ) {
-                                    Text("取消", color = colors.textSecondary)
+                                    Text("取消", color = colors.textSecondary, maxLines = 1, softWrap = false)
                                 }
                             } else {
                                 if (parsed?.editable == true && !readOnly) {
@@ -587,8 +590,15 @@ internal fun DocPreviewAndEditDialog(
                                             parsed?.let { syncDraftFromParsed(it) }
                                             isEditing = true
                                         },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                     ) {
-                                        Text("编辑", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            text = "编辑",
+                                            color = colors.accent,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
                                     }
                                 }
                                 TextButton(
@@ -604,11 +614,15 @@ internal fun DocPreviewAndEditDialog(
                                             }
                                         }
                                     },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 ) {
-                                    Text("打开", color = colors.textSecondary)
+                                    Text("打开", color = colors.textSecondary, maxLines = 1, softWrap = false)
                                 }
-                                TextButton(onClick = onDismiss) {
-                                    Text("关闭", color = colors.textSecondary)
+                                TextButton(
+                                    onClick = onDismiss,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text("关闭", color = colors.textSecondary, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
