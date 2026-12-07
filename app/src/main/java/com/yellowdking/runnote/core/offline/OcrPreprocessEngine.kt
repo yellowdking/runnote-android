@@ -500,8 +500,9 @@ object OcrPreprocessEngine {
         }
 
         // Pass 2: Contrast stretch LUT mapping [lo, hi] -> [12, 252]
-        val lo = percentileFromHistogram(postHist, max(1, postCount), 0.02f)
-        val hi = max(lo + 20f, percentileFromHistogram(postHist, max(1, postCount), 0.96f))
+        // Cap lo <= 110f so sparse pages (< 2% ink pixels) never treat bright paper background as the black point!
+        val lo = min(110f, percentileFromHistogram(postHist, max(1, postCount), 0.006f))
+        val hi = max(228f, max(lo + 30f, percentileFromHistogram(postHist, max(1, postCount), 0.92f)))
         val lut = IntArray(256)
         val invSpan = 240f / (hi - lo)
         for (v in 0..255) {
@@ -1470,6 +1471,7 @@ object OcrPreprocessEngine {
         var yBottom: Float,
         var sumTop: Float,
         var sumBottom: Float,
+        var mainCount: Int,
         val members: MutableList<Pair<OcrLineItem, Float>>,
     )
 
@@ -1492,22 +1494,44 @@ object OcrPreprocessEngine {
             for ((idx, grp) in groups.withIndex()) {
                 val gHeight = max(1e-6f, grp.yBottom - grp.yTop)
                 val minH = min(gHeight, span.height)
-                if (minH <= 0f || max(gHeight, span.height) > 3.0f * minH) continue
-                val overlap = max(0f, min(grp.yBottom, span.yBottom) - max(grp.yTop, span.yTop))
+                if (minH <= 0f) continue
+
+                val normalScale = max(gHeight, span.height) <= 3.0f * minH
+                val inlineSmallPunct = span.height >= 0.18f * gHeight && span.height <= gHeight
+                val inlineGroupWasPunct = gHeight >= 0.18f * span.height && gHeight < span.height / 3.0f
+
+                if (!normalScale && !inlineSmallPunct && !inlineGroupWasPunct) continue
+
+                val padBand = if (span.height < 0.65f * gHeight || inlineGroupWasPunct) 0.12f * max(gHeight, span.height) else 0f
+                val bandTop = grp.yTop - padBand
+                val bandBot = grp.yBottom + padBand
+                val overlap = max(0f, min(bandBot, span.yBottom) - max(bandTop, span.yTop))
                 val ratio = overlap / minH
-                if (ratio > 0.5f && ratio > bestRatio) {
+                val minRequired = if (normalScale && padBand == 0f) 0.50f else 0.55f
+                if (ratio >= minRequired && ratio > bestRatio) {
                     bestRatio = ratio
                     bestIdx = idx
                 }
             }
             if (bestIdx >= 0) {
                 val grp = groups[bestIdx]
+                val gHeight = max(1e-6f, grp.yBottom - grp.yTop)
                 grp.members.add(item to span.xLeft)
-                grp.sumTop += span.yTop
-                grp.sumBottom += span.yBottom
-                val n = grp.members.size.toFloat()
-                grp.yTop = grp.sumTop / n
-                grp.yBottom = grp.sumBottom / n
+                if (span.height > 1.8f * gHeight && grp.mainCount == 1 && grp.members.size == 2) {
+                    // First box was a leading small punctuation mark; adopt main text line's vertical band
+                    grp.sumTop = span.yTop
+                    grp.sumBottom = span.yBottom
+                    grp.mainCount = 1
+                    grp.yTop = span.yTop
+                    grp.yBottom = span.yBottom
+                } else if (span.height >= 0.55f * gHeight) {
+                    grp.sumTop += span.yTop
+                    grp.sumBottom += span.yBottom
+                    grp.mainCount += 1
+                    val n = grp.mainCount.toFloat()
+                    grp.yTop = grp.sumTop / n
+                    grp.yBottom = grp.sumBottom / n
+                }
             } else {
                 groups.add(
                     VisualGroup(
@@ -1515,6 +1539,7 @@ object OcrPreprocessEngine {
                         yBottom = span.yBottom,
                         sumTop = span.yTop,
                         sumBottom = span.yBottom,
+                        mainCount = 1,
                         members = mutableListOf(item to span.xLeft),
                     )
                 )
@@ -1528,10 +1553,27 @@ object OcrPreprocessEngine {
         }
     }
 
+    private fun buildVisualRow(row: List<OcrLineItem>, theta: Float): OcrVisualRow {
+        val spans = row.map { projectedSpan(it, theta) }
+        val heights = spans.map { it.height }.sorted()
+        val medRowH = max(1f, heights[heights.size / 2])
+        val rowTxt = joinRowSegments(row, skewTheta = theta)
+        return OcrVisualRow(
+            text = rowTxt,
+            left = spans.minOf { it.xLeft },
+            right = spans.maxOf { it.xRight },
+            top = spans.minOf { it.yTop },
+            bottom = spans.maxOf { it.yBottom },
+            height = medRowH,
+            segmentCount = row.size,
+            hasWideGap = rowTxt.contains("  "),
+        )
+    }
+
     /**
      * Orders detected lines using Recursive XY-Cut for multi-column prose blocks
      * (Column 1 top-to-bottom, then Column 2 top-to-bottom) while keeping ruled/tabular
-     * blocks intact, and produces CJK-aware joined text.
+     * blocks intact, and produces smart-reflowed, context-proofread text via [OcrSmartFormatter].
      */
     fun sortLinesReadingOrder(
         lines: List<OcrLineItem>,
@@ -1540,11 +1582,13 @@ object OcrPreprocessEngine {
     ): Pair<List<OcrLineItem>, String> {
         if (lines.isEmpty()) return emptyList<OcrLineItem>() to ""
         val theta = estimateSkewTheta(lines)
-        if (!enableXyCut || lines.size < 4) {
+        if (!enableXyCut) {
             val grouped = groupVisualLines(lines, skewTheta = theta)
-            val ordered = grouped.flatten()
+            val ordered = grouped.flatten().map { ln ->
+                ln.copy(text = OcrSmartFormatter.proofreadSingleLineBox(ln.text))
+            }
             val joined = grouped.joinToString("\n") { joinRowSegments(it, skewTheta = theta) }
-            return ordered to joined
+            return ordered to OcrSmartFormatter.proofreadText(joined)
         }
 
         val spans = lines.associateWith { projectedSpan(it, theta) }
@@ -1552,16 +1596,42 @@ object OcrPreprocessEngine {
         val medH = max(8f, heights[heights.size / 2])
 
         val orderedBlocks = ArrayList<List<OcrLineItem>>()
-        xyCutRecursive(lines, spans, medH, gridRules, depth = 0, outBlocks = orderedBlocks)
+        if (lines.size < 4) {
+            orderedBlocks.add(lines)
+        } else {
+            xyCutRecursive(lines, spans, medH, gridRules, depth = 0, outBlocks = orderedBlocks)
+        }
 
         val allOrdered = ArrayList<OcrLineItem>(lines.size)
         val blockTexts = ArrayList<String>(orderedBlocks.size)
         for (blk in orderedBlocks) {
             val grouped = groupVisualLines(blk, skewTheta = theta)
+            val visualRows = ArrayList<OcrVisualRow>(grouped.size)
             for (row in grouped) {
-                allOrdered.addAll(row)
-                val rowTxt = joinRowSegments(row, skewTheta = theta)
-                if (rowTxt.isNotEmpty()) blockTexts.add(rowTxt)
+                for (ln in row) {
+                    allOrdered.add(ln.copy(text = OcrSmartFormatter.proofreadSingleLineBox(ln.text)))
+                }
+                val vr = buildVisualRow(row, theta)
+                if (vr.text.isNotBlank()) {
+                    visualRows.add(vr)
+                }
+            }
+            if (visualRows.isEmpty()) continue
+
+            val bandTop = blk.minOf { it.top }
+            val bandBot = blk.maxOf { it.bottom }
+            val bandLeft = blk.minOf { it.left }
+            val bandRight = blk.maxOf { it.right }
+            val inRuledGrid = gridRules.horizontalYs.count { it in (bandTop - 16)..(bandBot + 16) } >= 2 &&
+                gridRules.verticalXs.count { it in (bandLeft - 16)..(bandRight + 16) } >= 2
+
+            val blkText = if (inRuledGrid) {
+                OcrSmartFormatter.proofreadText(visualRows.joinToString("\n") { it.text })
+            } else {
+                OcrSmartFormatter.reflowVisualRows(visualRows, proofread = true)
+            }
+            if (blkText.isNotBlank()) {
+                blockTexts.add(blkText)
             }
         }
         return allOrdered to blockTexts.joinToString("\n")
