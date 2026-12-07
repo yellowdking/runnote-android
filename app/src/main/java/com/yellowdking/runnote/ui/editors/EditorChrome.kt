@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.MoreVert
@@ -454,9 +455,37 @@ fun EditorTopBar(
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 NoteTypeBadge(note.type)
+                if (!note.trashed && hasNoteLock) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.accentSoft,
+                        modifier = if (effOnLockActionClick != null) {
+                            Modifier
+                                .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                .clickable {
+                                    effOnFlushPending?.invoke()
+                                    effOnLockActionClick()
+                                }
+                        } else {
+                            Modifier
+                        },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Lock,
+                                contentDescription = "已加锁",
+                                tint = colors.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
                 if (note.trashed) {
                     Surface(
                         shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -466,6 +495,8 @@ fun EditorTopBar(
                             text = "废纸篓",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.danger,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
@@ -475,6 +506,7 @@ fun EditorTopBar(
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textMuted,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -483,7 +515,10 @@ fun EditorTopBar(
         actions = {
             if (note.trashed) {
                 if (effOnRestoreFromTrash != null) {
-                    IconButton(onClick = effOnRestoreFromTrash) {
+                    IconButton(
+                        onClick = effOnRestoreFromTrash,
+                        modifier = Modifier.size(38.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.RestoreFromTrash,
                             contentDescription = "恢复笔记",
@@ -492,7 +527,10 @@ fun EditorTopBar(
                     }
                 }
                 if (effOnPermanentDelete != null) {
-                    IconButton(onClick = { showPermanentDeleteConfirm = true }) {
+                    IconButton(
+                        onClick = { showPermanentDeleteConfirm = true },
+                        modifier = Modifier.size(38.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
                             contentDescription = "彻底删除",
@@ -502,22 +540,11 @@ fun EditorTopBar(
                 }
             } else {
                 extraActions?.invoke(this)
-                if (effOnLockActionClick != null && (extraActions == null || hasNoteLock)) {
-                    IconButton(
-                        onClick = {
-                            effOnFlushPending?.invoke()
-                            effOnLockActionClick()
-                        },
-                    ) {
-                        Icon(
-                            imageVector = if (hasNoteLock) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                            contentDescription = if (hasNoteLock) "已加锁" else "加锁",
-                            tint = if (hasNoteLock) colors.accent else colors.textMuted,
-                        )
-                    }
-                }
                 if (extraActions == null) {
-                    IconButton(onClick = { triggerReadAloud() }) {
+                    IconButton(
+                        onClick = { triggerReadAloud() },
+                        modifier = Modifier.size(38.dp),
+                    ) {
                         val isSpeakingThis = ttsState.active && ttsState.noteId == note.id
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
@@ -526,36 +553,12 @@ fun EditorTopBar(
                         )
                     }
                 }
-                if (effVault != null) {
-                    IconButton(onClick = {
-                        effOnFlushPending?.invoke()
-                        topBarScope.launch {
-                            effAwaitPendingSave?.invoke()
-                            val fresh = withContext(Dispatchers.IO) {
-                                runCatching { effVault.getNote(note.id) }.getOrNull()
-                            } ?: note
-                            presentingNote = fresh
-                        }
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Slideshow,
-                            contentDescription = "预览",
-                            tint = colors.textPrimary,
-                        )
-                    }
-                }
-                IconButton(onClick = {
-                    onUpdateNoteMeta(note.copy(pinned = !note.pinned))
-                }) {
-                    Icon(
-                        imageVector = Icons.Rounded.PushPin,
-                        contentDescription = "置顶",
-                        tint = if (note.pinned) colors.accent else colors.textMuted,
-                    )
-                }
-                IconButton(onClick = {
-                    onUpdateNoteMeta(note.copy(favorite = !note.favorite))
-                }) {
+                IconButton(
+                    onClick = {
+                        onUpdateNoteMeta(note.copy(favorite = !note.favorite))
+                    },
+                    modifier = Modifier.size(38.dp),
+                ) {
                     Icon(
                         imageVector = if (note.favorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                         contentDescription = "星标",
@@ -567,6 +570,7 @@ fun EditorTopBar(
                         effOnFlushPending?.invoke()
                         onShare()
                     },
+                    modifier = Modifier.size(38.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Share,
@@ -576,7 +580,10 @@ fun EditorTopBar(
                 }
             }
 
-            IconButton(onClick = { menuExpanded = true }) {
+            IconButton(
+                onClick = { menuExpanded = true },
+                modifier = Modifier.size(38.dp),
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.MoreVert,
                     contentDescription = "更多",
@@ -627,6 +634,95 @@ fun EditorTopBar(
                         )
                     }
                 } else {
+                    val isSpeakingThis = ttsState.active && ttsState.noteId == note.id
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isSpeakingThis) "停止朗读" else "朗读",
+                                color = if (isSpeakingThis) colors.accent else colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isSpeakingThis) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                                contentDescription = null,
+                                tint = if (isSpeakingThis) colors.accent else colors.textSecondary,
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            if (isSpeakingThis) {
+                                OfflineTtsPlayer.stop()
+                            } else {
+                                triggerReadAloud()
+                            }
+                        },
+                    )
+                    if (effVault != null) {
+                        DropdownMenuItem(
+                            text = { Text("预览", color = colors.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Slideshow,
+                                    contentDescription = null,
+                                    tint = colors.textSecondary,
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                effOnFlushPending?.invoke()
+                                topBarScope.launch {
+                                    effAwaitPendingSave?.invoke()
+                                    val fresh = withContext(Dispatchers.IO) {
+                                        if (runCatching { effVault.isNoteLockedEffective(note.id) }.getOrDefault(false)) {
+                                            null
+                                        } else {
+                                            runCatching { effVault.getNote(note.id) }.getOrNull() ?: note
+                                        }
+                                    } ?: return@launch
+                                    presentingNote = fresh
+                                }
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (note.pinned) "取消置顶" else "置顶",
+                                color = if (note.pinned) colors.accent else colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = null,
+                                tint = if (note.pinned) colors.accent else colors.textSecondary,
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onUpdateNoteMeta(note.copy(pinned = !note.pinned))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (note.favorite) "取消星标" else "星标",
+                                color = if (note.favorite) colors.amber else colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (note.favorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = null,
+                                tint = if (note.favorite) colors.amber else colors.textSecondary,
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onUpdateNoteMeta(note.copy(favorite = !note.favorite))
+                        },
+                    )
                     if (effOnLockActionClick != null) {
                         DropdownMenuItem(
                             text = {
@@ -650,31 +746,10 @@ fun EditorTopBar(
                         )
                     }
                     DropdownMenuItem(
-                        text = {
-                            val isSpeakingThis = ttsState.active && ttsState.noteId == note.id
-                            Text(
-                                text = if (isSpeakingThis) "停止朗读" else "朗读",
-                                color = if (isSpeakingThis) colors.accent else colors.textPrimary,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = null,
-                                tint = colors.textSecondary,
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            if (ttsState.active && ttsState.noteId == note.id) {
-                                OfflineTtsPlayer.stop()
-                            } else {
-                                triggerReadAloud()
-                            }
-                        },
-                    )
-                    DropdownMenuItem(
                         text = { Text("笔记本与标签", color = colors.textPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Folder, contentDescription = null, tint = colors.textSecondary)
+                        },
                         onClick = {
                             menuExpanded = false
                             showMetaSheet = true
