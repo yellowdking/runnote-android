@@ -161,7 +161,7 @@ internal fun HistoryPreviewModal(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text("返回", color = colors.textPrimary)
+                    Text("返回", color = colors.textPrimary, maxLines = 1, softWrap = false)
                 }
 
                 Text(
@@ -184,7 +184,7 @@ internal fun HistoryPreviewModal(
                         contentColor = colors.onAccent,
                     ),
                 ) {
-                    Text("恢复")
+                    Text("恢复", maxLines = 1, softWrap = false)
                 }
             }
 
