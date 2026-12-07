@@ -842,6 +842,15 @@ fun computePinchLinearImageResizeFloat(
     return (safeStart * safeScale).coerceIn(20f, maxPct)
 }
 
+fun resolveImageDragWrapMode(relXFraction: Float): String {
+    if (!relXFraction.isFinite()) return "none"
+    return when {
+        relXFraction < 0.34f -> "left"
+        relXFraction > 0.66f -> "right"
+        else -> "none"
+    }
+}
+
 fun formatImageAltMeta(baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none"): String {
     val cleanBase = baseAlt.substringBefore('|').replace("]", "").trim().ifBlank { "图片" }
     val w = widthPercent.coerceIn(20, 100)
@@ -1987,4 +1996,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-
