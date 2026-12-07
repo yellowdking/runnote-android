@@ -157,11 +157,11 @@ class V431TopBarAndDirectOfflineTest {
     fun v431NoPreloadCopyMinimalistUiAndTopBarAntiCrowdingInvariants() {
         val root = resolveProjectRoot()
         val versionFile = File(root, "VERSION")
-        assertEquals("4.4.0", versionFile.readText(Charsets.UTF_8).trim())
+        assertEquals("4.5.0", versionFile.readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 36"))
-        assertTrue(gradleSrc.contains("""versionName = "4.4.0""""))
+        assertTrue(gradleSrc.contains("versionCode = 37"))
+        assertTrue(gradleSrc.contains("""versionName = "4.5.0""""))
         assertFalse(gradleSrc.contains("com.google.mlkit:translate"))
         assertTrue(gradleSrc.contains("com.microsoft.onnxruntime:onnxruntime-android:1.20.0"))
 
@@ -212,7 +212,17 @@ class V431TopBarAndDirectOfflineTest {
 
         // Ultra-minimalist UI copy check: zero model/framework names in UI string literals
         val uiDir = File(javaRoot, "ui")
-        val forbiddenTerms = listOf("ONNX", "Marian", "Bergamot", "Opus", "SenseVoice", "SentencePiece")
+        val forbiddenTerms = listOf(
+            "ONNX",
+            "PP-OCR",
+            "SLANet",
+            "RapidOCR",
+            "Marian",
+            "Bergamot",
+            "Opus",
+            "SenseVoice",
+            "SentencePiece",
+        )
         uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { ktFile ->
             ktFile.readLines(Charsets.UTF_8).forEachIndexed { lineIdx, rawLine ->
                 val trimmed = rawLine.trim()
