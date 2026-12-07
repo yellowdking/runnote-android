@@ -47,11 +47,14 @@ jobs:
           path: |
             app/libs
             app/src/main/assets/offline_asr
+            app/src/main/assets/offline_ocr
             app/src/main/assets/offline_diarization
             app/src/main/assets/offline_denoiser
             app/src/main/assets/offline_tts
             app/src/main/assets/offline_mt
-          key: android-offline-ai-v203-v3
+          key: android-offline-ai-v203-v4
+          restore-keys: |
+            android-offline-ai-v203-
 
       - name: Fetch Bundled Offline ASR Engine & Models
         run: |
@@ -59,6 +62,7 @@ jobs:
           mkdir -p \
             app/libs \
             app/src/main/assets/offline_asr \
+            app/src/main/assets/offline_ocr \
             app/src/main/assets/offline_diarization \
             app/src/main/assets/offline_denoiser \
             app/src/main/assets/offline_tts \
@@ -206,9 +210,98 @@ jobs:
               rm -rf "$TMP_BG_DIR"
             fi
           done
+          OCR_DIR="app/src/main/assets/offline_ocr"
+          verify_ocr_sha() {
+            local fpath="$1"
+            local expected="$2"
+            [ -s "$fpath" ] && [ "$(sha256sum "$fpath" | awk '{print tolower($1)}')" = "$expected" ]
+          }
+          fetch_ocr_url() {
+            local fname="$1"
+            local url="$2"
+            local expected="$3"
+            local dest="$OCR_DIR/$fname"
+            if ! verify_ocr_sha "$dest" "$expected"; then
+              rm -f "$dest" "$dest.tmp"
+              curl -fL --retry 3 -A "ocr-hub/0.7.0" "$url" -o "$dest.tmp"
+              if ! verify_ocr_sha "$dest.tmp" "$expected"; then
+                echo "SHA256 mismatch for $fname" >&2
+                rm -f "$dest.tmp"
+                exit 1
+              fi
+              mv "$dest.tmp" "$dest"
+            fi
+          }
+          fetch_ocr_url \
+            "PP-OCRv6_det_small.onnx" \
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx" \
+            "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"
+          fetch_ocr_url \
+            "PP-OCRv6_rec_small.onnx" \
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx" \
+            "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
+          fetch_ocr_url \
+            "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx" \
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx" \
+            "54379ae5174d026780215fc748a7f31910dee36818e63d49e17dc598ecc82df7"
+          fetch_ocr_url \
+            "slanet-plus.onnx" \
+            "https://www.modelscope.cn/models/RapidAI/RapidTable/resolve/v2.0.0/slanet-plus.onnx" \
+            "d57a942af6a2f57d6a4a0372573c696a2379bf5857c45e2ac69993f3b334514b"
+          ORI_DEST="$OCR_DIR/rapid_orientation.onnx"
+          ORI_SHA="2f62c9bfb830a0b417241269fde7ef2d0ad5446c0ed2b8af33b1f6543545e8e2"
+          if ! verify_ocr_sha "$ORI_DEST" "$ORI_SHA"; then
+            python3 - "$ORI_DEST" "$ORI_SHA" <<'PY'
+          import hashlib, io, json, os, sys, time, urllib.request, zipfile
+          dest, expected_sha = sys.argv[1], sys.argv[2].lower()
+          urls = (
+              "https://pypi.org/pypi/rapid-orientation/0.0.11/json",
+              "https://mirrors.aliyun.com/pypi/web/json/rapid-orientation",
+          )
+          member = "rapid_orientation/models/rapid_orientation.onnx"
+          def fetch_bytes(u, timeout=90.0):
+              last_err = None
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(u, headers={"User-Agent": "ocr-hub/0.7.0"})
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          return resp.read()
+                  except Exception as exc:
+                      last_err = exc
+                      if attempt < 2:
+                          time.sleep(2 ** attempt)
+              raise RuntimeError(f"Download failed for {u}: {last_err}")
+          last_exc = None
+          for json_url in urls:
+              try:
+                  meta = json.loads(fetch_bytes(json_url, 30.0).decode("utf-8"))
+                  cands = meta.get("urls") or meta.get("releases", {}).get("0.0.11", [])
+                  wheel_url = next(
+                      (str(it.get("url", "")) for it in cands if it.get("packagetype") == "bdist_wheel" or str(it.get("url", "")).endswith(".whl")),
+                      "",
+                  )
+                  if not wheel_url.startswith("https://"):
+                      raise RuntimeError(f"No wheel URL in {json_url}")
+                  whl = fetch_bytes(wheel_url, 90.0)
+                  with zipfile.ZipFile(io.BytesIO(whl)) as zf:
+                      data = zf.read(member)
+                  actual = hashlib.sha256(data).hexdigest().lower()
+                  if actual != expected_sha:
+                      raise RuntimeError(f"SHA256 mismatch: expected {expected_sha}, got {actual}")
+                  tmp = dest + ".tmp"
+                  with open(tmp, "wb") as fh:
+                      fh.write(data)
+                  os.replace(tmp, dest)
+                  sys.exit(0)
+              except Exception as exc:
+                  last_exc = exc
+          raise SystemExit(f"Failed to provision rapid_orientation.onnx: {last_exc}")
+          PY
+          fi
           ls -lh \
             app/libs/sherpa-onnx.aar \
             app/src/main/assets/offline_asr/ \
+            app/src/main/assets/offline_ocr/ \
             app/src/main/assets/offline_diarization/ \
             app/src/main/assets/offline_denoiser/ \
             app/src/main/assets/offline_tts/ \
