@@ -467,7 +467,7 @@ object OfflineTtsPlayer {
 
     private suspend fun getOrInitSystemTts(context: Context): TextToSpeech? = withContext(Dispatchers.Main) {
         systemTts?.let { return@withContext it }
-        suspendCancellableCoroutine { cont ->
+        suspendCancellableCoroutine<TextToSpeech?> { cont ->
             var holder: TextToSpeech? = null
             holder = TextToSpeech(context) { status ->
                 val inst = holder
@@ -496,7 +496,7 @@ object OfflineTtsPlayer {
             delay(80L)
         }
         _state.value = _state.value.copy(synthesizing = false)
-        suspendCancellableCoroutine { cont ->
+        suspendCancellableCoroutine<Unit> { cont ->
             val uttId = "rn_utt_${UUID.randomUUID().toString().take(8)}"
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
