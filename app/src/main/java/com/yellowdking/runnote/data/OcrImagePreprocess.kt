@@ -2,16 +2,25 @@ package com.yellowdking.runnote.data
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.media.ExifInterface
+import com.yellowdking.runnote.core.offline.ArgbImage
+import com.yellowdking.runnote.core.offline.OcrPreprocessEngine
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+
+internal fun decodeBestOcrBitmap(bytes: ByteArray, maxDim: Int = 3840): Bitmap? =
+    OcrImagePreprocess.decodeBestOcrBitmap(bytes, maxDim)
 
 internal object OcrImagePreprocess {
     private const val MAX_OCR_UPLOAD_BYTES: Int = 8 * 1024 * 1024
@@ -20,6 +29,115 @@ internal object OcrImagePreprocess {
     private const val MAX_SLICE_LONG_EDGE: Int = 16384
     private const val SLICE_MIN_LONG_EDGE: Int = 2560
     private const val SLICE_ASPECT_RATIO: Double = 2.8
+
+    @Suppress("DEPRECATION")
+    fun decodeBestOcrBitmap(bytes: ByteArray, maxDim: Int = 3840): Bitmap? {
+        if (bytes.isEmpty() || maxDim <= 0 || isPdfPayload(bytes, "")) return null
+        val gifMeta = parseGifMeta(bytes)
+        if (gifMeta.isAnimated) {
+            val movie = runCatching {
+                android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+            val mw = movie?.width() ?: 0
+            val mh = movie?.height() ?: 0
+            if (movie != null && mw > 0 && mh > 0) {
+                val scale = min(1f, maxDim.toFloat() / max(mw, mh).toFloat())
+                val cw = max(2, (mw * scale).roundToInt())
+                val ch = max(2, (mh * scale).roundToInt())
+                val dur = max(if (movie.duration() > 0) movie.duration() else gifMeta.totalDurationMs, 4)
+                val timestamps = listOf(
+                    0,
+                    dur / 4,
+                    dur / 2,
+                    (3 * dur) / 4,
+                    max(0, dur - 1),
+                ).distinct()
+
+                var bestBmp: Bitmap? = null
+                var bestEnergy = Float.NEGATIVE_INFINITY
+                for (ts in timestamps) {
+                    val candidate = runCatching {
+                        val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888) ?: return@runCatching null
+                        val canvas = Canvas(bmp)
+                        canvas.drawColor(Color.WHITE)
+                        canvas.save()
+                        canvas.scale(scale, scale)
+                        movie.setTime(ts.coerceIn(0, dur))
+                        movie.draw(canvas, 0f, 0f)
+                        canvas.restore()
+                        bmp
+                    }.getOrNull() ?: continue
+
+                    val energy = OcrPreprocessEngine.computeTextEdgeEnergy(ArgbImage.fromBitmap(candidate))
+                    if (energy > bestEnergy || bestBmp == null) {
+                        bestBmp?.let { runCatching { it.recycle() } }
+                        bestBmp = candidate
+                        bestEnergy = energy
+                    } else {
+                        runCatching { candidate.recycle() }
+                    }
+                }
+                if (bestBmp != null) {
+                    return bestBmp
+                }
+            }
+        }
+
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        val longEdge = max(bounds.outWidth, bounds.outHeight)
+        val isLongStrip = OcrPreprocessEngine.shouldSliceLongImage(bounds.outWidth, bounds.outHeight)
+        val maxTargetLong = if (isLongStrip && maxDim <= 3840) {
+            OcrPreprocessEngine.SLICE_MAX_LONG_SIDE
+        } else {
+            maxDim
+        }
+        var inSample = 1
+        while (
+            longEdge / inSample > maxTargetLong ||
+            (bounds.outWidth.toLong() / inSample) * (bounds.outHeight.toLong() / inSample) > 36_000_000L
+        ) {
+            inSample *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = inSample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.preScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.preScale(-1f, 1f)
+            }
+            else -> return rawBmp
+        }
+        val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+        if (rotated !== rawBmp) {
+            runCatching { rawBmp.recycle() }
+            return rotated
+        }
+        return rawBmp
+    }
 
     fun isPdfPayload(rawBytes: ByteArray, mime: String): Boolean {
         if (mime.trim().equals("application/pdf", ignoreCase = true)) return true

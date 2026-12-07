@@ -69,12 +69,12 @@ object PpOcrV6Engine {
     private const val DET_BOX_THRESH: Float = 0.38f
     private const val DET_UNCLIP_RATIO: Float = 1.95f
     private const val DET_MAX_CANDIDATES: Int = 1000
-    internal const val DELICATE_PUNCT_SET: String = "。，“”‘’\"'、：；？！（）《》【】「」.,:;?!"
+    internal const val DELICATE_PUNCT_SET: String = "。，“”‘’\"'、：；？！（）《》【】「」『』·—….,:;?!"
 
     private const val CLS_IMG_H: Int = 80
     private const val CLS_IMG_W: Int = 160
     private const val CLS_BATCH_SIZE: Int = 6
-    private const val CLS_ROTATE_THRESH: Float = 0.90f
+    internal const val CLS_ROTATE_THRESH: Float = 0.98f
 
     private const val REC_IMG_H: Int = 48
     private const val REC_MIN_PAD_W: Int = 320
