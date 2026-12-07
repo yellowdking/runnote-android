@@ -73,6 +73,13 @@ object OcrSmartFormatter {
     private val TRAILING_QUOTE_O_INSIDE_REGEX = Regex("""([\u4E00-\u9FFF])[oO]([”’])""")
     private val TRAILING_DELIM_O_OUTSIDE_REGEX = Regex("""([\u4E00-\u9FFF][”’）》】」])[oO0](?=$|\s)""")
     private val TRAILING_CLAUSE_O_END_REGEX = Regex("""([\u4E00-\u9FFF]{3,})[oO]$""")
+    private val TRAILING_MIDDLE_DOT_BEFORE_END_REGEX = Regex("""(?<=[\u4E00-\u9FFF])[·•](?=[”’）》】」』]*\s*$)""")
+    private val TRAILING_MIDDLE_DOT_AFTER_CLOSER_REGEX = Regex("""(?<=[\u4E00-\u9FFF][”’）》】」』])[·•](?=\s*$)""")
+
+    private val PARALLEL_QUOTE_CONNECTORS: Set<String> = setOf(
+        "与", "和", "及", "或", "跟", "同", "并", "到", "至",
+        "以及", "或者", "还是", "改为", "转为", "变为", "换成", "变成",
+    )
 
     private val COLLOCATION_FIXES: List<Pair<String, String>> = listOf(
         // 已 / 己 visual confusions (longer phrases first)
@@ -864,12 +871,111 @@ object OcrSmartFormatter {
             return c == '"' || c == '“' || c == '”'
         }
 
+        val doubleQuotePositions = ArrayList<Int>()
+        for (k in 0 until n) {
+            if (isDoubleQuoteCandidate(k)) {
+                doubleQuotePositions.add(k)
+            }
+        }
+
         // Suffix count of double-quote candidates after index i
         val remDoubleAfter = IntArray(n)
         var runningRem = 0
         for (k in n - 1 downTo 0) {
             remDoubleAfter[k] = runningRem
             if (isDoubleQuoteCandidate(k)) runningRem++
+        }
+
+        // Precompute nested inner double-quote pairs (qInnerOpen -> qInnerClose) when an outer quote
+        // (preceded by colon/speech verb or wrapping a full sentence ending with 。！？) contains a short
+        // 1..16 char inner quoted phrase, while preserving enumeration lists like “第一点”、“第二点”与“第三点”。
+        val nestedSingleRole = CharArray(n)
+        var qPtr = 0
+        while (qPtr + 3 < doubleQuotePositions.size) {
+            val q0 = doubleQuotePositions[qPtr]
+            val prevBeforeQ0 = run {
+                var p = q0 - 1
+                while (p >= 0 && span[p] == ' ') p--
+                if (p >= 0) span[p] else '\u0000'
+            }
+            val outerHasColonOrVerb = prevBeforeQ0 == '：' ||
+                prevBeforeQ0 == ':' ||
+                prevBeforeQ0 in "说道问答写称云曰想喊叫"
+            val outerAtLineStart = prevBeforeQ0 == '\u0000' || prevBeforeQ0 == '\n'
+
+            if (!outerHasColonOrVerb && !outerAtLineStart) {
+                qPtr++
+                continue
+            }
+
+            // Scan candidate inner pairs (q_{qPtr+1}, q_{qPtr+2}), ... before a single closing qOuterClose
+            var scanInner = qPtr + 1
+            val candidatePairs = ArrayList<Pair<Int, Int>>(2)
+            var prevAnchor = q0
+            while (scanInner + 2 < doubleQuotePositions.size) {
+                val qiOpen = doubleQuotePositions[scanInner]
+                val qiClose = doubleQuotePositions[scanInner + 1]
+                val beforeInner = span.substring(prevAnchor + 1, qiOpen)
+                // If outer quote already ended a sentence right before qiOpen, qiOpen is closing q0
+                val beforeTrim = beforeInner.trimEnd()
+                if (
+                    '\n' in beforeInner ||
+                    (beforeTrim.isNotEmpty() && beforeTrim.last() in "。！？.!?…")
+                ) {
+                    break
+                }
+                val innerRaw = span.substring(qiOpen + 1, qiClose)
+                val innerTrim = innerRaw.trim()
+                val validInnerPhrase = innerTrim.length in 1..16 &&
+                    '\n' !in innerRaw &&
+                    innerRaw.none { it in "。！？!?；;：:" } &&
+                    innerTrim.first() !in "、，,。！？.!?；;：:" &&
+                    innerTrim.last() !in "、，,。！？.!?；;：:" &&
+                    innerTrim !in PARALLEL_QUOTE_CONNECTORS
+                if (!validInnerPhrase) {
+                    break
+                }
+                candidatePairs.add(qiOpen to qiClose)
+                prevAnchor = qiClose
+
+                // Check if the very next double quote is the outer closer
+                val qNextClose = doubleQuotePositions[scanInner + 2]
+                val tailInside = span.substring(qiClose + 1, qNextClose)
+                val tailTrim = tailInside.trimEnd()
+                val afterOuterChar = run {
+                    var p = qNextClose + 1
+                    while (p < n && span[p] == ' ') p++
+                    if (p < n) span[p] else '\u0000'
+                }
+                val tailHasSentenceEndInside = tailTrim.isNotEmpty() && (
+                    tailTrim.last() in "。！？.!?…" ||
+                        (tailTrim.length >= 2 && tailTrim.last() in "oO0·•" && isHanzi(tailTrim[tailTrim.length - 2]))
+                    )
+                val tailHasSentenceEndOutside = afterOuterChar in "。！？.!?…·•"
+                val tailValid = '\n' !in tailInside &&
+                    tailInside.none { it == '：' || it == ':' } &&
+                    (if (outerHasColonOrVerb) {
+                        tailHasSentenceEndInside || tailHasSentenceEndOutside
+                    } else {
+                        // Without leading colon/verb, require clear sentence-final punct inside outer quote
+                        tailHasSentenceEndInside && tailTrim.firstOrNull() !in listOf('、', null)
+                    })
+
+                if (tailValid) {
+                    for ((io, ic) in candidatePairs) {
+                        nestedSingleRole[io] = '‘'
+                        nestedSingleRole[ic] = '’'
+                    }
+                    qPtr = scanInner + 3
+                    candidatePairs.clear()
+                    prevAnchor = -1
+                    break
+                }
+                scanInner += 2
+            }
+            if (prevAnchor != -1) {
+                qPtr++
+            }
         }
 
         val sb = StringBuilder(n)
@@ -880,6 +986,10 @@ object OcrSmartFormatter {
             val ch = span[i]
             if (isAttrQuote[i]) {
                 sb.append('"')
+                continue
+            }
+            if (nestedSingleRole[i] != '\u0000') {
+                sb.append(nestedSingleRole[i])
                 continue
             }
             val prev = if (i > 0) span[i - 1] else '\u0000'
@@ -944,10 +1054,12 @@ object OcrSmartFormatter {
         // 1. Convert balanced ASCII parentheses (...) -> （...） around CJK first so trailing delimiters match （...）
         var working = convertCjkParentheses(line)
 
-        // 2. Trailing o / O / 0 misread from 。 at CJK quote, bracket, or sentence boundary
+        // 2. Trailing o / O / 0 or sentence-final blurred middle-dot [·•] misread from 。 at CJK boundary
         working = TRAILING_QUOTE_O_INSIDE_REGEX.replace(working) { m -> "${m.groupValues[1]}。${m.groupValues[2]}" }
         working = TRAILING_DELIM_O_OUTSIDE_REGEX.replace(working) { m -> "${m.groupValues[1]}。" }
         working = TRAILING_CLAUSE_O_END_REGEX.replace(working) { m -> "${m.groupValues[1]}。" }
+        working = TRAILING_MIDDLE_DOT_BEFORE_END_REGEX.replace(working, "。")
+        working = TRAILING_MIDDLE_DOT_AFTER_CLOSER_REGEX.replace(working, "。")
 
         // 3. Contextual ASCII -> CJK punctuation character-by-character
         val sb = StringBuilder(working.length)
@@ -963,6 +1075,11 @@ object OcrSmartFormatter {
             }
             val prev = if (sb.isNotEmpty()) sb.last() else '\u0000'
             val next = if (i + 1 < n) working[i + 1] else '\u0000'
+            val nextNonSpace = run {
+                var k = i + 1
+                while (k < n && working[k] == ' ') k++
+                if (k < n) working[k] else '\u0000'
+            }
             val afterCjkOrCloser = isHanzi(prev) || (isCjkClosingDelimiter(prev) && seenHanziInClause)
 
             when (ch) {
@@ -970,7 +1087,8 @@ object OcrSmartFormatter {
                     val prevDot = i > 0 && (working[i - 1] == '.' || working[i - 1] == '．')
                     val nextDot = next == '.' || next == '．'
                     val nextAsciiAlnum = next in '0'..'9' || next in 'A'..'Z' || next in 'a'..'z' || next == '_'
-                    if (!prevDot && !nextDot && afterCjkOrCloser && !nextAsciiAlnum) {
+                    val afterPercentInCjk = prev in "%‰℃°" && seenHanziInClause
+                    if (!prevDot && !nextDot && (afterCjkOrCloser || afterPercentInCjk) && !nextAsciiAlnum) {
                         sb.append('。')
                         seenHanziInClause = false
                     } else {
@@ -979,7 +1097,9 @@ object OcrSmartFormatter {
                 }
                 ',' -> {
                     val cjkComma = afterCjkOrCloser ||
-                        ((prev in '0'..'9' || prev in 'A'..'Z' || prev in 'a'..'z') && isHanzi(next))
+                        ((prev in '0'..'9' || prev in 'A'..'Z' || prev in 'a'..'z' || prev in "%‰℃°)") &&
+                            (isHanzi(nextNonSpace) || (nextNonSpace == '\u0000' && seenHanziInClause))) ||
+                        (prev in "%‰℃°" && nextNonSpace != '\u0000' && seenHanziInClause)
                     sb.append(if (cjkComma) '，' else ',')
                 }
                 ':' -> {

@@ -23,6 +23,7 @@ import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
+import com.yellowdking.runnote.data.OcrImagePreprocess
 import com.yellowdking.runnote.data.OcrPingResult
 import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.TranscriptSegment
@@ -569,7 +570,7 @@ object OfflineAiEngine {
 
         var decoded: Bitmap? = null
         try {
-            decoded = decodeOrientedBitmap(bytes)
+            decoded = decodeBestOcrBitmap(bytes, maxDim = 3840)
                 ?: return@withContext OcrRecognizeResult(ok = false, error = "图片格式不支持", code = "BAD_REQUEST")
             val res = recognizeImage(decoded)
             val normFmt = format.trim().lowercase()
@@ -657,57 +658,8 @@ object OfflineAiEngine {
         }
     }
 
-    private fun decodeOrientedBitmap(rawBytes: ByteArray): Bitmap? {
-        val orientation = runCatching {
-            ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL,
-            )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        val longEdge = max(bounds.outWidth, bounds.outHeight)
-        val isLongStrip = OcrPreprocessEngine.shouldSliceLongImage(bounds.outWidth, bounds.outHeight)
-        val maxTargetLong = if (isLongStrip) OcrPreprocessEngine.SLICE_MAX_LONG_SIDE else 3840
-        var inSample = 1
-        while (
-            longEdge / inSample > maxTargetLong ||
-            (bounds.outWidth.toLong() / inSample) * (bounds.outHeight.toLong() / inSample) > 36_000_000L
-        ) {
-            inSample *= 2
-        }
-
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = inSample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val rawBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> {
-                matrix.postRotate(90f)
-                matrix.preScale(-1f, 1f)
-            }
-            ExifInterface.ORIENTATION_TRANSVERSE -> {
-                matrix.postRotate(270f)
-                matrix.preScale(-1f, 1f)
-            }
-            else -> return rawBmp
-        }
-        val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
-        if (rotated !== rawBmp) {
-            runCatching { rawBmp.recycle() }
-        }
-        return rotated
-    }
+    internal fun decodeBestOcrBitmap(rawBytes: ByteArray, maxDim: Int = 3840): Bitmap? =
+        OcrImagePreprocess.decodeBestOcrBitmap(rawBytes, maxDim)
 
     // ---- Offline Mandarin ASR (Sherpa-ONNX v2.0.3 Paraformer + Silero VAD) ----
 
