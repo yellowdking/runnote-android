@@ -77,8 +77,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.yellowdking.runnote.core.offline.OfflineAiEngine
-import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.OfficeCodec
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VideoAttachmentData
@@ -86,7 +84,6 @@ import com.yellowdking.runnote.data.VideoMarker
 import com.yellowdking.runnote.data.VoiceClient
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.formatAudioDurationMs
-import com.yellowdking.runnote.data.normalizeVoiceMode
 import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -240,23 +237,13 @@ internal fun InlineVideoAttachmentCard(
                 runCatching {
                     val (rawBytes, rawMime) = vault.getAssetBytes(latestVideo.assetId)
                     val effMime = rawMime.ifBlank { latestVideo.mime }
-                    val mode = normalizeVoiceMode(voiceConfig.mode)
-                    if (mode == RelayGateManager.MODE_OFFLINE || !voiceConfig.configured) {
-                        OfflineAiEngine.transcribeAudio(
-                            context = context,
-                            audioBytes = rawBytes,
-                            lang = "zh",
-                            mime = effMime,
-                        )
-                    } else {
-                        VoiceClient.transcribeBytes(
-                            audioBytes = rawBytes,
-                            mime = effMime,
-                            config = voiceConfig,
-                            lang = "zh",
-                            context = context,
-                        )
-                    }
+                    VoiceClient.transcribeBytes(
+                        audioBytes = rawBytes,
+                        mime = effMime,
+                        config = voiceConfig,
+                        lang = "zh",
+                        context = context,
+                    )
                 }.getOrNull()
             }
             subtitleBusy = false

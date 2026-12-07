@@ -113,7 +113,6 @@ import com.yellowdking.runnote.data.OcrRecognizeResult
 import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.SketchStroke
 import com.yellowdking.runnote.data.VaultManager
-import com.yellowdking.runnote.data.normalizeOcrMode
 import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.theme.LocalNotifyUserActivity
 import com.yellowdking.runnote.ui.theme.MorandiPalette
@@ -527,10 +526,6 @@ fun SketchCanvasEditor(
                                 scope.launch { snackbarHostState.showSnackbar("画布为空") }
                                 return@ToolPill
                             }
-                            if (!ocrConfig.configured) {
-                                scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-                                return@ToolPill
-                            }
                             flushIfDirty()
                             val strokeSnap = strokes.toList()
                             val shapeSnap = shapes.toList()
@@ -539,14 +534,10 @@ fun SketchCanvasEditor(
                             scope.launch {
                                 val resPair = withContext(Dispatchers.IO) {
                                     val pngBytes = rasterizeSketchForOcr(strokeSnap, shapeSnap)
-                                    val hwText = if (normalizeOcrMode(ocrConfig.mode) == "offline") {
-                                        runCatching {
-                                            val hwRes = SketchSmartEngine.recognizeHandwriting(context, contentSnap, ocrConfig)
-                                            if (hwRes.ok) hwRes.text else ""
-                                        }.getOrDefault("")
-                                    } else {
-                                        ""
-                                    }
+                                    val hwText = runCatching {
+                                        val hwRes = SketchSmartEngine.recognizeHandwriting(context, contentSnap, ocrConfig)
+                                        if (hwRes.ok) hwRes.text else ""
+                                    }.getOrDefault("")
                                     if (hwText.isNotBlank() && pngBytes != null && pngBytes.isNotEmpty()) {
                                         pngBytes to OcrRecognizeResult(ok = true, text = hwText)
                                     } else if (pngBytes == null || pngBytes.isEmpty()) {
@@ -562,6 +553,7 @@ fun SketchCanvasEditor(
                                                 mime = "image/png",
                                                 config = ocrConfig,
                                                 format = "text",
+                                                context = context,
                                             )
                                         }.getOrElse {
                                             OcrRecognizeResult(ok = false, error = it.message ?: "识别失败")
