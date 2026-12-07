@@ -6,6 +6,7 @@ import android.graphics.Paint
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -14,11 +15,13 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -46,7 +49,6 @@ import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -447,12 +449,62 @@ fun SketchCanvasEditor(
                 },
                 onDeleteNote = onDeleteNote,
                 onFlushPending = { flushIfDirty() },
-                extraActions = {
-                    TextButton(
-                        onClick = {
+            )
+        },
+        bottomBar = {
+            Surface(
+                color = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bottomEditorSafePadding()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MorandiColorRow(
+                        selectedHex = activeColorHex,
+                        onSelectHex = {
+                            activeColorHex = it
+                            if (activeTool == "eraser" || activeTool == "pan") activeTool = "pen"
+                        },
+                        swatchSize = 24.dp,
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .systemGestureExclusion()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ToolPill(activeTool == "pen", "画笔", Icons.Rounded.Brush) { activeTool = "pen" }
+                        ToolPill(activeTool == "highlighter", "荧光", Icons.Rounded.Draw) { activeTool = "highlighter" }
+                        ToolPill(activeTool == "eraser", "橡皮", Icons.Rounded.AutoFixHigh) { activeTool = "eraser" }
+                        ToolPill(activeTool == "line", "直线", Icons.Rounded.HorizontalRule) { activeTool = "line" }
+                        ToolPill(activeTool == "arrow", "箭头", Icons.Rounded.NorthEast) { activeTool = "arrow" }
+                        ToolPill(activeTool == "rect", "矩形", Icons.Rounded.CropSquare) { activeTool = "rect" }
+                        ToolPill(activeTool == "circle", "圆", Icons.Rounded.Circle) { activeTool = "circle" }
+                        ToolPill(activeTool == "text", "文字", Icons.Rounded.TextFields) { activeTool = "text" }
+                        ToolPill(activeTool == "pan", "平移", Icons.Rounded.OpenWith) { activeTool = "pan" }
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .width(1.dp)
+                                .height(20.dp)
+                                .background(colors.borderSubtle),
+                        )
+                        ToolPill(
+                            selected = false,
+                            label = "图形规整",
+                            icon = Icons.Rounded.AutoFixHigh,
+                        ) {
+                            if (ocrBusy) return@ToolPill
                             if (strokes.none { it.tool != "eraser" }) {
                                 scope.launch { snackbarHostState.showSnackbar("画布为空") }
-                                return@TextButton
+                                return@ToolPill
                             }
                             val (snappedStrokes, snappedCount) = SketchSmartEngine.beautifyStrokeList(strokes.toList())
                             if (snappedCount > 0) {
@@ -464,28 +516,20 @@ fun SketchCanvasEditor(
                             } else {
                                 scope.launch { snackbarHostState.showSnackbar("未检测到可规整图形") }
                             }
-                        },
-                        enabled = !ocrBusy,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoFixHigh,
-                            contentDescription = "图形规整",
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("图形规整", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
-                    }
-                    TextButton(
-                        onClick = {
-                            if (ocrBusy) return@TextButton
+                        }
+                        ToolPill(
+                            selected = ocrBusy,
+                            label = if (ocrBusy) "识别中…" else "手写转文字",
+                            icon = Icons.Rounded.DocumentScanner,
+                        ) {
+                            if (ocrBusy) return@ToolPill
                             if (strokes.none { it.tool != "eraser" } && shapes.isEmpty()) {
                                 scope.launch { snackbarHostState.showSnackbar("画布为空") }
-                                return@TextButton
+                                return@ToolPill
                             }
                             if (!ocrConfig.configured) {
                                 scope.launch { snackbarHostState.showSnackbar("请先在设置中填写识别服务地址") }
-                                return@TextButton
+                                return@ToolPill
                             }
                             flushIfDirty()
                             val strokeSnap = strokes.toList()
@@ -545,67 +589,7 @@ fun SketchCanvasEditor(
                                     snackbarHostState.showSnackbar(res.error.ifBlank { "未识别到文字" })
                                 }
                             }
-                        },
-                        enabled = !ocrBusy,
-                    ) {
-                        if (ocrBusy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.accent,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.DocumentScanner,
-                                contentDescription = "手写转文字",
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp),
-                            )
                         }
-                        Spacer(Modifier.width(4.dp))
-                        Text("手写转文字", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
-                    }
-                },
-            )
-        },
-        bottomBar = {
-            Surface(
-                color = colors.bgSurface,
-                border = BorderStroke(1.dp, colors.borderSubtle),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .bottomEditorSafePadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MorandiColorRow(
-                        selectedHex = activeColorHex,
-                        onSelectHex = {
-                            activeColorHex = it
-                            if (activeTool == "eraser" || activeTool == "pan") activeTool = "pen"
-                        },
-                        swatchSize = 24.dp,
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .systemGestureExclusion()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ToolPill(activeTool == "pen", "画笔", Icons.Rounded.Brush) { activeTool = "pen" }
-                        ToolPill(activeTool == "highlighter", "荧光", Icons.Rounded.Draw) { activeTool = "highlighter" }
-                        ToolPill(activeTool == "eraser", "橡皮", Icons.Rounded.AutoFixHigh) { activeTool = "eraser" }
-                        ToolPill(activeTool == "line", "直线", Icons.Rounded.HorizontalRule) { activeTool = "line" }
-                        ToolPill(activeTool == "arrow", "箭头", Icons.Rounded.NorthEast) { activeTool = "arrow" }
-                        ToolPill(activeTool == "rect", "矩形", Icons.Rounded.CropSquare) { activeTool = "rect" }
-                        ToolPill(activeTool == "circle", "圆", Icons.Rounded.Circle) { activeTool = "circle" }
-                        ToolPill(activeTool == "text", "文字", Icons.Rounded.TextFields) { activeTool = "text" }
-                        ToolPill(activeTool == "pan", "平移", Icons.Rounded.OpenWith) { activeTool = "pan" }
                     }
 
                     Row(
@@ -1277,6 +1261,8 @@ private fun ToolPill(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = if (selected) colors.accent else colors.textSecondary,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
