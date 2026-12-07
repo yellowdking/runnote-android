@@ -75,6 +75,7 @@ import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.convertVideoUriToGifBytes
 import com.yellowdking.runnote.data.countVisibleBodyChars
+import com.yellowdking.runnote.data.formatImageAltMeta
 import com.yellowdking.runnote.data.htmlToMarkdown
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseNoteBodyBlocks
@@ -1301,8 +1302,16 @@ fun TextNoteEditor(
                                     onRecognizeTable = { runOcrForAssets(listOf(seg.assetId), forceFormat = "table") },
                                     onRectify = { openCropForAsset(seg.assetId) },
                                     onRemove = { removeImageSegmentAt(imgIdx) },
+                                    onResizeStart = {
+                                        notifyUserActivity()
+                                        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                                    },
                                     onResizeChange = { w -> updateImageSegmentLayout(imgIdx, nextWidth = w) },
-                                    onWrapChange = { wr -> updateImageSegmentLayout(imgIdx, nextWrap = wr) },
+                                    onWrapChange = { wr ->
+                                        notifyUserActivity()
+                                        pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                                        updateImageSegmentLayout(imgIdx, nextWrap = wr)
+                                    },
                                     onMoveUp = { moveImageSegment(imgIdx, -1) },
                                     onMoveDown = { moveImageSegment(imgIdx, 1) },
                                     onTextChange = { nextVal -> updateSegmentText(txtIdx, nextVal) },
@@ -1383,8 +1392,16 @@ fun TextNoteEditor(
                                         onRecognizeTable = { runOcrForAssets(listOf(seg.assetId), forceFormat = "table") },
                                         onRectify = { openCropForAsset(seg.assetId) },
                                         onRemove = { removeImageSegmentAt(curIdx) },
+                                        onResizeStart = {
+                                            notifyUserActivity()
+                                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                                        },
                                         onResizeChange = { w -> updateImageSegmentLayout(curIdx, nextWidth = w) },
-                                        onWrapChange = { wr -> updateImageSegmentLayout(curIdx, nextWrap = wr) },
+                                        onWrapChange = { wr ->
+                                            notifyUserActivity()
+                                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                                            updateImageSegmentLayout(curIdx, nextWrap = wr)
+                                        },
                                         onMoveUp = { moveImageSegment(curIdx, -1) },
                                         onMoveDown = { moveImageSegment(curIdx, 1) },
                                     )
@@ -1523,6 +1540,35 @@ fun TextNoteEditor(
                             commitSave(newVideoAttachments = nextVideos)
                         },
                         onOpenWikiLink = { rawTarget -> navigateToWikiLinkTarget(rawTarget) },
+                        onResizeImageStart = {
+                            notifyUserActivity()
+                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                        },
+                        onResizeImageAtLine = { lineIdx, matchRange, baseAlt, assetId, wrapMode, nextPct ->
+                            notifyUserActivity()
+                            val lines = serializedMarkdown.split('\n').toMutableList()
+                            if (lineIdx in lines.indices) {
+                                val line = lines[lineIdx]
+                                if (matchRange.first >= 0 && matchRange.last < line.length) {
+                                    val formattedAlt = formatImageAltMeta(baseAlt, nextPct, wrapMode)
+                                    val replacement = "![$formattedAlt](asset://$assetId)"
+                                    lines[lineIdx] = line.substring(0, matchRange.first) +
+                                        replacement +
+                                        line.substring(matchRange.last + 1)
+                                    val nextText = lines.joinToString("\n")
+                                    replaceSegmentsFromMarkdown(nextText, embeds)
+                                    commitSave(newBody = nextText)
+                                }
+                            }
+                        },
+                        onResizeUnreferencedAsset = { assetId, nextPct ->
+                            notifyUserActivity()
+                            val formattedAlt = formatImageAltMeta("图片", nextPct, "none")
+                            val token = "![$formattedAlt](asset://${assetId.trim().lowercase()})"
+                            val nextText = if (serializedMarkdown.isBlank()) token else "${serializedMarkdown.trimEnd()}\n$token"
+                            replaceSegmentsFromMarkdown(nextText, embeds)
+                            commitSave(newBody = nextText)
+                        },
                     )
                 }
 
