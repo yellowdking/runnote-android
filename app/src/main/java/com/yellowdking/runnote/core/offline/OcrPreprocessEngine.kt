@@ -1738,6 +1738,76 @@ object OcrPreprocessEngine {
         outBlocks.add(items)
     }
 
+    /**
+     * Computes mean 3x3 Sobel gradient text-edge energy on [img] (composited onto opaque white)
+     * so animated GIF OCR deterministically selects the sharpest text frame over blank or faded frames.
+     */
+    fun computeTextEdgeEnergy(img: ArgbImage): Float {
+        if (img.width < 3 || img.height < 3) return 0f
+        val opaque = compositeToOpaqueRgb(img)
+        val maxSide = max(opaque.width, opaque.height)
+        val work = if (maxSide > 640) {
+            val scale = 640f / maxSide.toFloat()
+            val sw = max(3, (opaque.width * scale).roundToInt())
+            val sh = max(3, (opaque.height * scale).roundToInt())
+            resizeBilinear(opaque, sw, sh)
+        } else {
+            opaque
+        }
+        val w = work.width
+        val h = work.height
+        if (w < 3 || h < 3) return 0f
+        val px = work.pixels
+        val luma = IntArray(w * h)
+        for (i in 0 until w * h) {
+            val c = px[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            luma[i] = (r * 77 + g * 150 + b * 29) shr 8
+        }
+
+        var energySum = 0.0
+        var count = 0
+        for (y in 1 until h - 1) {
+            val rPrev = (y - 1) * w
+            val rCur = y * w
+            val rNext = (y + 1) * w
+            for (x in 1 until w - 1) {
+                val tl = luma[rPrev + x - 1]
+                val tm = luma[rPrev + x]
+                val tr = luma[rPrev + x + 1]
+                val ml = luma[rCur + x - 1]
+                val mr = luma[rCur + x + 1]
+                val bl = luma[rNext + x - 1]
+                val bm = luma[rNext + x]
+                val br = luma[rNext + x + 1]
+                val gx = (-tl + tr) + ((mr - ml) shl 1) + (-bl + br)
+                val gy = (-tl - (tm shl 1) - tr) + (bl + (bm shl 1) + br)
+                val mag = abs(gx) + abs(gy)
+                if (mag >= 32) {
+                    energySum += mag.toDouble()
+                }
+                count++
+            }
+        }
+        return if (count > 0) (energySum / count.toDouble()).toFloat() else 0f
+    }
+
+    fun selectSharpestFrameIndex(frames: List<ArgbImage>): Int {
+        if (frames.isEmpty()) return -1
+        var bestIdx = 0
+        var bestScore = Float.NEGATIVE_INFINITY
+        for ((idx, frame) in frames.withIndex()) {
+            val score = computeTextEdgeEnergy(frame)
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
     private fun percentileFromHistogram(hist: IntArray, totalCount: Int, q: Float): Float {
         if (totalCount <= 0) return 0f
         val target = (q.coerceIn(0f, 1f) * (totalCount - 1).toFloat())
