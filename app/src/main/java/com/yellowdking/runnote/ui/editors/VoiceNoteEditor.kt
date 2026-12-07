@@ -106,6 +106,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
+import com.yellowdking.runnote.core.offline.OfflineVoicePlusEngine
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.Note
@@ -584,10 +585,12 @@ fun VoiceClipCard(
     var annotationTimestampMs by remember { mutableLongStateOf(0L) }
     var annotationDraft by remember { mutableStateOf("") }
 
-    // ASR & Translation state
+    // ASR, Denoise & Translation state
     var asrBusy by remember { mutableStateOf(false) }
     var asrProgressText by remember { mutableStateOf("") }
+    var denoiseBusy by remember { mutableStateOf(false) }
     var translateBusy by remember { mutableStateOf(false) }
+    var selectedSpeaker by remember(clip.id) { mutableStateOf("") }
     var targetLang by remember(clip.translation?.targetLang) {
         mutableStateOf(clip.translation?.targetLang?.takeIf { it.isNotBlank() } ?: "en")
     }
@@ -983,6 +986,7 @@ fun VoiceClipCard(
                                 startMs = cumulativeMs + ts.startMs,
                                 endMs = cumulativeMs + ts.endMs,
                                 text = ts.text,
+                                speaker = ts.speaker,
                             )
                         )
                     }
@@ -1007,6 +1011,50 @@ fun VoiceClipCard(
                 onMessage("已完成语音转文字")
             } else {
                 onMessage(lastError.ifBlank { "未识别到语音内容" })
+            }
+        }
+    }
+
+    fun runDenoiseAll() {
+        val segs = latestClip.segments
+        if (segs.isEmpty() || denoiseBusy || asrBusy) return
+        stopPlayerAndClean()
+        denoiseBusy = true
+        scope.launch {
+            val updatedSegs = ArrayList<VoiceSegment>(segs.size)
+            var denoisedCount = 0
+            for (seg in segs) {
+                val denoisedSeg = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val (rawBytes, rawMime) = vault.getAssetBytes(seg.assetId)
+                        val cleanWav = OfflineVoicePlusEngine.denoiseAudioBytes(
+                            context = context,
+                            audioBytes = rawBytes,
+                            mime = rawMime.ifBlank { seg.mime },
+                        ) ?: return@runCatching null
+                        val (newAid, savedMime) = vault.saveAsset(cleanWav, "audio/wav")
+                        seg.copy(assetId = newAid, mime = savedMime)
+                    }.getOrNull()
+                }
+                if (denoisedSeg != null) {
+                    updatedSegs.add(denoisedSeg)
+                    denoisedCount++
+                } else {
+                    updatedSegs.add(seg)
+                }
+            }
+            denoiseBusy = false
+            if (denoisedCount > 0) {
+                onUpdateClip(
+                    latestClip.copy(
+                        segments = updatedSegs,
+                        durationMs = updatedSegs.sumOf { it.durationMs },
+                    ),
+                    true,
+                )
+                onMessage("已降噪")
+            } else {
+                onMessage("降噪失败")
             }
         }
     }
@@ -1228,8 +1276,26 @@ fun VoiceClipCard(
                         }
                         if (clip.segments.isNotEmpty()) {
                             OutlinedButton(
+                                onClick = { runDenoiseAll() },
+                                enabled = !denoiseBusy && !asrBusy,
+                                shape = RoundedCornerShape(RunNoteRadii.pill),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                if (denoiseBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent,
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("降噪中…", color = colors.textPrimary)
+                                } else {
+                                    Text("降噪", color = colors.textPrimary)
+                                }
+                            }
+                            OutlinedButton(
                                 onClick = { runTranscribeAll() },
-                                enabled = !asrBusy,
+                                enabled = !asrBusy && !denoiseBusy,
                                 shape = RoundedCornerShape(RunNoteRadii.pill),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
@@ -1502,14 +1568,63 @@ fun VoiceClipCard(
                         )
                     }
 
-                    if (clip.transcriptSegments.size > 1 && !compact) {
+                    val speakerOptions = remember(clip.transcriptSegments) {
+                        clip.transcriptSegments
+                            .map { it.speaker.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                    }
+                    val effectiveSpeaker = if (selectedSpeaker in speakerOptions) selectedSpeaker else ""
+                    val visibleTranscriptSegments = remember(clip.transcriptSegments, effectiveSpeaker) {
+                        if (effectiveSpeaker.isEmpty()) {
+                            clip.transcriptSegments
+                        } else {
+                            clip.transcriptSegments.filter { it.speaker.trim() == effectiveSpeaker }
+                        }
+                    }
+
+                    if (speakerOptions.isNotEmpty() && !compact) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val chipItems = listOf("" to "全部") + speakerOptions.map { it to it }
+                            for ((key, label) in chipItems) {
+                                val selected = effectiveSpeaker == key
+                                Surface(
+                                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                                    color = if (selected) colors.accentSoft else colors.bgInset,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) colors.accent else colors.borderSubtle,
+                                    ),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                                        .clickable { selectedSpeaker = key },
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) colors.accent else colors.textSecondary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if ((clip.transcriptSegments.size > 1 || speakerOptions.isNotEmpty()) && !compact) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            for (ts in clip.transcriptSegments.take(24)) {
+                            for (ts in visibleTranscriptSegments.take(36)) {
                                 Surface(
                                     shape = RoundedCornerShape(RunNoteRadii.pill),
                                     color = colors.bgInset,
@@ -1520,8 +1635,9 @@ fun VoiceClipCard(
                                             seekToGlobal(ts.startMs, autoPlay = true)
                                         },
                                 ) {
+                                    val spkPrefix = if (ts.speaker.isNotBlank()) "${ts.speaker} · " else ""
                                     Text(
-                                        text = "${formatAudioDurationMs(ts.startMs)} ${ts.text.take(12)}",
+                                        text = "${formatAudioDurationMs(ts.startMs)} $spkPrefix${ts.text.take(14)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.textSecondary,
                                         maxLines = 1,
