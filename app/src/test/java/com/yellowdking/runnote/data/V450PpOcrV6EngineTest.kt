@@ -5,13 +5,6 @@ import com.yellowdking.runnote.core.offline.OcrPreprocessEngine
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
 import com.yellowdking.runnote.core.offline.PpOcrV6Engine
 import com.yellowdking.runnote.core.offline.SlanetTableEngine
-import java.awt.BasicStroke
-import java.awt.Color
-import java.awt.Font
-import java.awt.Graphics2D
-import java.awt.GraphicsEnvironment
-import java.awt.RenderingHints
-import java.awt.image.BufferedImage
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -19,6 +12,146 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+
+/**
+ * Headless reflection wrapper around JDK `java.awt.image.BufferedImage` + `Graphics2D` so that
+ * `compileDebugUnitTestKotlin` compiles cleanly against AGP's `android.jar` bootclasspath (which
+ * omits `java.awt.*` stubs) while executing real anti-aliased TrueType font rendering on the host
+ * JDK 17 during `testDebugUnitTest`.
+ */
+private class HeadlessTestCanvas(val width: Int, val height: Int, bgArgb: Int) {
+    private val bufferedCls: Class<*>
+    private val g2dCls: Class<*>
+    private val colorCls: Class<*>
+    private val fontCls: Class<*>
+    private val strokeCls: Class<*>
+    private val hintsCls: Class<*>
+    private val imgObj: Any
+    private val gObj: Any
+
+    init {
+        System.setProperty("java.awt.headless", "true")
+        bufferedCls = Class.forName("java.awt.image.BufferedImage")
+        g2dCls = Class.forName("java.awt.Graphics2D")
+        colorCls = Class.forName("java.awt.Color")
+        fontCls = Class.forName("java.awt.Font")
+        strokeCls = Class.forName("java.awt.Stroke")
+        hintsCls = Class.forName("java.awt.RenderingHints")
+
+        val typeIntArgb = bufferedCls.getField("TYPE_INT_ARGB").getInt(null)
+        imgObj = bufferedCls
+            .getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance(width, height, typeIntArgb)
+        gObj = bufferedCls.getMethod("createGraphics").invoke(imgObj)
+
+        val setHint = g2dCls.getMethod("setRenderingHint", Class.forName("java.awt.RenderingHints\$Key"), Any::class.java)
+        setHint.invoke(gObj, hintsCls.getField("KEY_ANTIALIASING").get(null), hintsCls.getField("VALUE_ANTIALIAS_ON").get(null))
+        setHint.invoke(gObj, hintsCls.getField("KEY_TEXT_ANTIALIASING").get(null), hintsCls.getField("VALUE_TEXT_ANTIALIAS_ON").get(null))
+        setHint.invoke(gObj, hintsCls.getField("KEY_RENDERING").get(null), hintsCls.getField("VALUE_RENDER_QUALITY").get(null))
+
+        setColorArgb(bgArgb)
+        fillRect(0, 0, width, height)
+    }
+
+    fun setColor(r: Int, g: Int, b: Int, a: Int = 255) {
+        val c = colorCls
+            .getConstructor(
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+            .newInstance(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255), a.coerceIn(0, 255))
+        g2dCls.getMethod("setColor", colorCls).invoke(gObj, c)
+    }
+
+    fun setColorArgb(argb: Int) {
+        val a = (argb ushr 24) and 0xFF
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        setColor(r, g, b, a)
+    }
+
+    fun setBoldSansFont(sizePx: Int) {
+        val boldStyle = fontCls.getField("BOLD").getInt(null)
+        val font = fontCls
+            .getConstructor(String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance("SansSerif", boldStyle, sizePx)
+        g2dCls.getMethod("setFont", fontCls).invoke(gObj, font)
+    }
+
+    fun trySetCjkBoldFont(sampleChars: String, sizePx: Float): Boolean {
+        return try {
+            val geCls = Class.forName("java.awt.GraphicsEnvironment")
+            val ge = geCls.getMethod("getLocalGraphicsEnvironment").invoke(null)
+            val fonts = geCls.getMethod("getAllFonts").invoke(ge) as Array<*>
+            val canDisplay = fontCls.getMethod("canDisplay", Char::class.javaPrimitiveType)
+            val chosen = fonts.firstOrNull { f ->
+                f != null && sampleChars.all { ch -> canDisplay.invoke(f, ch) as Boolean }
+            } ?: return false
+            val boldStyle = fontCls.getField("BOLD").getInt(null)
+            val derived = fontCls
+                .getMethod("deriveFont", Int::class.javaPrimitiveType, Float::class.javaPrimitiveType)
+                .invoke(chosen, boldStyle, sizePx)
+            g2dCls.getMethod("setFont", fontCls).invoke(gObj, derived)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun setStrokeWidth(widthPx: Float) {
+        val basicStrokeCls = Class.forName("java.awt.BasicStroke")
+        val s = basicStrokeCls.getConstructor(Float::class.javaPrimitiveType).newInstance(widthPx)
+        g2dCls.getMethod("setStroke", strokeCls).invoke(gObj, s)
+    }
+
+    fun fillRect(x: Int, y: Int, w: Int, h: Int) {
+        g2dCls.getMethod(
+            "fillRect",
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        ).invoke(gObj, x, y, w, h)
+    }
+
+    fun drawLine(x1: Int, y1: Int, x2: Int, y2: Int) {
+        g2dCls.getMethod(
+            "drawLine",
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        ).invoke(gObj, x1, y1, x2, y2)
+    }
+
+    fun drawString(text: String, x: Int, y: Int) {
+        g2dCls.getMethod(
+            "drawString",
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        ).invoke(gObj, text, x, y)
+    }
+
+    fun finish(): ArgbImage {
+        g2dCls.getMethod("dispose").invoke(gObj)
+        val px = IntArray(width * height)
+        bufferedCls.getMethod(
+            "getRGB",
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            IntArray::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        ).invoke(imgObj, 0, 0, width, height, px, 0, width)
+        return ArgbImage(width, height, px)
+    }
+}
 
 class V450PpOcrV6EngineTest {
 
@@ -33,37 +166,15 @@ class V450PpOcrV6EngineTest {
         }
     }
 
-    private fun bufferedToArgb(img: BufferedImage): ArgbImage {
-        val w = img.width
-        val h = img.height
-        val px = IntArray(w * h)
-        img.getRGB(0, 0, w, h, px, 0, w)
-        return ArgbImage(w, h, px)
-    }
-
     private inline fun renderSyntheticImage(
         width: Int,
         height: Int,
         bgArgb: Int = 0xFFFFFFFF.toInt(),
-        draw: (Graphics2D) -> Unit,
+        draw: (HeadlessTestCanvas) -> Unit,
     ): ArgbImage {
-        val img = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
-        val g = img.createGraphics()
-        try {
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
-            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
-            val a = (bgArgb ushr 24) and 0xFF
-            val r = (bgArgb ushr 16) and 0xFF
-            val gr = (bgArgb ushr 8) and 0xFF
-            val b = bgArgb and 0xFF
-            g.color = Color(r, gr, b, a)
-            g.fillRect(0, 0, width, height)
-            draw(g)
-        } finally {
-            g.dispose()
-        }
-        return bufferedToArgb(img)
+        val canvas = HeadlessTestCanvas(width, height, bgArgb)
+        draw(canvas)
+        return canvas.finish()
     }
 
     @Test
@@ -78,8 +189,8 @@ class V450PpOcrV6EngineTest {
 
         // 1. Crisp English + numeric + mixed recognition
         val crispImg = renderSyntheticImage(720, 220) { g ->
-            g.color = Color(18, 20, 24)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 34)
+            g.setColor(18, 20, 24)
+            g.setBoldSansFont(34)
             g.drawString("RunNote 2026 Version 450", 36, 82)
             g.drawString("Invoice Total 9842 USD", 36, 156)
         }
@@ -94,15 +205,13 @@ class V450PpOcrV6EngineTest {
 
         // 2. Grayish low-contrast shadowed camera photo enhancement
         val shadowedImg = renderSyntheticImage(680, 180, bgArgb = 0xFFB0B2B5.toInt()) { g ->
-            // Simulate uneven camera lighting gradient across background
             for (x in 0 until 680 step 4) {
                 val shade = (145 + (x * 55) / 680).coerceIn(130, 205)
-                g.color = Color(shade, shade, shade)
+                g.setColor(shade, shade, shade)
                 g.fillRect(x, 0, 4, 180)
             }
-            // Low-contrast faded gray ink
-            g.color = Color(86, 88, 90)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 34)
+            g.setColor(86, 88, 90)
+            g.setBoldSansFont(34)
             g.drawString("Shadow Photo 7391", 40, 106)
         }
         val enhanced = OcrPreprocessEngine.maybeEnhanceLowContrastDocument(shadowedImg)
@@ -114,17 +223,15 @@ class V450PpOcrV6EngineTest {
         )
 
         // 3. Optional CJK Chinese recognition when a CJK font is installed on the host JVM
-        val cjkFont = runCatching {
-            GraphicsEnvironment.getLocalGraphicsEnvironment().allFonts.firstOrNull { f ->
-                f.canDisplay('润') && f.canDisplay('记') && f.canDisplay('识') && f.canDisplay('图')
-            }
-        }.getOrNull()
-        if (cjkFont != null) {
-            val cjkImg = renderSyntheticImage(680, 160) { g ->
-                g.color = Color(16, 18, 22)
-                g.font = cjkFont.deriveFont(Font.BOLD, 38f)
+        var hasCjk = false
+        val cjkImg = renderSyntheticImage(680, 160) { g ->
+            hasCjk = g.trySetCjkBoldFont("润记识图", 38f)
+            if (hasCjk) {
+                g.setColor(16, 18, 22)
                 g.drawString("润记识图 2026", 40, 98)
             }
+        }
+        if (hasCjk) {
             val cjkRes = PpOcrV6Engine.recognizeArgbImage(cjkImg, autoOrient = false)
             assertTrue(
                 "Expected Chinese characters and '2026' in '${cjkRes.text}'",
@@ -138,8 +245,8 @@ class V450PpOcrV6EngineTest {
     fun darkModeScreenshotAndTransparentWhiteInkAutoInversion() = runBlocking {
         // 1. Dark-mode screenshot (#121418 background with #F2F4F8 light text)
         val darkImg = renderSyntheticImage(720, 220, bgArgb = 0xFF121418.toInt()) { g ->
-            g.color = Color(0xF2, 0xF4, 0xF8)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 34)
+            g.setColor(0xF2, 0xF4, 0xF8)
+            g.setBoldSansFont(34)
             g.drawString("Dark Mode Terminal 8080", 36, 84)
             g.drawString("Night Capture Ready 37", 36, 158)
         }
@@ -153,8 +260,8 @@ class V450PpOcrV6EngineTest {
 
         // 2. White ink drawn on transparent dark-mode sketch canvas
         val transparentWhiteInk = renderSyntheticImage(560, 150, bgArgb = 0x00000000) { g ->
-            g.color = Color(248, 250, 252, 255)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 36)
+            g.setColor(248, 250, 252, 255)
+            g.setBoldSansFont(36)
             g.drawString("Sketch Ink 512", 40, 92)
         }
         val sketchRes = PpOcrV6Engine.recognizeArgbImage(transparentWhiteInk, autoOrient = false)
@@ -167,8 +274,8 @@ class V450PpOcrV6EngineTest {
     @Test
     fun rotated90And180ImagesAutoOrientUprightViaRapidOrientationOnnx() = runBlocking {
         val uprightPage = renderSyntheticImage(640, 480) { g ->
-            g.color = Color(20, 22, 26)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 27)
+            g.setColor(20, 22, 26)
+            g.setBoldSansFont(27)
             val lines = listOf(
                 "DOCUMENT CHAPTER ONE",
                 "System Architecture Overview 2026",
@@ -203,13 +310,10 @@ class V450PpOcrV6EngineTest {
 
     @Test
     fun tall4500pxLongScreenshotSeamCrossingAtY2048RecognizedOnceWithoutDuplication() = runBlocking {
-        // 800 x 4500 triggers overlapped 2048px window / 256px overlap slicing:
-        // Slice 0 = [0, 2048], Slice 1 = [1792, 3840], Slice 2 = [3584, 4500]
         val tallImg = renderSyntheticImage(800, 4500) { g ->
-            g.color = Color(18, 20, 24)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 34)
+            g.setColor(18, 20, 24)
+            g.setBoldSansFont(34)
             g.drawString("Top Banner Alpha 1001", 60, 260)
-            // Baseline at y = 2058 straddles y = 2048 directly (glyphs span y ~ 2026..2064)
             g.drawString("Seam Crossing Token 2048", 60, 2058)
             g.drawString("Bottom Footer Omega 9009", 60, 4180)
         }
@@ -237,13 +341,11 @@ class V450PpOcrV6EngineTest {
     fun twoColumnXyCutReadingOrderAndBorderedTableSlanetMarkdownReconstruction() = runBlocking {
         // Part A: Two-column XY-cut reading order (Column 1 top-to-bottom, then Column 2 top-to-bottom)
         val twoColImg = renderSyntheticImage(900, 420) { g ->
-            g.color = Color(18, 20, 24)
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 28)
-            // Left column (x = 40..390)
+            g.setColor(18, 20, 24)
+            g.setBoldSansFont(28)
             g.drawString("Left Column Line 11", 40, 100)
             g.drawString("Left Column Line 12", 40, 190)
             g.drawString("Left Column Line 13", 40, 280)
-            // Right column (x = 500..860) with clean vertical gutter x = 390..500
             g.drawString("Right Column Line 21", 500, 100)
             g.drawString("Right Column Line 22", 500, 190)
             g.drawString("Right Column Line 23", 500, 280)
@@ -272,12 +374,12 @@ class V450PpOcrV6EngineTest {
             arrayOf("Book", "5", "125"),
         )
         val tableImg = renderSyntheticImage(660, 324) { g ->
-            g.color = Color(25, 25, 25)
-            g.stroke = BasicStroke(2.2f)
+            g.setColor(25, 25, 25)
+            g.setStrokeWidth(2.2f)
             for (x in xs) g.drawLine(x, ys.first(), x, ys.last())
             for (y in ys) g.drawLine(xs.first(), y, xs.last(), y)
 
-            g.font = Font(Font.SANS_SERIF, Font.BOLD, 28)
+            g.setBoldSansFont(28)
             for (r in 0..2) {
                 for (c in 0..2) {
                     g.drawString(cells[r][c], xs[c] + 24, ys[r] + 56)
