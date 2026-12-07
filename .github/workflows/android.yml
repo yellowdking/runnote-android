@@ -50,7 +50,8 @@ jobs:
             app/src/main/assets/offline_diarization
             app/src/main/assets/offline_denoiser
             app/src/main/assets/offline_tts
-          key: android-offline-ai-v203-v2
+            app/src/main/assets/offline_mt
+          key: android-offline-ai-v203-v3
 
       - name: Fetch Bundled Offline ASR Engine & Models
         run: |
@@ -60,7 +61,11 @@ jobs:
             app/src/main/assets/offline_asr \
             app/src/main/assets/offline_diarization \
             app/src/main/assets/offline_denoiser \
-            app/src/main/assets/offline_tts
+            app/src/main/assets/offline_tts \
+            app/src/main/assets/offline_mt/mul-en \
+            app/src/main/assets/offline_mt/en-zh \
+            app/src/main/assets/offline_mt/en-ja \
+            app/src/main/assets/offline_mt/en-ko
           if [ ! -s app/libs/sherpa-onnx.aar ]; then
             curl -fL --retry 3 \
               "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar" \
@@ -115,12 +120,102 @@ jobs:
             done
             rm -rf "$TMP_TTS_DIR"
           fi
+          MUL_DIR="app/src/main/assets/offline_mt/mul-en"
+          if [ ! -s "$MUL_DIR/encoder.onnx" ] || [ ! -s "$MUL_DIR/decoder.onnx" ] || [ ! -s "$MUL_DIR/source.tsv" ] || [ ! -s "$MUL_DIR/meta.json" ]; then
+            TMP_MUL_DIR="$(mktemp -d)"
+            HF_MUL_BASE="https://huggingface.co/Xenova/opus-mt-mul-en/resolve/main"
+            curl -fL --retry 3 "$HF_MUL_BASE/onnx/encoder_model_quantized.onnx" -o "$MUL_DIR/encoder.onnx"
+            curl -fL --retry 3 "$HF_MUL_BASE/onnx/decoder_model_quantized.onnx" -o "$MUL_DIR/decoder.onnx"
+            curl -fL --retry 3 "$HF_MUL_BASE/tokenizer.json" -o "$TMP_MUL_DIR/tokenizer.json"
+            curl -fL --retry 3 "$HF_MUL_BASE/config.json" -o "$TMP_MUL_DIR/config.json"
+            python3 - "$TMP_MUL_DIR" "$MUL_DIR" <<'PY'
+          import json, os, sys
+          tmp_dir, out_dir = sys.argv[1], sys.argv[2]
+          with open(os.path.join(tmp_dir, "tokenizer.json"), "r", encoding="utf-8") as f:
+              tok = json.load(f)
+          with open(os.path.join(tmp_dir, "config.json"), "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          eos_id = int(cfg.get("eos_token_id", 0))
+          pad_id = int(cfg.get("pad_token_id", 64171))
+          dec_start_id = int(cfg.get("decoder_start_token_id", pad_id))
+          unk_id = int(tok.get("model", {}).get("unk_id", 1))
+          special_ids = {eos_id, pad_id, unk_id}
+          raw_vocab = tok["model"]["vocab"]
+          vocab_map = {}
+          tsv_lines = []
+          for idx, entry in enumerate(raw_vocab):
+              piece, score = entry[0], float(entry[1])
+              if piece not in vocab_map:
+                  vocab_map[piece] = idx
+              if idx not in special_ids and piece not in ("</s>", "<unk>", "<pad>") and "\t" not in piece and "\n" not in piece and "\r" not in piece:
+                  tsv_lines.append(f"{piece}\t{score}")
+          with open(os.path.join(out_dir, "source.tsv"), "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(tsv_lines) + "\n")
+          with open(os.path.join(out_dir, "vocab.json"), "w", encoding="utf-8", newline="\n") as f:
+              json.dump(vocab_map, f, ensure_ascii=False, separators=(",", ":"))
+          with open(os.path.join(out_dir, "target_vocab.json"), "w", encoding="utf-8", newline="\n") as f:
+              json.dump(vocab_map, f, ensure_ascii=False, separators=(",", ":"))
+          meta = {
+              "type": "marian_nonmerged",
+              "eosId": eos_id,
+              "padId": pad_id,
+              "decoderStartId": dec_start_id,
+              "unkId": unk_id,
+          }
+          with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8", newline="\n") as f:
+              json.dump(meta, f, separators=(",", ":"))
+          PY
+            rm -rf "$TMP_MUL_DIR"
+          fi
+          HF_BG_BASE="https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main"
+          for pair in en-zh en-ja en-ko; do
+            PAIR_DIR="app/src/main/assets/offline_mt/$pair"
+            if [ ! -s "$PAIR_DIR/encoder.onnx" ] || [ ! -s "$PAIR_DIR/decoder.onnx" ] || [ ! -s "$PAIR_DIR/source.tsv" ] || [ ! -s "$PAIR_DIR/meta.json" ]; then
+              TMP_BG_DIR="$(mktemp -d)"
+              curl -fL --retry 3 "$HF_BG_BASE/$pair/encoder_model.int8.onnx" -o "$PAIR_DIR/encoder.onnx"
+              curl -fL --retry 3 "$HF_BG_BASE/$pair/decoder_model_merged.int8.onnx" -o "$PAIR_DIR/decoder.onnx"
+              curl -fL --retry 3 "$HF_BG_BASE/$pair/source.tsv" -o "$PAIR_DIR/source.tsv"
+              curl -fL --retry 3 "$HF_BG_BASE/$pair/vocab.json" -o "$PAIR_DIR/vocab.json"
+              curl -fL --retry 3 "$HF_BG_BASE/$pair/target_vocab.json" -o "$PAIR_DIR/target_vocab.json"
+              curl -fL --retry 3 "$HF_BG_BASE/$pair/model.yml" -o "$TMP_BG_DIR/model.yml"
+              python3 - "$TMP_BG_DIR/model.yml" "$PAIR_DIR/target_vocab.json" "$PAIR_DIR/meta.json" <<'PY'
+          import json, os, re, sys
+          yml_path, tv_path, meta_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(tv_path, "r", encoding="utf-8") as f:
+              tv = json.load(f)
+          yml_text = open(yml_path, "r", encoding="utf-8").read() if os.path.isfile(yml_path) else ""
+          m_depth = re.search(r"dec-depth\s*:\s*(\d+)", yml_text)
+          m_dim = re.search(r"dim-emb\s*:\s*(\d+)", yml_text)
+          depth = int(m_depth.group(1)) if m_depth else 4
+          dim = int(m_dim.group(1)) if m_dim else 384
+          pad_id = int(tv["<pad>"])
+          eos_id = int(tv.get("</s>", 0))
+          unk_id = int(tv.get("<unk>", 1))
+          meta = {
+              "type": "bergamot_ssru",
+              "eosId": eos_id,
+              "padId": pad_id,
+              "decoderStartId": pad_id,
+              "unkId": unk_id,
+              "depth": depth,
+              "dim": dim,
+          }
+          with open(meta_path, "w", encoding="utf-8", newline="\n") as f:
+              json.dump(meta, f, separators=(",", ":"))
+          PY
+              rm -rf "$TMP_BG_DIR"
+            fi
+          done
           ls -lh \
             app/libs/sherpa-onnx.aar \
             app/src/main/assets/offline_asr/ \
             app/src/main/assets/offline_diarization/ \
             app/src/main/assets/offline_denoiser/ \
-            app/src/main/assets/offline_tts/
+            app/src/main/assets/offline_tts/ \
+            app/src/main/assets/offline_mt/mul-en/ \
+            app/src/main/assets/offline_mt/en-zh/ \
+            app/src/main/assets/offline_mt/en-ja/ \
+            app/src/main/assets/offline_mt/en-ko/
 
       - name: Run Unit Tests
         run: |

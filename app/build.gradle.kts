@@ -9,8 +9,8 @@ val appVersionName: String = rootProject.file("VERSION")
     .takeIf { it.isFile }
     ?.readText()
     ?.trim()
-    ?.ifEmpty { "4.3.0" }
-    ?: "4.3.0"
+    ?.ifEmpty { "4.3.1" }
+    ?: "4.3.1"
 
 android {
     namespace = "com.yellowdking.runnote"
@@ -20,8 +20,8 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 34
-        versionName = "4.3.0"
+        versionCode = 35
+        versionName = "4.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -98,11 +98,18 @@ android {
     }
 
     packaging {
+        jniLibs {
+            pickFirsts += setOf("**/libonnxruntime.so", "**/libonnxruntime4j_jni.so")
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
     }
+}
+
+configurations.matching { it.name.contains("UnitTest", ignoreCase = true) }.configureEach {
+    exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
 }
 
 dependencies {
@@ -135,13 +142,14 @@ dependencies {
     implementation(libs.androidx.camera.view)
 
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
-    implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:digital-ink-recognition:18.1.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     debugImplementation(libs.androidx.ui.tooling)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.20.0")
 }
