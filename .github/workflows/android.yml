@@ -47,12 +47,20 @@ jobs:
           path: |
             app/libs
             app/src/main/assets/offline_asr
-          key: android-offline-ai-v203-v1
+            app/src/main/assets/offline_diarization
+            app/src/main/assets/offline_denoiser
+            app/src/main/assets/offline_tts
+          key: android-offline-ai-v203-v2
 
       - name: Fetch Bundled Offline ASR Engine & Models
         run: |
           set -euo pipefail
-          mkdir -p app/libs app/src/main/assets/offline_asr
+          mkdir -p \
+            app/libs \
+            app/src/main/assets/offline_asr \
+            app/src/main/assets/offline_diarization \
+            app/src/main/assets/offline_denoiser \
+            app/src/main/assets/offline_tts
           if [ ! -s app/libs/sherpa-onnx.aar ]; then
             curl -fL --retry 3 \
               "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar" \
@@ -61,9 +69,9 @@ jobs:
           if [ ! -s app/src/main/assets/offline_asr/model.int8.onnx ] || [ ! -s app/src/main/assets/offline_asr/tokens.txt ]; then
             TMP_ASR_DIR="$(mktemp -d)"
             curl -fL --retry 3 \
-              "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2" \
-              -o "$TMP_ASR_DIR/paraformer.tar.bz2"
-            tar -xjf "$TMP_ASR_DIR/paraformer.tar.bz2" -C "$TMP_ASR_DIR"
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2" \
+              -o "$TMP_ASR_DIR/sensevoice.tar.bz2"
+            tar -xjf "$TMP_ASR_DIR/sensevoice.tar.bz2" -C "$TMP_ASR_DIR"
             MODEL_SRC="$(find "$TMP_ASR_DIR" -type f -name 'model.int8.onnx' | head -n 1)"
             TOKENS_SRC="$(find "$TMP_ASR_DIR" -type f -name 'tokens.txt' | head -n 1)"
             cp "$MODEL_SRC" app/src/main/assets/offline_asr/model.int8.onnx
@@ -75,7 +83,44 @@ jobs:
               "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx" \
               -o app/src/main/assets/offline_asr/silero_vad.int8.onnx
           fi
-          ls -lh app/libs/sherpa-onnx.aar app/src/main/assets/offline_asr/
+          if [ ! -s app/src/main/assets/offline_diarization/segmentation.int8.onnx ]; then
+            TMP_SEG_DIR="$(mktemp -d)"
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2" \
+              -o "$TMP_SEG_DIR/pyannote.tar.bz2"
+            tar -xjf "$TMP_SEG_DIR/pyannote.tar.bz2" -C "$TMP_SEG_DIR"
+            SEG_SRC="$(find "$TMP_SEG_DIR" -type f -name 'model.int8.onnx' | head -n 1)"
+            cp "$SEG_SRC" app/src/main/assets/offline_diarization/segmentation.int8.onnx
+            rm -rf "$TMP_SEG_DIR"
+          fi
+          if [ ! -s app/src/main/assets/offline_diarization/embedding.onnx ]; then
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx" \
+              -o app/src/main/assets/offline_diarization/embedding.onnx
+          fi
+          if [ ! -s app/src/main/assets/offline_denoiser/gtcrn_simple.onnx ]; then
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx" \
+              -o app/src/main/assets/offline_denoiser/gtcrn_simple.onnx
+          fi
+          if [ ! -s app/src/main/assets/offline_tts/model.int8.onnx ] || [ ! -s app/src/main/assets/offline_tts/voices.bin ]; then
+            TMP_TTS_DIR="$(mktemp -d)"
+            curl -fL --retry 3 \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2" \
+              -o "$TMP_TTS_DIR/kokoro.tar.bz2"
+            tar -xjf "$TMP_TTS_DIR/kokoro.tar.bz2" -C "$TMP_TTS_DIR"
+            for fname in model.int8.onnx voices.bin tokens.txt lexicon-us-en.txt lexicon-zh.txt phone-zh.fst date-zh.fst number-zh.fst; do
+              FSRC="$(find "$TMP_TTS_DIR" -maxdepth 3 -type f -name "$fname" | head -n 1)"
+              cp "$FSRC" "app/src/main/assets/offline_tts/$fname"
+            done
+            rm -rf "$TMP_TTS_DIR"
+          fi
+          ls -lh \
+            app/libs/sherpa-onnx.aar \
+            app/src/main/assets/offline_asr/ \
+            app/src/main/assets/offline_diarization/ \
+            app/src/main/assets/offline_denoiser/ \
+            app/src/main/assets/offline_tts/
 
       - name: Run Unit Tests
         run: |

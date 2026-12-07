@@ -9,8 +9,8 @@ val appVersionName: String = rootProject.file("VERSION")
     .takeIf { it.isFile }
     ?.readText()
     ?.trim()
-    ?.ifEmpty { "4.2.0" }
-    ?: "4.2.0"
+    ?.ifEmpty { "4.3.0" }
+    ?: "4.3.0"
 
 android {
     namespace = "com.yellowdking.runnote"
@@ -20,8 +20,8 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "4.2.0"
+        versionCode = 34
+        versionName = "4.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -90,7 +90,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("onnx", "ort", "bin", "tflite")
+        noCompress += listOf("onnx", "ort", "bin", "tflite", "fst")
     }
 
     testOptions {
@@ -136,6 +136,8 @@ dependencies {
 
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
+    implementation("com.google.mlkit:digital-ink-recognition:18.1.0")
 
     debugImplementation(libs.androidx.ui.tooling)
 
