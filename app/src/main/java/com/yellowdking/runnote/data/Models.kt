@@ -52,30 +52,21 @@ data class Notebook(
     val color: String = "#4B8B78",
 )
 
-fun normalizeOcrMode(raw: String?): String = RelayGateManager.normalizeMode(raw)
+fun normalizeOcrMode(@Suppress("UNUSED_PARAMETER") raw: String?): String =
+    RelayGateManager.MODE_OFFLINE
 
 @Serializable
 data class OcrConfig(
     val host: String = "",
-    val port: Int = DEFAULT_OCR_PORT,
+    val port: Int = 0,
     val autoIndex: Boolean = true,
-    val mode: String = "builtin",
+    val mode: String = RelayGateManager.MODE_OFFLINE,
 ) {
     val configured: Boolean
-        get() = when (normalizeOcrMode(mode)) {
-            RelayGateManager.MODE_OFFLINE -> true
-            "builtin_cn" -> OcrClient.hasBuiltinOcr()
-            "custom" -> host.isNotBlank()
-            else -> false
-        }
+        get() = true
 }
 
-fun OcrConfig.effectiveEndpoint(): Pair<String, Int> =
-    when (normalizeOcrMode(mode)) {
-        "builtin_cn" -> OcrClient.unsealBuiltinEndpoint()
-        "custom" -> host to port
-        else -> "" to DEFAULT_OCR_PORT
-    }
+fun OcrConfig.effectiveEndpoint(): Pair<String, Int> = "" to 0
 
 @Serializable
 data class AppConfig(
@@ -1985,4 +1976,3 @@ fun countVisibleBodyChars(blocks: List<NoteBodyBlock>): Int {
     }
     return total
 }
-
