@@ -572,8 +572,8 @@ class VaultManager internal constructor(
             try {
                 val loaded = VaultCrypto.decryptJson<AppConfig>(configFile.readBytes(), unwrapped, VaultCrypto.KIND_CONFIG, "config")
                 loaded.copy(
-                    ocr = loaded.ocr.copy(mode = normalizeOcrMode(loaded.ocr.mode)),
-                    voice = loaded.voice.copy(mode = normalizeVoiceMode(loaded.voice.mode)),
+                    ocr = loaded.ocr.copy(host = "", port = 0, mode = normalizeOcrMode(loaded.ocr.mode)),
+                    voice = loaded.voice.copy(host = "", port = 0, mode = normalizeVoiceMode(loaded.voice.mode)),
                 )
             } catch (e: VaultCorruptionException) {
                 DiagLogger.recordError("VAULT-CONFIG-CORRUPT", "配置损坏已隔离: ${configFile.absolutePath}", e)
@@ -836,40 +836,25 @@ class VaultManager internal constructor(
         requireUnlocked()
         val updated = update(config)
         config = updated.copy(
-            ocr = updated.ocr.copy(mode = normalizeOcrMode(updated.ocr.mode)),
-            voice = updated.voice.copy(mode = normalizeVoiceMode(updated.voice.mode)),
+            ocr = updated.ocr.copy(host = "", port = 0, mode = normalizeOcrMode(updated.ocr.mode)),
+            voice = updated.voice.copy(host = "", port = 0, mode = normalizeVoiceMode(updated.voice.mode)),
         )
         persistConfig()
         config
     }
 
     fun saveOcrConfig(
-        host: String,
-        port: Int = DEFAULT_OCR_PORT,
+        @Suppress("UNUSED_PARAMETER") host: String = "",
+        @Suppress("UNUSED_PARAMETER") port: Int = 0,
         autoIndex: Boolean = true,
-        mode: String = "builtin",
+        mode: String = "offline",
     ): OcrConfig = lock.withLock {
         requireUnlocked()
-        val cleanMode = normalizeOcrMode(mode)
-        val parsed = if (cleanMode != "custom") {
-            try {
-                OcrClient.parseOcrEndpoint(host, port)
-            } catch (_: IllegalArgumentException) {
-                ParsedOcrEndpoint(
-                    host = config.ocr.host,
-                    port = config.ocr.port,
-                    scheme = "http",
-                    baseUrl = "",
-                )
-            }
-        } else {
-            OcrClient.parseOcrEndpoint(host, port)
-        }
         val next = OcrConfig(
-            host = parsed.host,
-            port = parsed.port,
+            host = "",
+            port = 0,
             autoIndex = autoIndex,
-            mode = cleanMode,
+            mode = normalizeOcrMode(mode),
         )
         config = config.copy(ocr = next)
         persistConfig()
@@ -877,30 +862,15 @@ class VaultManager internal constructor(
     }
 
     fun saveVoiceConfig(
-        host: String,
-        port: Int = DEFAULT_VOICE_PORT,
-        mode: String = "builtin",
+        @Suppress("UNUSED_PARAMETER") host: String = "",
+        @Suppress("UNUSED_PARAMETER") port: Int = 0,
+        mode: String = "offline",
     ): VoiceConfig = lock.withLock {
         requireUnlocked()
-        val cleanMode = normalizeVoiceMode(mode)
-        val parsed = if (cleanMode != "custom") {
-            try {
-                VoiceClient.parseVoiceEndpoint(host, port)
-            } catch (_: IllegalArgumentException) {
-                ParsedVoiceEndpoint(
-                    host = config.voice.host,
-                    port = config.voice.port,
-                    scheme = "http",
-                    baseUrl = "",
-                )
-            }
-        } else {
-            VoiceClient.parseVoiceEndpoint(host, port)
-        }
         val next = VoiceConfig(
-            host = parsed.host,
-            port = parsed.port,
-            mode = cleanMode,
+            host = "",
+            port = 0,
+            mode = normalizeVoiceMode(mode),
         )
         config = config.copy(voice = next)
         persistConfig()
@@ -1355,7 +1325,7 @@ class VaultManager internal constructor(
         }
     }
 
-    fun deleteNote(noteId: String, permanent: Boolean = false) = lock.withLock {
+    fun deleteNote(noteId: String, permanent: Boolean = false): Unit = lock.withLock {
         requireUnlocked()
         val path = noteFile(noteId)
         if (permanent) {
@@ -1374,6 +1344,7 @@ class VaultManager internal constructor(
             val cur = getNote(noteId)
             saveNote(cur.copy(trashed = true, trashedAt = utcNowIso(), pinned = false), skipAutoHistory = true)
         }
+        Unit
     }
 
     fun restoreNote(noteId: String): NoteSummary = lock.withLock {
@@ -1668,7 +1639,7 @@ class VaultManager internal constructor(
         }
     }
 
-    fun recordNoteOcrAsset(noteId: String, assetId: String) = lock.withLock {
+    fun recordNoteOcrAsset(noteId: String, assetId: String): Unit = lock.withLock {
         withDek { key ->
             val aid = assetId.trim().lowercase()
             if (!ASSET_ID_REGEX.matches(aid) || noteId !in index) return@withDek
@@ -1679,6 +1650,7 @@ class VaultManager internal constructor(
                 VaultCrypto.atomicWriteBytes(noteFile(noteId), VaultCrypto.encryptJson(updated, key, VaultCrypto.KIND_NOTE, noteId))
             }
         }
+        Unit
     }
 
     // ---- Version History ----
@@ -1792,11 +1764,12 @@ class VaultManager internal constructor(
 
     // ---- Sync State & Deterministic 3-Way Merge ----
 
-    fun saveSyncState(blob: ByteArray) = lock.withLock {
+    fun saveSyncState(blob: ByteArray): Unit = lock.withLock {
         withDek { key ->
             val enc = VaultCrypto.encryptEnvelope(blob, key, VaultCrypto.KIND_SYNC_STATE, "sync_state", compress = true)
             VaultCrypto.atomicWriteBytes(syncStateFile, enc)
         }
+        Unit
     }
 
     fun loadSyncState(): ByteArray? = lock.withLock {
