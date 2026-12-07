@@ -359,6 +359,8 @@ fun KnowledgeGraphScreen(
                         text = "图谱",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 },
                 actions = {

@@ -109,6 +109,8 @@ fun NoteTypeBadge(
                 text = noteTypeLabel(type),
                 style = MaterialTheme.typography.labelSmall,
                 color = tint,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
@@ -144,7 +146,7 @@ fun PillToggleGroup(
                         .clickable { onSelect(key) },
                 ) {
                     Box(
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -153,6 +155,7 @@ fun PillToggleGroup(
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (selected) colors.textPrimary else colors.textSecondary,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }

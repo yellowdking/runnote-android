@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.core.relay.SevenTapDetector
@@ -147,9 +148,10 @@ fun RelayModeSelectorCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -158,6 +160,8 @@ fun RelayModeSelectorCard(
                     text = statusText,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Row(
@@ -169,7 +173,12 @@ fun RelayModeSelectorCard(
                     enabled = !busy,
                     onClick = onTestClick,
                 ) {
-                    Text("测试", color = colors.accent)
+                    Text(
+                        text = "测试",
+                        color = colors.accent,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
