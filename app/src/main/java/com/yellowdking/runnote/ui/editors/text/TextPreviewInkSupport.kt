@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -51,6 +52,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -271,6 +274,7 @@ internal fun TextLockedPreviewSection(
     docAttachments: List<DocAttachmentData>,
     videoAttachments: List<VideoAttachmentData> = emptyList(),
     voiceConfig: VoiceConfig = VoiceConfig(),
+    ocrBusyAssetId: String? = null,
     onPreviewAssetItem: (TextEmbedItem) -> Unit,
     onToggleTodoLine: (Int) -> Unit,
     onUpdateDoc: (DocAttachmentData) -> Unit,
@@ -279,6 +283,9 @@ internal fun TextLockedPreviewSection(
     onResizeImageStart: (() -> Unit)? = null,
     onResizeImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, wrapMode: String, nextWidthPercent: Int) -> Unit)? = null,
     onResizeUnreferencedAsset: ((assetId: String, nextWidthPercent: Int) -> Unit)? = null,
+    onWrapImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, currentWidthPercent: Int, nextWrapMode: String) -> Unit)? = null,
+    onWrapUnreferencedAsset: ((assetId: String, nextWrapMode: String) -> Unit)? = null,
+    onOcrAsset: ((assetId: String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var inkTool by remember { mutableStateOf("browse") }
@@ -370,11 +377,14 @@ internal fun TextLockedPreviewSection(
                 docAttachments = docAttachments,
                 videoAttachments = videoAttachments,
                 voiceConfig = voiceConfig,
+                ocrBusyAssetId = ocrBusyAssetId,
                 onUpdateDoc = onUpdateDoc,
                 onUpdateVideo = onUpdateVideo,
                 onOpenWikiLink = onOpenWikiLink,
                 onResizeImageStart = if (inkTool == "browse") onResizeImageStart else null,
                 onResizeImageAtLine = if (inkTool == "browse") onResizeImageAtLine else null,
+                onWrapImageAtLine = if (inkTool == "browse") onWrapImageAtLine else null,
+                onOcrAsset = if (inkTool == "browse") onOcrAsset else null,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -390,9 +400,20 @@ internal fun TextLockedPreviewSection(
                             assetId = item.assetId,
                             vault = vault,
                             onClick = { onPreviewAssetItem(item) },
+                            ocrBusy = ocrBusyAssetId != null && ocrBusyAssetId.equals(item.assetId, ignoreCase = true),
                             onResizeStart = if (inkTool == "browse") onResizeImageStart else null,
                             onResizeChange = if (inkTool == "browse" && onResizeUnreferencedAsset != null) {
                                 { nextPct -> onResizeUnreferencedAsset(item.assetId, nextPct) }
+                            } else {
+                                null
+                            },
+                            onWrapChange = if (inkTool == "browse" && onWrapUnreferencedAsset != null) {
+                                { nextWrap -> onWrapUnreferencedAsset(item.assetId, nextWrap) }
+                            } else {
+                                null
+                            },
+                            onLongPressOcr = if (inkTool == "browse" && onOcrAsset != null) {
+                                { onOcrAsset(item.assetId) }
                             } else {
                                 null
                             },
@@ -427,11 +448,14 @@ internal fun MarkdownPreviewView(
     docAttachments: List<DocAttachmentData> = emptyList(),
     videoAttachments: List<VideoAttachmentData> = emptyList(),
     voiceConfig: VoiceConfig = VoiceConfig(),
+    ocrBusyAssetId: String? = null,
     onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
     onUpdateVideo: ((VideoAttachmentData) -> Unit)? = null,
     onOpenWikiLink: ((String) -> Unit)? = null,
     onResizeImageStart: (() -> Unit)? = null,
     onResizeImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, wrapMode: String, nextWidthPercent: Int) -> Unit)? = null,
+    onWrapImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, currentWidthPercent: Int, nextWrapMode: String) -> Unit)? = null,
+    onOcrAsset: ((assetId: String) -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     if (markdown.isBlank()) {
@@ -443,10 +467,19 @@ internal fun MarkdownPreviewView(
         )
         return
     }
+    val parentContainerBounds = LocalNoteBodyContainerBounds.current
+    var measuredBounds by remember { mutableStateOf(NoteBodyContainerBounds()) }
+    val effectiveBounds = if (parentContainerBounds.widthPx > 1f) parentContainerBounds else measuredBounds
     val highlightBg = colors.amber.copy(alpha = 0.28f)
     val lines = remember(markdown) { markdown.split('\n') }
+    CompositionLocalProvider(LocalNoteBodyContainerBounds provides effectiveBounds) {
     Column(
-        modifier = modifier,
+        modifier = modifier.onGloballyPositioned { coords ->
+            measuredBounds = NoteBodyContainerBounds(
+                leftInRootPx = coords.positionInRoot().x,
+                widthPx = coords.size.width.toFloat(),
+            )
+        },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         var inCodeBlock = false
@@ -717,19 +750,25 @@ internal fun MarkdownPreviewView(
                     }
                 }
 
-                if (textWithoutImages.isEmpty() && imgMatches.size == 1 && idx + 1 < lines.size) {
+                if (textWithoutImages.isEmpty() && imgMatches.size == 1) {
                     val onlyMatch = imgMatches[0]
                     val (baseAlt, imgW, imgWrap) = parseImageAltMeta(onlyMatch.groupValues[1])
                     val onlyAid = onlyMatch.groupValues[2]
-                    val nextRaw = lines[idx + 1].trim()
+                    val pairedLineIdx = when {
+                        idx + 1 < lines.size && lines[idx + 1].trim().isNotEmpty() -> idx + 1
+                        idx + 2 < lines.size && lines[idx + 1].trim().isEmpty() && lines[idx + 2].trim().isNotEmpty() -> idx + 2
+                        else -> -1
+                    }
+                    val nextRaw = if (pairedLineIdx >= 0) lines[pairedLineIdx].trim() else ""
                     if (
                         onlyAid.isNotBlank() &&
                         (imgWrap == "left" || imgWrap == "right") &&
+                        pairedLineIdx >= 0 &&
                         nextRaw.isNotEmpty() &&
                         !nextRaw.startsWith("```") &&
                         !PREVIEW_HR_LINE_REGEX.matches(nextRaw) &&
                         !PREVIEW_INLINE_IMAGE_REGEX.containsMatchIn(nextRaw) &&
-                        !(idx + 2 < lines.size && isGfmTableSeparator(lines[idx + 2]))
+                        !(pairedLineIdx + 1 < lines.size && isGfmTableSeparator(lines[pairedLineIdx + 1]))
                     ) {
                         var wrapPinching by remember(onlyAid, lineIdx) { mutableStateOf(false) }
                         var liveWrapPct by remember(onlyAid, lineIdx) { mutableFloatStateOf(imgW.coerceIn(20, 65).toFloat()) }
@@ -747,6 +786,19 @@ internal fun MarkdownPreviewView(
                         } else {
                             null
                         }
+                        val wrapCb: ((String) -> Unit)? = if (!readOnly && onWrapImageAtLine != null) {
+                            { nextWrap ->
+                                onWrapImageAtLine(lineIdx, onlyMatch.range, baseAlt, onlyAid, imgW, nextWrap)
+                            }
+                        } else {
+                            null
+                        }
+                        val ocrCb: (() -> Unit)? = if (!readOnly && onOcrAsset != null) {
+                            { onOcrAsset(onlyAid) }
+                        } else {
+                            null
+                        }
+                        val isBusy = ocrBusyAssetId != null && ocrBusyAssetId.equals(onlyAid, ignoreCase = true)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -762,12 +814,15 @@ internal fun MarkdownPreviewView(
                                         wrapMode = imgWrap,
                                         fillContainerWidth = true,
                                         initialWidthPercent = imgW,
+                                        ocrBusy = isBusy,
                                         onResizeStart = if (!readOnly) onResizeImageStart else null,
                                         onLivePctChange = { pct, active ->
                                             wrapPinching = active
                                             liveWrapPct = pct.coerceIn(20f, 65f)
                                         },
                                         onResizeChange = resizeCb,
+                                        onWrapChange = wrapCb,
+                                        onLongPressOcr = ocrCb,
                                     )
                                 }
                                 WikiLinkAnnotatedText(
@@ -794,17 +849,20 @@ internal fun MarkdownPreviewView(
                                         wrapMode = imgWrap,
                                         fillContainerWidth = true,
                                         initialWidthPercent = imgW,
+                                        ocrBusy = isBusy,
                                         onResizeStart = if (!readOnly) onResizeImageStart else null,
                                         onLivePctChange = { pct, active ->
                                             wrapPinching = active
                                             liveWrapPct = pct.coerceIn(20f, 65f)
                                         },
                                         onResizeChange = resizeCb,
+                                        onWrapChange = wrapCb,
+                                        onLongPressOcr = ocrCb,
                                     )
                                 }
                             }
                         }
-                        idx += 2
+                        idx = pairedLineIdx + 1
                         continue
                     }
                 }
@@ -813,21 +871,44 @@ internal fun MarkdownPreviewView(
                     val (baseAlt, imgW, imgWrap) = parseImageAltMeta(match.groupValues[1])
                     val assetId = match.groupValues[2]
                     if (assetId.isNotBlank()) {
-                        InlineAssetImageBlock(
-                            assetId = assetId,
-                            vault = vault,
-                            onClick = { onPreviewAsset(assetId) },
-                            widthFraction = (imgW.coerceIn(20, 100)) / 100f,
-                            wrapMode = "none",
-                            onResizeStart = if (!readOnly) onResizeImageStart else null,
-                            onResizeChange = if (!readOnly && onResizeImageAtLine != null) {
-                                { nextPct ->
-                                    onResizeImageAtLine(lineIdx, match.range, baseAlt, assetId, imgWrap, nextPct)
-                                }
-                            } else {
-                                null
+                        val isSideAligned = imgWrap == "left" || imgWrap == "right"
+                        val effW = if (isSideAligned) imgW.coerceIn(20, 65) else imgW.coerceIn(20, 100)
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = when (imgWrap) {
+                                "right" -> Alignment.CenterEnd
+                                else -> Alignment.CenterStart
                             },
-                        )
+                        ) {
+                            InlineAssetImageBlock(
+                                assetId = assetId,
+                                vault = vault,
+                                onClick = { onPreviewAsset(assetId) },
+                                widthFraction = effW / 100f,
+                                wrapMode = if (isSideAligned) imgWrap else "none",
+                                ocrBusy = ocrBusyAssetId != null && ocrBusyAssetId.equals(assetId, ignoreCase = true),
+                                onResizeStart = if (!readOnly) onResizeImageStart else null,
+                                onResizeChange = if (!readOnly && onResizeImageAtLine != null) {
+                                    { nextPct ->
+                                        onResizeImageAtLine(lineIdx, match.range, baseAlt, assetId, imgWrap, nextPct)
+                                    }
+                                } else {
+                                    null
+                                },
+                                onWrapChange = if (!readOnly && onWrapImageAtLine != null) {
+                                    { nextWrap ->
+                                        onWrapImageAtLine(lineIdx, match.range, baseAlt, assetId, imgW, nextWrap)
+                                    }
+                                } else {
+                                    null
+                                },
+                                onLongPressOcr = if (!readOnly && onOcrAsset != null) {
+                                    { onOcrAsset(assetId) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
                     }
                 }
                 for (vm in voiceMatches) {
@@ -888,6 +969,7 @@ internal fun MarkdownPreviewView(
                 )
             }
         }
+    }
     }
 }
 
