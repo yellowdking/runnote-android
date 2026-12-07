@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.core.links.BacklinkEntry
 import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
 import com.yellowdking.runnote.core.links.NoteLinkRef
+import com.yellowdking.runnote.core.search.SemanticVisionEngine
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
@@ -364,52 +365,99 @@ internal fun BacklinksFooterSection(
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
     var backlinks by remember(noteId) { mutableStateOf<List<BacklinkEntry>>(emptyList()) }
+    var relatedNotes by remember(noteId) { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var expanded by rememberSaveable(noteId) { mutableStateOf(defaultExpanded) }
+    var relatedExpanded by rememberSaveable("rel_$noteId") { mutableStateOf(defaultExpanded) }
 
     LaunchedEffect(noteId, vault.stateEpoch) {
         host.awaitPendingSave?.invoke()
-        val loaded = withContext(Dispatchers.IO) {
-            runCatching { NoteLinkGraphEngine.getRelationsForNote(vault, noteId).backlinks }
+        val (loadedBacklinks, loadedRelated) = withContext(Dispatchers.IO) {
+            val bl = runCatching { NoteLinkGraphEngine.getRelationsForNote(vault, noteId).backlinks }
                 .getOrDefault(emptyList())
+            val rel = runCatching { SemanticVisionEngine.computeRelatedNotes(vault, noteId, limit = 4) }
+                .getOrDefault(emptyList())
+            bl to rel
         }
-        backlinks = loaded
+        backlinks = loadedBacklinks
+        relatedNotes = loadedRelated
     }
 
-    if (backlinks.isEmpty()) return
+    if (backlinks.isEmpty() && relatedNotes.isEmpty()) return
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(RunNoteRadii.xs))
-                .clickable { expanded = !expanded }
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = colors.textSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = "反向链接 (${backlinks.size})",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textSecondary,
-            )
+        if (backlinks.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(RunNoteRadii.xs))
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "反向链接 (${backlinks.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textSecondary,
+                    )
+                }
+                if (expanded) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (entry in backlinks) {
+                            BacklinkChip(entry = entry, onClick = { onOpenBacklink(entry.sourceNoteId) })
+                        }
+                    }
+                }
+            }
         }
-        if (expanded) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for (entry in backlinks) {
-                    BacklinkChip(entry = entry, onClick = { onOpenBacklink(entry.sourceNoteId) })
+
+        if (relatedNotes.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(RunNoteRadii.xs))
+                        .clickable { relatedExpanded = !relatedExpanded }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = if (relatedExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "相关推荐",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textSecondary,
+                    )
+                }
+                if (relatedExpanded) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (item in relatedNotes) {
+                            RelatedNoteChip(summary = item, onClick = { onOpenBacklink(item.id) })
+                        }
+                    }
                 }
             }
         }
@@ -427,18 +475,28 @@ internal fun CompactBacklinksBar(
     val colors = RunNoteTheme.colors
     val host = LocalEditorChromeHost.current
     var backlinks by remember(noteId) { mutableStateOf<List<BacklinkEntry>>(emptyList()) }
+    var relatedNotes by remember(noteId) { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var expanded by rememberSaveable(noteId) { mutableStateOf(true) }
 
     LaunchedEffect(noteId, vault.stateEpoch) {
         host.awaitPendingSave?.invoke()
-        val loaded = withContext(Dispatchers.IO) {
-            runCatching { NoteLinkGraphEngine.getRelationsForNote(vault, noteId).backlinks }
+        val (loadedBl, loadedRel) = withContext(Dispatchers.IO) {
+            val bl = runCatching { NoteLinkGraphEngine.getRelationsForNote(vault, noteId).backlinks }
                 .getOrDefault(emptyList())
+            val rel = runCatching { SemanticVisionEngine.computeRelatedNotes(vault, noteId, limit = 4) }
+                .getOrDefault(emptyList())
+            bl to rel
         }
-        backlinks = loaded
+        backlinks = loadedBl
+        relatedNotes = loadedRel
     }
 
-    if (backlinks.isEmpty()) return
+    if (backlinks.isEmpty() && relatedNotes.isEmpty()) return
+
+    val headerLabel = when {
+        backlinks.isNotEmpty() -> "反向链接 ${backlinks.size}"
+        else -> "相关推荐"
+    }
 
     Row(
         modifier = modifier
@@ -467,7 +525,7 @@ internal fun CompactBacklinksBar(
                     modifier = Modifier.size(14.dp),
                 )
                 Text(
-                    text = "反向链接 ${backlinks.size}",
+                    text = headerLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
                     maxLines = 1,
@@ -484,6 +542,12 @@ internal fun CompactBacklinksBar(
             ) {
                 for (entry in backlinks) {
                     BacklinkChip(entry = entry, onClick = { onOpenBacklink(entry.sourceNoteId) })
+                }
+                if (backlinks.isNotEmpty() && relatedNotes.isNotEmpty()) {
+                    Text("· 相关推荐", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                }
+                for (item in relatedNotes) {
+                    RelatedNoteChip(summary = item, onClick = { onOpenBacklink(item.id) })
                 }
             }
         }
@@ -522,6 +586,42 @@ private fun BacklinkChip(
             )
             Text(
                 text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RelatedNoteChip(
+    summary: NoteSummary,
+    onClick: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.pill),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = Modifier
+            .clip(RoundedCornerShape(RunNoteRadii.pill))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = noteTypeIcon(summary.type),
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = summary.title.ifBlank { "未命名笔记" },
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.textPrimary,
                 maxLines = 1,

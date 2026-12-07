@@ -355,10 +355,10 @@ internal fun OcrDualModeResultSheet(
             var lastErr = ""
             withContext(Dispatchers.IO) {
                 for (item in session.payloads) {
-                    val reqFmt = if (nextMode == "markdown" && OcrClient.isLongScreenshot(item.bytes)) {
-                        "text"
-                    } else {
-                        nextMode
+                    val reqFmt = when {
+                        nextMode == "markdown" && OcrClient.isLongScreenshot(item.bytes) -> "text"
+                        nextMode == "markdown" && !OcrClient.isPdfPayload(item.bytes, item.mime) -> "table"
+                        else -> nextMode
                     }
                     val res = runCatching {
                         OcrClient.recognizeBytes(
@@ -459,7 +459,7 @@ internal fun OcrDualModeResultSheet(
                         }
                     }
                     PillToggleGroup(
-                        options = listOf("text" to "文本", "markdown" to "表格"),
+                        options = listOf("text" to "文本", "markdown" to "识表"),
                         selectedKey = selectedMode,
                         onSelect = { selectMode(it) },
                         modifier = Modifier.width(124.dp),
@@ -599,6 +599,7 @@ internal fun EmbedPickerThumb(
     vault: VaultManager,
     onClick: () -> Unit,
     onRectify: (() -> Unit)? = null,
+    onRecognizeTable: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     var bitmap by remember(assetId) { mutableStateOf<ImageBitmap?>(null) }
@@ -623,7 +624,7 @@ internal fun EmbedPickerThumb(
                 .clip(RoundedCornerShape(RunNoteRadii.card))
                 .combinedClickable(
                     onClick = onClick,
-                    onLongClick = if (onRectify != null) { { showMenu = true } } else null,
+                    onLongClick = if (onRectify != null || onRecognizeTable != null) { { showMenu = true } } else null,
                 ),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
@@ -651,18 +652,29 @@ internal fun EmbedPickerThumb(
                 }
             }
         }
-        if (onRectify != null) {
+        if (onRectify != null || onRecognizeTable != null) {
             DropdownMenu(
                 expanded = showMenu,
                 onDismissRequest = { showMenu = false },
             ) {
-                DropdownMenuItem(
-                    text = { Text("区域矫正") },
-                    onClick = {
-                        showMenu = false
-                        onRectify()
-                    },
-                )
+                if (onRecognizeTable != null) {
+                    DropdownMenuItem(
+                        text = { Text("识表") },
+                        onClick = {
+                            showMenu = false
+                            onRecognizeTable()
+                        },
+                    )
+                }
+                if (onRectify != null) {
+                    DropdownMenuItem(
+                        text = { Text("区域矫正") },
+                        onClick = {
+                            showMenu = false
+                            onRectify()
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("识图") },
                     onClick = {
@@ -684,6 +696,7 @@ internal fun EmbedImageCard(
     onPreview: () -> Unit,
     onOcr: () -> Unit,
     onRectify: (() -> Unit)? = null,
+    onRecognizeTable: (() -> Unit)? = null,
     onRemove: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
@@ -778,18 +791,29 @@ internal fun EmbedImageCard(
             }
         }
 
-        if (onRectify != null) {
+        if (onRectify != null || onRecognizeTable != null) {
             DropdownMenu(
                 expanded = showMenu,
                 onDismissRequest = { showMenu = false },
             ) {
-                DropdownMenuItem(
-                    text = { Text("区域矫正") },
-                    onClick = {
-                        showMenu = false
-                        onRectify()
-                    },
-                )
+                if (onRecognizeTable != null) {
+                    DropdownMenuItem(
+                        text = { Text("识表") },
+                        onClick = {
+                            showMenu = false
+                            onRecognizeTable()
+                        },
+                    )
+                }
+                if (onRectify != null) {
+                    DropdownMenuItem(
+                        text = { Text("区域矫正") },
+                        onClick = {
+                            showMenu = false
+                            onRectify()
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("识图") },
                     onClick = {
