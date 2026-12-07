@@ -191,6 +191,8 @@ fun TodoBoardScreen(
                         text = "待办",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 },
             )
