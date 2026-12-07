@@ -9,14 +9,7 @@ import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
-import android.os.SystemClock
 import com.google.android.gms.tasks.Tasks
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.common.model.RemoteModelManager
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.TranslateRemoteModel
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
@@ -45,9 +38,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -62,9 +53,9 @@ data class OfflineOcrResult(
 
 /**
  * Built-in 100% on-device AI engine for RunNote Android:
- * 1. Offline Chinese + English OCR via Google ML Kit bundled TextRecognition v2.
- * 2. Offline Mandarin ASR + timestamps via Sherpa-ONNX v2.0.3 (Paraformer int8 + Silero VAD int8).
- * 3. Offline 4-language neural translation (`zh`, `en`, `ja`, `ko`) via Google ML Kit On-Device Translation.
+ * 1. Bundled offline Chinese + English OCR.
+ * 2. Direct-loaded bundled offline speech recognition + timestamps.
+ * 3. Direct-loaded bundled offline 4-language neural translation (`zh`, `en`, `ja`, `ko`).
  */
 object OfflineAiEngine {
     const val ASR_ASSET_DIR: String = "offline_asr"
@@ -75,7 +66,6 @@ object OfflineAiEngine {
     const val SAMPLE_RATE: Int = AudioPcmDecoder.TARGET_SAMPLE_RATE
     const val FALLBACK_CHUNK_SEC: Int = 15
     private const val VAD_WINDOW_SAMPLES: Int = 512
-    private const val IDLE_UNLOAD_MS: Long = 90_000L
     private const val MAX_DIRECT_PDF_OCR_PAGES: Int = 30
     private const val MAX_OCR_STRIP_HEIGHT: Int = 3200
     private const val MAX_SENTENCE_CHUNK_CHARS: Int = 360
@@ -101,11 +91,24 @@ object OfflineAiEngine {
     private var ocrRecognizer: TextRecognizer? = null
     private var asrRecognizer: OfflineRecognizer? = null
     private var sileroVad: Vad? = null
-    private var lastNativeUsedElapsedMs: Long = 0L
-    private var idleUnloadJob: Job? = null
 
     fun init(context: Context) {
-        appContext = context.applicationContext ?: context
+        val resolved = context.applicationContext ?: context
+        appContext = resolved
+        bgScope.launch {
+            warmUpLocalModels(resolved)
+        }
+    }
+
+    suspend fun warmUpLocalModels(context: Context? = appContext): Unit = withContext(Dispatchers.IO) {
+        val ctx = resolveContext(context)
+        if (ctx != null && hasBundledAsrAssets(ctx)) {
+            asrMutex.withLock {
+                runCatching { ensureAsrEnginesLocked(ctx) }
+            }
+        }
+        runCatching { OfflineMtEngine.warmUp(ctx) }
+        Unit
     }
 
     internal fun resolveContext(explicit: Context? = null): Context? {
@@ -155,13 +158,7 @@ object OfflineAiEngine {
         return "zh"
     }
 
-    fun mapMlKitLanguage(langCode: String): String? = when (langCode.trim().lowercase()) {
-        "zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant" -> TranslateLanguage.CHINESE
-        "en", "en-us", "en-gb" -> TranslateLanguage.ENGLISH
-        "ja", "jp" -> TranslateLanguage.JAPANESE
-        "ko", "kr" -> TranslateLanguage.KOREAN
-        else -> null
-    }
+    fun mapMlKitLanguage(langCode: String): String? = OfflineMtEngine.normalizeLang(langCode)
 
     fun chunkSentences(
         paragraph: String,
@@ -289,7 +286,7 @@ object OfflineAiEngine {
         try {
             ocrMutex.withLock {
                 getOrCreateOcrRecognizerLocked()
-                touchNativeIdleTimer()
+                Unit
             }
             val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
             OcrPingResult(ok = true, latencyMs = ms, statusText = "已就绪")
@@ -401,7 +398,6 @@ object OfflineAiEngine {
 
         ocrMutex.withLock {
             val recognizer = getOrCreateOcrRecognizerLocked()
-            touchNativeIdleTimer()
 
             val isTallStrip = bitmap.height > MAX_OCR_STRIP_HEIGHT && bitmap.height >= bitmap.width * 2
             if (!isTallStrip) {
@@ -654,36 +650,6 @@ object OfflineAiEngine {
         return recognizer to vad
     }
 
-    private fun touchNativeIdleTimer() {
-        lastNativeUsedElapsedMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
-        idleUnloadJob?.cancel()
-        idleUnloadJob = bgScope.launch {
-            delay(IDLE_UNLOAD_MS)
-            unloadIfIdle()
-        }
-    }
-
-    private suspend fun unloadIfIdle() {
-        val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
-        if (now - lastNativeUsedElapsedMs < IDLE_UNLOAD_MS) return
-        unloadNativeHandles()
-    }
-
-    suspend fun unloadNativeHandles() {
-        asrMutex.withLock {
-            runCatching { asrRecognizer?.release() }
-            runCatching { sileroVad?.release() }
-            asrRecognizer = null
-            sileroVad = null
-        }
-        ocrMutex.withLock {
-            runCatching { ocrRecognizer?.close() }
-            ocrRecognizer = null
-        }
-        runCatching { OfflineVoicePlusEngine.unloadNativeHandles() }
-        runCatching { OfflineTtsPlayer.stopAndUnload() }
-    }
-
     suspend fun pingVoice(context: Context? = appContext): VoicePingResult = withContext(Dispatchers.IO) {
         val t0 = System.nanoTime()
         val ctx = resolveContext(context)
@@ -691,7 +657,13 @@ object OfflineAiEngine {
         if (!hasBundledAsrAssets(ctx)) {
             return@withContext VoicePingResult(ok = false, error = "未就绪", code = "ERR_OFFLINE_ASSETS")
         }
-        runCatching { areTranslationModelsCached() }
+        val asrReady = asrMutex.withLock {
+            runCatching { ensureAsrEnginesLocked(ctx) }.isSuccess
+        }
+        val mtReady = OfflineMtEngine.isReady(ctx)
+        if (!asrReady || !mtReady) {
+            return@withContext VoicePingResult(ok = false, error = "未就绪", code = "ERR_OFFLINE_ASSETS")
+        }
         val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
         VoicePingResult(ok = true, latencyMs = ms, statusText = "已就绪")
     }
@@ -761,7 +733,6 @@ object OfflineAiEngine {
         try {
             asrMutex.withLock {
                 val (recognizer, vad) = ensureAsrEnginesLocked(ctx)
-                touchNativeIdleTimer()
 
                 vad.reset()
                 vad.clear()
@@ -845,7 +816,6 @@ object OfflineAiEngine {
                     fallbackPlain = fullParts.joinToString(" ").trim(),
                 )
 
-                touchNativeIdleTimer()
                 val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 VoiceTranscribeResult(
                     ok = true,
@@ -870,56 +840,15 @@ object OfflineAiEngine {
         }
     }
 
-    // ---- Offline 4-Language Neural Translation (ML Kit On-Device) ----
+    // ---- Direct-Loaded Bundled 4-Language Neural Translation ----
 
-    private val ALL_MLKIT_LANGS: List<String> = listOf(
-        TranslateLanguage.CHINESE,
-        TranslateLanguage.ENGLISH,
-        TranslateLanguage.JAPANESE,
-        TranslateLanguage.KOREAN,
-    )
-
-    suspend fun areTranslationModelsCached(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val manager = RemoteModelManager.getInstance()
-            for (lang in ALL_MLKIT_LANGS) {
-                val model = TranslateRemoteModel.Builder(lang).build()
-                val cached = Tasks.await(manager.isModelDownloaded(model))
-                if (!cached) return@withContext false
-            }
-            true
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            false
-        }
-    }
+    suspend fun areTranslationModelsCached(): Boolean = true
 
     suspend fun preloadTranslationModels(
         onProgress: ((done: Int, total: Int) -> Unit)? = null,
-    ): Boolean = withContext(Dispatchers.IO) {
-        translateMutex.withLock {
-            try {
-                val manager = RemoteModelManager.getInstance()
-                val conditions = DownloadConditions.Builder().build()
-                val total = ALL_MLKIT_LANGS.size
-                onProgress?.invoke(0, total)
-                for ((idx, lang) in ALL_MLKIT_LANGS.withIndex()) {
-                    val model = TranslateRemoteModel.Builder(lang).build()
-                    val exists = Tasks.await(manager.isModelDownloaded(model))
-                    if (!exists) {
-                        Tasks.await(manager.download(model, conditions))
-                    }
-                    onProgress?.invoke(idx + 1, total)
-                }
-                true
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                DiagLogger.record("OFFLINE-TR-PRELOAD-ERR", "预载离线包失败", t.message.orEmpty())
-                false
-            }
-        }
+    ): Boolean {
+        onProgress?.invoke(1, 1)
+        return true
     }
 
     suspend fun preloadAllModels(
@@ -930,6 +859,8 @@ object OfflineAiEngine {
         text: String,
         targetLang: String,
         sourceLang: String = "auto",
+        context: Context? = appContext,
+        overrideModelsRootDir: File? = null,
     ): VoiceTranslateResult = withContext(Dispatchers.IO) {
         val normalizedInput = text.replace("\r\n", "\n").replace('\r', '\n')
         if (normalizedInput.isBlank()) {
@@ -940,8 +871,7 @@ object OfflineAiEngine {
             )
         }
 
-        val cleanTarget = targetLang.trim().lowercase()
-        val mlTarget = mapMlKitLanguage(cleanTarget)
+        val cleanTarget = mapMlKitLanguage(targetLang)
             ?: return@withContext VoiceTranslateResult(
                 ok = false,
                 error = "不支持的目标语言",
@@ -949,14 +879,14 @@ object OfflineAiEngine {
             )
 
         val cleanSourceRaw = sourceLang.trim().lowercase().ifBlank { "auto" }
-        val resolvedSource = if (cleanSourceRaw == "auto") {
+        val detectedOrMapped = if (cleanSourceRaw == "auto") {
             detectLanguage(normalizedInput)
         } else {
-            cleanSourceRaw
+            mapMlKitLanguage(cleanSourceRaw) ?: detectLanguage(normalizedInput)
         }
-        val mlSource = mapMlKitLanguage(resolvedSource) ?: TranslateLanguage.CHINESE
+        val resolvedSource = mapMlKitLanguage(detectedOrMapped) ?: "zh"
 
-        if (mlSource == mlTarget) {
+        if (resolvedSource == cleanTarget) {
             return@withContext VoiceTranslateResult(
                 ok = true,
                 text = normalizedInput.trim(),
@@ -965,46 +895,58 @@ object OfflineAiEngine {
             )
         }
 
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(mlSource)
-            .setTargetLanguage(mlTarget)
-            .build()
-        val translator = Translation.getClient(options)
-
         try {
-            Tasks.await(translator.downloadModelIfNeeded(DownloadConditions.Builder().build()))
-
+            val ctx = resolveContext(context)
             val lines = normalizedInput.split('\n')
             val outLines = ArrayList<String>(lines.size)
             val chunkJoiner = if (cleanTarget == "en" || cleanTarget == "ko") " " else ""
 
-            for (rawLine in lines) {
-                if (rawLine.isBlank()) {
-                    outLines.add("")
-                    continue
-                }
-                val leadingWs = rawLine.takeWhile { it == ' ' || it == '\t' || it == '\u3000' }
-                val chunks = chunkSentences(rawLine.trim(), MAX_SENTENCE_CHUNK_CHARS)
-                if (chunks.isEmpty()) {
-                    outLines.add("")
-                    continue
-                }
-                val translatedChunks = ArrayList<String>(chunks.size)
-                for (chunk in chunks) {
-                    val tr = Tasks.await(translator.translate(chunk)).orEmpty().trim()
-                    if (tr.isNotEmpty()) {
-                        translatedChunks.add(tr)
+            translateMutex.withLock {
+                for (rawLine in lines) {
+                    if (rawLine.isBlank()) {
+                        outLines.add("")
+                        continue
                     }
+                    val leadingWs = rawLine.takeWhile { it == ' ' || it == '\t' || it == '\u3000' }
+                    val chunks = chunkSentences(rawLine.trim(), MAX_SENTENCE_CHUNK_CHARS)
+                    if (chunks.isEmpty()) {
+                        outLines.add("")
+                        continue
+                    }
+                    val translatedChunks = ArrayList<String>(chunks.size)
+                    for (chunk in chunks) {
+                        val tr = OfflineMtEngine.translateSentence(
+                            context = ctx,
+                            text = chunk,
+                            sourceLang = resolvedSource,
+                            targetLang = cleanTarget,
+                            overrideModelsRootDir = overrideModelsRootDir,
+                        ).trim()
+                        if (tr.isNotEmpty()) {
+                            translatedChunks.add(tr)
+                        }
+                    }
+                    outLines.add(leadingWs + translatedChunks.joinToString(chunkJoiner))
                 }
-                outLines.add(leadingWs + translatedChunks.joinToString(chunkJoiner))
             }
 
-            VoiceTranslateResult(
-                ok = true,
-                text = outLines.joinToString("\n").trim(),
-                sourceLang = resolvedSource,
-                targetLang = cleanTarget,
-            )
+            val finalOut = outLines.joinToString("\n").trim()
+            if (finalOut.isEmpty()) {
+                VoiceTranslateResult(
+                    ok = false,
+                    sourceLang = resolvedSource,
+                    targetLang = cleanTarget,
+                    error = "翻译失败",
+                    code = "ERR_OFFLINE_TRANSLATE",
+                )
+            } else {
+                VoiceTranslateResult(
+                    ok = true,
+                    text = finalOut,
+                    sourceLang = resolvedSource,
+                    targetLang = cleanTarget,
+                )
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -1013,11 +955,9 @@ object OfflineAiEngine {
                 ok = false,
                 sourceLang = resolvedSource,
                 targetLang = cleanTarget,
-                error = "请先预载离线包",
+                error = "翻译失败",
                 code = "ERR_OFFLINE_TRANSLATE",
             )
-        } finally {
-            runCatching { translator.close() }
         }
     }
 }
