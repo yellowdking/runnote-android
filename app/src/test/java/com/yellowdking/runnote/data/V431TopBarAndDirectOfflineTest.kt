@@ -88,14 +88,11 @@ class V431TopBarAndDirectOfflineTest {
         assertTrue("OfflineMtEngine.isReady must report true", OfflineMtEngine.isReady())
         assertTrue("areTranslationModelsCached must return true immediately", OfflineAiEngine.areTranslationModelsCached())
 
-        val offlineCfg = VoiceConfig(mode = "offline")
-
-        // 1. zh -> en (mul-en)
+        // 1. zh -> en (mul-en) on default VoiceConfig()
         val zhToEn = VoiceClient.translateText(
             text = "今天下午三点我们开会讨论项目进度。",
             targetLang = "en",
             sourceLang = "zh",
-            config = offlineCfg,
         )
         assertTrue("zh->en failed: ${zhToEn.error}", zhToEn.ok)
         assertEquals("zh", zhToEn.sourceLang)
@@ -160,11 +157,11 @@ class V431TopBarAndDirectOfflineTest {
     fun v431NoPreloadCopyMinimalistUiAndTopBarAntiCrowdingInvariants() {
         val root = resolveProjectRoot()
         val versionFile = File(root, "VERSION")
-        assertEquals("4.3.1", versionFile.readText(Charsets.UTF_8).trim())
+        assertEquals("4.4.0", versionFile.readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 35"))
-        assertTrue(gradleSrc.contains("""versionName = "4.3.1""""))
+        assertTrue(gradleSrc.contains("versionCode = 36"))
+        assertTrue(gradleSrc.contains("""versionName = "4.4.0""""))
         assertFalse(gradleSrc.contains("com.google.mlkit:translate"))
         assertTrue(gradleSrc.contains("com.microsoft.onnxruntime:onnxruntime-android:1.20.0"))
 

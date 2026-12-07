@@ -181,7 +181,7 @@ class V360OfflineAiTest {
 
         val offlineOcr = OcrConfig(host = "192.0.2.10", port = 18620, autoIndex = true, mode = "offline")
         assertTrue(offlineOcr.configured)
-        assertEquals("" to DEFAULT_OCR_PORT, offlineOcr.effectiveEndpoint())
+        assertEquals("" to 0, offlineOcr.effectiveEndpoint())
         assertTrue(OcrClient.fetchCapabilities(offlineOcr).isEmpty())
         val rawPdfUploadAttempt = OcrClient.recognizePdfBytesZones(
             pdfBytes = "%PDF-1.4 mock".toByteArray(Charsets.UTF_8),
@@ -193,9 +193,9 @@ class V360OfflineAiTest {
 
         val offlineVoice = VoiceConfig(host = "192.0.2.20", port = 18630, mode = "offline")
         assertTrue(offlineVoice.configured)
-        assertEquals("" to DEFAULT_VOICE_PORT, offlineVoice.effectiveEndpoint())
+        assertEquals("" to 0, offlineVoice.effectiveEndpoint())
 
-        // VaultManager encrypted persistence round-trip for ocr.mode = "offline" & voice.mode = "offline"
+        // VaultManager encrypted persistence round-trip for pure on-device ocr & voice config
         val vaultDir = File(tmpDir.root, "vault_v360_offline")
         val vm = VaultManager(vaultDir, kdfIterations = 1_000)
         vm.initVault("password", "pass3600")
@@ -203,13 +203,14 @@ class V360OfflineAiTest {
         val savedOcr = vm.saveOcrConfig(
             host = "ocr.internal.local",
             port = 28620,
-            autoIndex = true,
+            autoIndex = false,
             mode = "offline",
         )
         assertEquals("offline", savedOcr.mode)
         assertTrue(savedOcr.configured)
-        assertEquals("ocr.internal.local", savedOcr.host)
-        assertEquals(28620, savedOcr.port)
+        assertFalse(savedOcr.autoIndex)
+        assertEquals("", savedOcr.host)
+        assertEquals(0, savedOcr.port)
 
         val savedVoice = vm.saveVoiceConfig(
             host = "voice.internal.local",
@@ -218,8 +219,8 @@ class V360OfflineAiTest {
         )
         assertEquals("offline", savedVoice.mode)
         assertTrue(savedVoice.configured)
-        assertEquals("voice.internal.local", savedVoice.host)
-        assertEquals(28630, savedVoice.port)
+        assertEquals("", savedVoice.host)
+        assertEquals(0, savedVoice.port)
 
         vm.lock()
         assertFalse(vm.isUnlocked)
@@ -228,13 +229,14 @@ class V360OfflineAiTest {
         val reloaded = vm.getConfig()
         assertEquals("offline", reloaded.ocr.mode)
         assertTrue(reloaded.ocr.configured)
-        assertEquals("ocr.internal.local", reloaded.ocr.host)
-        assertEquals(28620, reloaded.ocr.port)
+        assertFalse(reloaded.ocr.autoIndex)
+        assertEquals("", reloaded.ocr.host)
+        assertEquals(0, reloaded.ocr.port)
 
         assertEquals("offline", reloaded.voice.mode)
         assertTrue(reloaded.voice.configured)
-        assertEquals("voice.internal.local", reloaded.voice.host)
-        assertEquals(28630, reloaded.voice.port)
+        assertEquals("", reloaded.voice.host)
+        assertEquals(0, reloaded.voice.port)
 
         vm.forceClearMemory()
     }
