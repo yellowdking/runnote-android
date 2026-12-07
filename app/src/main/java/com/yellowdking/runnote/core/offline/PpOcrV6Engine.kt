@@ -65,10 +65,11 @@ object PpOcrV6Engine {
     )
 
     private const val DET_LIMIT_SIDE_LEN: Int = 1920
-    private const val DET_BIN_THRESH: Float = 0.28f
-    private const val DET_BOX_THRESH: Float = 0.48f
-    private const val DET_UNCLIP_RATIO: Float = 1.85f
+    private const val DET_BIN_THRESH: Float = 0.22f
+    private const val DET_BOX_THRESH: Float = 0.38f
+    private const val DET_UNCLIP_RATIO: Float = 1.95f
     private const val DET_MAX_CANDIDATES: Int = 1000
+    internal const val DELICATE_PUNCT_SET: String = "。，“”‘’\"'、：；？！（）《》【】「」.,:;?!"
 
     private const val CLS_IMG_H: Int = 80
     private const val CLS_IMG_W: Int = 160
@@ -99,6 +100,10 @@ object PpOcrV6Engine {
         val oriLabels: List<String>,
     ) {
         val runMutex = Mutex()
+        val delicatePunctMask = BooleanArray(recVocab.size) { idx ->
+            val tok = recVocab[idx]
+            tok.length == 1 && DELICATE_PUNCT_SET.indexOf(tok[0]) >= 0
+        }
     }
 
     private val loadMutex = Mutex()
@@ -610,7 +615,8 @@ object PpOcrV6Engine {
         val rawBoxes = detectTextQuads(pipeline, prepImg)
         if (rawBoxes.isEmpty()) return emptyList()
 
-        val sortedBoxes = sortDetBoxesTopToBottom(rawBoxes)
+        val coalescedBoxes = coalesceAndPadDetQuads(rawBoxes, prepImg.width, prepImg.height)
+        val sortedBoxes = sortDetBoxesTopToBottom(coalescedBoxes)
         val crops = ArrayList<ArgbImage>(sortedBoxes.size)
         val keptBoxes = ArrayList<List<OcrPointF>>(sortedBoxes.size)
         for (quad in sortedBoxes) {
@@ -801,14 +807,14 @@ object PpOcrV6Engine {
                 }
             }
 
-            if (tail < 6 || (maxX - minX + 1) < 2 || (maxY - minY + 1) < 2) continue
+            if (tail < 4 || (maxX - minX + 1) < 2 || (maxY - minY + 1) < 2) continue
             if (boundaryPts.size < 3) continue
 
             val hull = monotoneChainConvexHull(boundaryPts)
             if (hull.size < 3) continue
 
             val rect = minimumAreaOrientedRect(hull)
-            if (min(rect.w, rect.h) < 3f) continue
+            if (min(rect.w, rect.h) < 2f) continue
 
             // Fast mean probability score inside pre-unclipped oriented DB kernel
             val score = meanProbabilityInOrientedRect(probMap, mapW, mapH, rect)
@@ -865,7 +871,7 @@ object PpOcrV6Engine {
                 (canonical[3].x - canonical[0].x).toDouble(),
                 (canonical[3].y - canonical[0].y).toDouble(),
             ).toFloat()
-            if (min(edge1, edge2) >= 4f) {
+            if (min(edge1, edge2) >= 3f) {
                 quads.add(canonical)
             }
         }
@@ -1019,6 +1025,266 @@ object PpOcrV6Engine {
         }
         return if (cnt > 0) sum / cnt.toFloat() else 0f
     }
+
+    internal fun coalesceAndPadDetQuads(
+        quads: List<List<OcrPointF>>,
+        srcW: Int,
+        srcH: Int,
+    ): List<List<OcrPointF>> {
+        val valid = quads.filter { it.size >= 4 }
+        if (valid.isEmpty()) return emptyList()
+        val fw = srcW.coerceAtLeast(1).toFloat()
+        val fh = srcH.coerceAtLeast(1).toFloat()
+
+        fun canonicalQuad(corners: Array<OcrPointF>): List<OcrPointF> {
+            val clamped = Array(4) { k ->
+                OcrPointF(
+                    corners[k].x.coerceIn(0f, fw),
+                    corners[k].y.coerceIn(0f, fh),
+                )
+            }
+            var startK = 0
+            var minSum = clamped[0].x + clamped[0].y
+            for (k in 1..3) {
+                val s = clamped[k].x + clamped[k].y
+                if (s < minSum) {
+                    minSum = s
+                    startK = k
+                }
+            }
+            return listOf(
+                clamped[startK],
+                clamped[(startK + 1) and 3],
+                clamped[(startK + 2) and 3],
+                clamped[(startK + 3) and 3],
+            )
+        }
+
+        fun quadDims(q: List<OcrPointF>): FloatArray {
+            val dx = 0.5f * ((q[1].x - q[0].x) + (q[2].x - q[3].x))
+            val dy = 0.5f * ((q[1].y - q[0].y) + (q[2].y - q[3].y))
+            val w = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1e-3f)
+            val h = (
+                0.5 * (
+                    hypot((q[3].x - q[0].x).toDouble(), (q[3].y - q[0].y).toDouble()) +
+                        hypot((q[2].x - q[1].x).toDouble(), (q[2].y - q[1].y).toDouble())
+                    )
+                ).toFloat().coerceAtLeast(1f)
+            return floatArrayOf(dx, dy, w, h)
+        }
+
+        var working = valid.toMutableList()
+
+        // Step 1: Absorb small same-line satellite punctuation boxes S into adjacent horizontal text-line quad M
+        for (pass in 0 until 2) {
+            if (working.size <= 1) break
+            val absorbed = BooleanArray(working.size)
+            var anyMerged = false
+
+            for (sIdx in working.indices) {
+                if (absorbed[sIdx]) continue
+                val sPts = working[sIdx]
+                val sDims = quadDims(sPts)
+                val wS = sDims[2]
+                val hS = sDims[3]
+
+                var bestMIdx = -1
+                var bestAbsGap = Float.POSITIVE_INFINITY
+                var bestMerged: List<OcrPointF>? = null
+
+                for (mIdx in working.indices) {
+                    if (mIdx == sIdx || absorbed[mIdx]) continue
+                    val mPts = working[mIdx]
+                    val mDims = quadDims(mPts)
+                    val dxM = mDims[0]
+                    val dyM = mDims[1]
+                    val wM = mDims[2]
+                    val hM = mDims[3]
+
+                    if (wM < 1.35f * hM || dxM <= 0f || abs(dyM) > 0.45f * dxM) continue
+                    val isSmallSatellite =
+                        (wS <= 1.55f * hM && hS <= 0.92f * hM && wS < 0.45f * wM) ||
+                            (wS <= 1.05f * hM && hS <= 1.10f * hM && wS < 0.35f * wM)
+                    if (!isSmallSatellite) continue
+
+                    val ux = dxM / wM
+                    val uy = dyM / wM
+                    val vx = -uy
+                    val vy = ux
+
+                    var uMinM = Float.POSITIVE_INFINITY
+                    var uMaxM = Float.NEGATIVE_INFINITY
+                    var vMinM = Float.POSITIVE_INFINITY
+                    var vMaxM = Float.NEGATIVE_INFINITY
+                    for (pt in mPts) {
+                        val u = pt.x * ux + pt.y * uy
+                        val v = pt.x * vx + pt.y * vy
+                        if (u < uMinM) uMinM = u
+                        if (u > uMaxM) uMaxM = u
+                        if (v < vMinM) vMinM = v
+                        if (v > vMaxM) vMaxM = v
+                    }
+                    val hProjM = max(1f, vMaxM - vMinM)
+
+                    var uMinS = Float.POSITIVE_INFINITY
+                    var uMaxS = Float.NEGATIVE_INFINITY
+                    var vMinS = Float.POSITIVE_INFINITY
+                    var vMaxS = Float.NEGATIVE_INFINITY
+                    for (pt in sPts) {
+                        val u = pt.x * ux + pt.y * uy
+                        val v = pt.x * vx + pt.y * vy
+                        if (u < uMinS) uMinS = u
+                        if (u > uMaxS) uMaxS = u
+                        if (v < vMinS) vMinS = v
+                        if (v > vMaxS) vMaxS = v
+                    }
+                    val hProjS = max(1f, vMaxS - vMinS)
+
+                    val vOverlap = min(vMaxM + 0.16f * hProjM, vMaxS) - max(vMinM - 0.16f * hProjM, vMinS)
+                    if (vOverlap < 0.45f * hProjS) continue
+
+                    val uGap = when {
+                        uMaxS < uMinM -> uMinM - uMaxS
+                        uMinS > uMaxM -> uMinS - uMaxM
+                        else -> -min(uMaxM - uMinS, uMaxS - uMinM)
+                    }
+                    val maxAllowedGap = if (hS <= 0.92f * hM) 1.05f * hProjM else 0.62f * hProjM
+                    if (uGap < -0.45f * hProjM || uGap > maxAllowedGap) continue
+
+                    val absGap = abs(uGap)
+                    if (absGap < bestAbsGap) {
+                        bestAbsGap = absGap
+                        bestMIdx = mIdx
+                        val mu0 = min(uMinM, uMinS)
+                        val mu1 = max(uMaxM, uMaxS)
+                        val mv0 = min(vMinM, vMinS)
+                        val mv1 = max(vMaxM, vMaxS)
+                        bestMerged = canonicalQuad(
+                            arrayOf(
+                                OcrPointF(mu0 * ux + mv0 * vx, mu0 * uy + mv0 * vy),
+                                OcrPointF(mu1 * ux + mv0 * vx, mu1 * uy + mv0 * vy),
+                                OcrPointF(mu1 * ux + mv1 * vx, mu1 * uy + mv1 * vy),
+                                OcrPointF(mu0 * ux + mv1 * vx, mu0 * uy + mv1 * vy),
+                            )
+                        )
+                    }
+                }
+
+                if (bestMIdx >= 0 && bestMerged != null) {
+                    working[bestMIdx] = bestMerged
+                    absorbed[sIdx] = true
+                    anyMerged = true
+                }
+            }
+
+            if (!anyMerged) break
+            val nextWorking = ArrayList<List<OcrPointF>>(working.size)
+            for (idx in working.indices) {
+                if (!absorbed[idx]) nextWorking.add(working[idx])
+            }
+            working = nextWorking
+        }
+
+        // Step 2: Add horizontal breathing margin along each horizontal quad's baseline vector u
+        val out = ArrayList<List<OcrPointF>>(working.size)
+        for (i in working.indices) {
+            val q = working[i]
+            val dims = quadDims(q)
+            val dx = dims[0]
+            val dy = dims[1]
+            val w = dims[2]
+            val h = dims[3]
+            val isHoriz = w >= 0.85f * h && dx > 0f && abs(dy) <= 0.45f * dx
+            if (!isHoriz) {
+                out.add(q)
+                continue
+            }
+
+            val ux = dx / w
+            val uy = dy / w
+            val vx = -uy
+            val vy = ux
+
+            var uMin = Float.POSITIVE_INFINITY
+            var uMax = Float.NEGATIVE_INFINITY
+            var vMin = Float.POSITIVE_INFINITY
+            var vMax = Float.NEGATIVE_INFINITY
+            for (pt in q) {
+                val u = pt.x * ux + pt.y * uy
+                val v = pt.x * vx + pt.y * vy
+                if (u < uMin) uMin = u
+                if (u > uMax) uMax = u
+                if (v < vMin) vMin = v
+                if (v > vMax) vMax = v
+            }
+            val uMid = 0.5f * (uMin + uMax)
+
+            var freeGapLeft = max(0f, min(q[0].x, q[3].x) / max(0.2f, ux))
+            var freeGapRight = max(0f, (fw - max(q[1].x, q[2].x)) / max(0.2f, ux))
+
+            for (j in working.indices) {
+                if (j == i) continue
+                val other = working[j]
+                var ujMin = Float.POSITIVE_INFINITY
+                var ujMax = Float.NEGATIVE_INFINITY
+                var vjMin = Float.POSITIVE_INFINITY
+                var vjMax = Float.NEGATIVE_INFINITY
+                for (pt in other) {
+                    val u = pt.x * ux + pt.y * uy
+                    val v = pt.x * vx + pt.y * vy
+                    if (u < ujMin) ujMin = u
+                    if (u > ujMax) ujMax = u
+                    if (v < vjMin) vjMin = v
+                    if (v > vjMax) vjMax = v
+                }
+                val hj = max(1f, vjMax - vjMin)
+                val vOv = min(vMax, vjMax) - max(vMin, vjMin)
+                if (vOv > 0.15f * min(h, hj)) {
+                    val ujMid = 0.5f * (ujMin + ujMax)
+                    if (ujMid < uMid) {
+                        val gapL = max(0f, uMin - ujMax)
+                        if (gapL < freeGapLeft) freeGapLeft = gapL
+                    } else {
+                        val gapR = max(0f, ujMin - uMax)
+                        if (gapR < freeGapRight) freeGapRight = gapR
+                    }
+                }
+            }
+
+            val padLeft = min(0.24f * h, 0.45f * freeGapLeft)
+            val padRight = min(0.34f * h, 0.45f * freeGapRight)
+            val padVert = min(0.06f * h, 2.0f)
+
+            val pu0 = uMin - padLeft
+            val pu1 = uMax + padRight
+            val pv0 = vMin - padVert
+            val pv1 = vMax + padVert
+            out.add(
+                canonicalQuad(
+                    arrayOf(
+                        OcrPointF(pu0 * ux + pv0 * vx, pu0 * uy + pv0 * vy),
+                        OcrPointF(pu1 * ux + pv0 * vx, pu1 * uy + pv0 * vy),
+                        OcrPointF(pu1 * ux + pv1 * vx, pu1 * uy + pv1 * vy),
+                        OcrPointF(pu0 * ux + pv1 * vx, pu0 * uy + pv1 * vy),
+                    )
+                )
+            )
+        }
+        return out
+    }
+
+    internal fun shouldRecoverDelicatePunctuationFromBlank(
+        blankProb: Float,
+        topNonBlankProb: Float,
+        prevSameTokenProb: Float,
+        nextSameTokenProb: Float,
+        isDelicatePunct: Boolean,
+    ): Boolean =
+        blankProb < 0.78f &&
+            isDelicatePunct &&
+            topNonBlankProb >= 0.22f &&
+            topNonBlankProb >= prevSameTokenProb &&
+            topNonBlankProb >= nextSameTokenProb
 
     private fun sortDetBoxesTopToBottom(boxes: List<List<OcrPointF>>): List<List<OcrPointF>> {
         if (boxes.size <= 1) return boxes
@@ -1228,31 +1494,68 @@ object PpOcrV6Engine {
                         val timeSteps = shape[1].toInt()
                         val numClasses = shape[2].toInt()
                         val fb = outTensor.floatBuffer
-                        val stepProbs = FloatArray(numClasses)
+                        val delicateMask = pipeline.delicatePunctMask
+                        var prevProbs = FloatArray(numClasses)
+                        var currProbs = FloatArray(numClasses)
+                        var nextProbs = FloatArray(numClasses)
 
                         for (b in 0 until batchCount) {
+                            if (timeSteps <= 0) {
+                                outputs[indexedOrder[start + b]] = "" to 0f
+                                continue
+                            }
                             var prevId = -1
                             val sb = StringBuilder()
                             var confSum = 0f
                             var confCnt = 0
 
+                            fb.get(currProbs, 0, numClasses)
                             for (t in 0 until timeSteps) {
-                                fb.get(stepProbs, 0, numClasses)
+                                if (t + 1 < timeSteps) {
+                                    fb.get(nextProbs, 0, numClasses)
+                                }
                                 var bestId = 0
-                                var bestProb = stepProbs[0]
+                                var bestProb = currProbs[0]
+                                var topNonBlankId = 0
+                                var topNonBlankProb = -1f
                                 for (c in 1 until numClasses) {
-                                    val v = stepProbs[c]
+                                    val v = currProbs[c]
+                                    if (v > topNonBlankProb) {
+                                        topNonBlankProb = v
+                                        topNonBlankId = c
+                                    }
                                     if (v > bestProb) {
                                         bestProb = v
                                         bestId = c
                                     }
                                 }
+
+                                if (
+                                    bestId == 0 &&
+                                    topNonBlankId in 1 until vocab.size &&
+                                    shouldRecoverDelicatePunctuationFromBlank(
+                                        blankProb = bestProb,
+                                        topNonBlankProb = topNonBlankProb,
+                                        prevSameTokenProb = if (t > 0) prevProbs[topNonBlankId] else 0f,
+                                        nextSameTokenProb = if (t + 1 < timeSteps) nextProbs[topNonBlankId] else 0f,
+                                        isDelicatePunct = delicateMask[topNonBlankId],
+                                    )
+                                ) {
+                                    bestId = topNonBlankId
+                                    bestProb = topNonBlankProb
+                                }
+
                                 if (bestId != 0 && bestId != prevId && bestId < vocab.size) {
                                     sb.append(vocab[bestId])
                                     confSum += bestProb
                                     confCnt++
                                 }
                                 prevId = bestId
+
+                                val tmp = prevProbs
+                                prevProbs = currProbs
+                                currProbs = nextProbs
+                                nextProbs = tmp
                             }
                             val meanConf = if (confCnt > 0) (confSum / confCnt.toFloat()) else 0f
                             outputs[indexedOrder[start + b]] = sb.toString() to meanConf
