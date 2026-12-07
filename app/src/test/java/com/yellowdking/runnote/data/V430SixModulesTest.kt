@@ -311,7 +311,8 @@ class V430SixModulesTest {
         assertTrue("Locked note must not leak visual tags in image_semantic", vm.searchNotes("蓝天", scope = "image_semantic").isEmpty())
         assertTrue("Locked note must not leak visual tags in all scope", vm.searchNotes("草地", scope = "all").isEmpty())
 
-        assertTrue(vm.unlockNoteWithPasscode(photoNote.id, "PhotoLock#9"))
+        assertEquals(photoNote.id, vm.unlockNoteWithPasscode(photoNote.id, "PhotoLock#9").id)
+        assertFalse(vm.isNoteLockedEffective(photoNote.id))
         assertEquals(1, vm.searchNotes("蓝天", scope = "image_semantic").size)
 
         // 6. Semantic Related Notes (`相关推荐`) excluding self, already-linked notes, and locked notes
@@ -358,7 +359,7 @@ class V430SixModulesTest {
         )
         vm.setNoteLock(lockedCandidate.id, passcode = "Sec#430", biometricAllowed = false)
         vm.relockNote(lockedCandidate.id)
-        assertEquals(1, NoteLinkGraphEngine.getBacklinksForNote(vm, anchorNote.id).size)
+        assertEquals(1, NoteLinkGraphEngine.getRelationsForNote(vm, anchorNote.id).backlinks.size)
 
         val related = SemanticVisionEngine.computeRelatedNotes(vm, anchorNote.id, limit = 4)
         val relatedIds = related.map { it.id }
@@ -541,7 +542,7 @@ class V430SixModulesTest {
         assertTrue("ParcelCodec CAS sync must retain video assetId", videoAid in syncAssets)
         assertTrue("ParcelCodec CAS sync must retain video posterAssetId", posterAid in syncAssets)
 
-        val deletedOrphans = vm.gcOrphanAssets()
+        val deletedOrphans = vm.pruneOrphanAssets()
         assertEquals("Only orphan asset should be collected", 1, deletedOrphans)
         assertEquals(fakeMp4.size, vm.getAssetBytes(videoAid).first.size)
         assertEquals(posterPng.size, vm.getAssetBytes(posterAid).first.size)
@@ -562,7 +563,8 @@ class V430SixModulesTest {
         assertTrue("Locked video note must not leak markers", vm.searchNotes("关键瓶颈复现点", scope = "attachment").isEmpty())
         assertTrue("Locked video note must not leak subtitles", vm.searchNotes("内存映射", scope = "all").isEmpty())
 
-        assertTrue(vm.unlockNoteWithPasscode(videoNote.id, "VidLock#8"))
+        assertEquals(videoNote.id, vm.unlockNoteWithPasscode(videoNote.id, "VidLock#8").id)
+        assertFalse(vm.isNoteLockedEffective(videoNote.id))
         assertEquals(1, vm.searchNotes("关键瓶颈复现点", scope = "attachment").size)
 
         vm.forceClearMemory()
