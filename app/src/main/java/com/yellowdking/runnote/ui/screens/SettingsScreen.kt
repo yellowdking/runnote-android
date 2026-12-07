@@ -61,21 +61,11 @@ import com.yellowdking.runnote.BuildConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.AppConfig
-import com.yellowdking.runnote.data.DEFAULT_OCR_PORT
-import com.yellowdking.runnote.data.DEFAULT_VOICE_PORT
 import com.yellowdking.runnote.data.LocalSnapshotInfo
-import com.yellowdking.runnote.data.OcrClient
-import com.yellowdking.runnote.data.OcrConfig
-import com.yellowdking.runnote.data.ParsedOcrEndpoint
-import com.yellowdking.runnote.data.ParsedVoiceEndpoint
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
-import com.yellowdking.runnote.data.VoiceClient
-import com.yellowdking.runnote.data.VoiceConfig
-import com.yellowdking.runnote.data.normalizeOcrMode
-import com.yellowdking.runnote.data.normalizeVoiceMode
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayPingResult
@@ -134,38 +124,7 @@ fun SettingsScreen(
     var passwordBusy by remember { mutableStateOf(false) }
     var showRemovePasswordConfirm by remember { mutableStateOf(false) }
 
-    var ocrMode by remember { mutableStateOf(normalizeOcrMode(config.ocr.mode)) }
-    var ocrHost by remember { mutableStateOf(config.ocr.host) }
-    var ocrPort by remember { mutableStateOf(config.ocr.port.toString()) }
-    var ocrAutoIndex by remember { mutableStateOf(config.ocr.autoIndex) }
-    var ocrStatusText by remember {
-        mutableStateOf(
-            RelayGateManager.statusLabel(
-                mode = config.ocr.mode,
-                customHost = config.ocr.host,
-                customPort = config.ocr.port,
-                defaultPort = DEFAULT_OCR_PORT,
-            )
-        )
-    }
-    var ocrPingOk by remember { mutableStateOf<Boolean?>(null) }
-    var ocrBusy by remember { mutableStateOf(false) }
-
-    var voiceMode by remember { mutableStateOf(normalizeVoiceMode(config.voice.mode)) }
-    var voiceHost by remember { mutableStateOf(config.voice.host) }
-    var voicePort by remember { mutableStateOf(config.voice.port.toString()) }
-    var voiceStatusText by remember {
-        mutableStateOf(
-            RelayGateManager.statusLabel(
-                mode = config.voice.mode,
-                customHost = config.voice.host,
-                customPort = config.voice.port,
-                defaultPort = DEFAULT_VOICE_PORT,
-            )
-        )
-    }
-    var voicePingOk by remember { mutableStateOf<Boolean?>(null) }
-    var voiceBusy by remember { mutableStateOf(false) }
+    var ocrAutoIndex by remember(config.ocr.autoIndex) { mutableStateOf(config.ocr.autoIndex) }
 
     var relayStatus by remember { mutableStateOf(RelayStatus()) }
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
@@ -182,40 +141,6 @@ fun SettingsScreen(
 
     BackHandler(enabled = isAnyBackupOrPasswordBusy) {}
 
-    fun validateOcrInputs(): Result<ParsedOcrEndpoint> {
-        val rawHost = ocrHost.trim()
-        val rawPort = ocrPort.trim()
-        val explicitPort = when {
-            rawPort.isEmpty() -> if ("://" in rawHost || Regex(":\\d+$").containsMatchIn(rawHost)) 0 else DEFAULT_OCR_PORT
-            else -> rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
-                ?: return Result.failure(IllegalArgumentException("端口须为 1–65535"))
-        }
-        return runCatching {
-            val parsed = OcrClient.parseOcrEndpoint(rawHost, explicitPort)
-            if (parsed.host.isBlank()) throw IllegalArgumentException("请填写 IP 或域名")
-            parsed
-        }.recoverCatching { err ->
-            throw IllegalArgumentException(err.message ?: "服务地址无效")
-        }
-    }
-
-    fun validateVoiceInputs(): Result<ParsedVoiceEndpoint> {
-        val rawHost = voiceHost.trim()
-        val rawPort = voicePort.trim()
-        val explicitPort = when {
-            rawPort.isEmpty() -> if ("://" in rawHost || Regex(":\\d+$").containsMatchIn(rawHost)) 0 else DEFAULT_VOICE_PORT
-            else -> rawPort.toIntOrNull()?.takeIf { it in 1..65535 }
-                ?: return Result.failure(IllegalArgumentException("端口须为 1–65535"))
-        }
-        return runCatching {
-            val parsed = VoiceClient.parseVoiceEndpoint(rawHost, explicitPort)
-            if (parsed.host.isBlank()) throw IllegalArgumentException("请填写 IP 或域名")
-            parsed
-        }.recoverCatching { err ->
-            throw IllegalArgumentException(err.message ?: "服务地址无效")
-        }
-    }
-
     LaunchedEffect(Unit) {
         localSnapshots = withContext(Dispatchers.IO) {
             runCatching { vault.listLocalSnapshots() }.getOrDefault(emptyList())
@@ -229,29 +154,6 @@ fun SettingsScreen(
             st.mode == RelayMode.CUSTOM -> "未配置自定义中继"
             st.mode == RelayMode.BUILTIN_CN -> "真·官方中继"
             else -> "官方中继"
-        }
-
-        if (config.ocr.configured) {
-            val res = withContext(Dispatchers.IO) { OcrClient.ping(config.ocr) }
-            ocrPingOk = res.ok
-            if (res.ok) {
-                ocrStatusText = when (normalizeOcrMode(config.ocr.mode)) {
-                    RelayGateManager.MODE_OFFLINE -> res.statusText.ifBlank { "已就绪" }
-                    "builtin_cn" -> "真·官方中继 · 已连通 ${res.latencyMs}ms"
-                    else -> "已连通 ${res.latencyMs}ms"
-                }
-            }
-        }
-        if (config.voice.configured) {
-            val vRes = withContext(Dispatchers.IO) { VoiceClient.ping(config.voice, context = context) }
-            voicePingOk = vRes.ok
-            if (vRes.ok) {
-                voiceStatusText = when (normalizeVoiceMode(config.voice.mode)) {
-                    RelayGateManager.MODE_OFFLINE -> vRes.statusText.ifBlank { "已就绪" }
-                    "builtin_cn" -> "真·官方中继 · 已连通 ${vRes.latencyMs}ms"
-                    else -> "已连通 ${vRes.latencyMs}ms"
-                }
-            }
         }
     }
 
@@ -505,587 +407,42 @@ fun SettingsScreen(
             }
 
             // OCR
-            SettingsSection("文字识别") {
-                RelayModeSelectorCard(
-                    mode = ocrMode,
-                    statusText = ocrStatusText,
-                    pingOk = ocrPingOk,
-                    busy = ocrBusy,
-                    allowOffline = true,
-                    isCnUnlocked = ocrMode == "builtin_cn" || normalizeOcrMode(config.ocr.mode) == "builtin_cn",
-                    onSelectOfflineTab = {
-                        if (ocrMode != RelayGateManager.MODE_OFFLINE) {
-                            ocrMode = RelayGateManager.MODE_OFFLINE
-                            ocrPingOk = null
-                            ocrStatusText = "本地离线"
-                            val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
-                            val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
+            SettingsSection("图片识别") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("自动索引识图文字", style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
+                    Switch(
+                        checked = ocrAutoIndex,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onAccent,
+                            checkedTrackColor = colors.accent,
+                        ),
+                        onCheckedChange = { checked ->
+                            ocrAutoIndex = checked
                             opScope.launch {
-                                val saveRes = withContext(Dispatchers.IO) {
+                                val res = withContext(Dispatchers.IO) {
                                     runCatching {
-                                        vault.saveOcrConfig(
-                                            host = preservedHost,
-                                            port = preservedPort,
-                                            autoIndex = ocrAutoIndex,
-                                            mode = RelayGateManager.MODE_OFFLINE,
-                                        )
-                                        vault.getConfig()
-                                    }
-                                }
-                                saveRes.onSuccess { updated ->
-                                    onConfigUpdated(updated)
-                                    val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
-                                    ocrPingOk = res.ok
-                                    ocrStatusText = if (res.ok) res.statusText.ifBlank { "已就绪" } else "本地离线"
-                                }.onFailure { err ->
-                                    showToast(err.message ?: "切换失败")
-                                }
-                            }
-                        }
-                    },
-                    onSelectBuiltinTab = {
-                        val savedMode = normalizeOcrMode(config.ocr.mode)
-                        if (ocrMode == "custom" || ocrMode == RelayGateManager.MODE_OFFLINE) {
-                            if (savedMode == "custom" || savedMode == RelayGateManager.MODE_OFFLINE) {
-                                ocrMode = "builtin"
-                                ocrPingOk = null
-                                ocrStatusText = "官方中继"
-                                val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
-                                val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
-                                opScope.launch {
-                                    val saveRes = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            vault.saveOcrConfig(
-                                                host = preservedHost,
-                                                port = preservedPort,
-                                                autoIndex = ocrAutoIndex,
-                                                mode = "builtin",
-                                            )
-                                            vault.getConfig()
+                                        vault.saveConfig { cur ->
+                                            cur.copy(ocr = cur.ocr.copy(autoIndex = checked, mode = "offline"))
                                         }
                                     }
-                                    saveRes.onSuccess { updated ->
-                                        onConfigUpdated(updated)
-                                    }.onFailure { err ->
-                                        showToast(err.message ?: "切换失败")
+                                }
+                                res.onSuccess { onConfigUpdated(it) }
+                                    .onFailure {
+                                        ocrAutoIndex = !checked
+                                        showToast(it.message ?: "保存失败")
                                     }
-                                }
-                            } else {
-                                ocrMode = savedMode
-                                ocrPingOk = null
-                                ocrStatusText = RelayGateManager.statusLabel(ocrMode)
                             }
-                        } else {
-                            ocrMode = savedMode
-                            ocrStatusText = RelayGateManager.statusLabel(ocrMode)
-                        }
-                    },
-                    onSelectCustomTab = {
-                        ocrMode = "custom"
-                        val parsedExisting = if (ocrHost.trim().isNotBlank()) validateOcrInputs().getOrNull() else null
-                        if (parsedExisting != null) {
-                            ocrHost = parsedExisting.host
-                            ocrPort = parsedExisting.port.toString()
-                            ocrBusy = true
-                            ocrPingOk = null
-                            ocrStatusText = "测试中..."
-                            opScope.launch {
-                                val saveRes = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveOcrConfig(
-                                            host = parsedExisting.host,
-                                            port = parsedExisting.port,
-                                            autoIndex = ocrAutoIndex,
-                                            mode = "custom",
-                                        )
-                                        vault.getConfig()
-                                    }
-                                }
-                                saveRes.onSuccess { updated ->
-                                    onConfigUpdated(updated)
-                                    val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
-                                    ocrPingOk = res.ok
-                                    ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "自定义中继" }
-                                }.onFailure {
-                                    ocrPingOk = null
-                                    ocrStatusText = "自定义中继"
-                                }
-                                ocrBusy = false
-                            }
-                        } else {
-                            ocrPingOk = null
-                            ocrStatusText = "未配置自定义中继"
-                        }
-                    },
-                    onToggleCnMode = { verifiedPass ->
-                        val targetMode = if (verifiedPass == null) "builtin" else "builtin_cn"
-                        val preservedPort = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.ocr.port
-                        val preservedHost = ocrHost.trim().ifEmpty { config.ocr.host }
-                        opScope.launch {
-                            ocrBusy = true
-                            ocrPingOk = null
-                            val saveRes = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    vault.saveOcrConfig(
-                                        host = preservedHost,
-                                        port = preservedPort,
-                                        autoIndex = ocrAutoIndex,
-                                        mode = targetMode,
-                                    )
-                                    vault.getConfig()
-                                }
-                            }
-                            saveRes.onSuccess { updated ->
-                                onConfigUpdated(updated)
-                                ocrMode = targetMode
-                                if (targetMode == "builtin_cn") {
-                                    ocrStatusText = "真·官方中继"
-                                    showToast("已切换为真·官方中继")
-                                    val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
-                                    ocrPingOk = res.ok
-                                    ocrStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
-                                } else {
-                                    ocrStatusText = "官方中继"
-                                    showToast("已切换为官方中继")
-                                }
-                            }.onFailure { err ->
-                                showToast(err.message ?: "切换失败")
-                            }
-                            ocrBusy = false
-                        }
-                    },
-                    onInvalidPasscode = { showToast("口令错误") },
-                    onTestClick = {
-                        opScope.launch {
-                            ocrBusy = true
-                            ocrPingOk = null
-                            ocrStatusText = "测试中..."
-                            val parsedCustom = if (ocrMode == "custom") {
-                                val parsed = validateOcrInputs().getOrElse { err ->
-                                    ocrBusy = false
-                                    ocrPingOk = false
-                                    ocrStatusText = err.message ?: "地址无效"
-                                    showToast(ocrStatusText)
-                                    return@launch
-                                }
-                                ocrHost = parsed.host
-                                ocrPort = parsed.port.toString()
-                                parsed
-                            } else {
-                                null
-                            }
-                            val targetConfig = if (parsedCustom != null) {
-                                OcrConfig(host = parsedCustom.host, port = parsedCustom.port, autoIndex = ocrAutoIndex, mode = "custom")
-                            } else {
-                                OcrConfig(host = config.ocr.host, port = config.ocr.port, autoIndex = ocrAutoIndex, mode = ocrMode)
-                            }
-                            val res = withContext(Dispatchers.IO) { OcrClient.ping(targetConfig) }
-                            if (res.ok && parsedCustom != null) {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveOcrConfig(
-                                            host = parsedCustom.host,
-                                            port = parsedCustom.port,
-                                            autoIndex = ocrAutoIndex,
-                                            mode = "custom",
-                                        )
-                                        vault.getConfig()
-                                    }
-                                }.onSuccess { onConfigUpdated(it) }
-                            }
-                            ocrBusy = false
-                            ocrPingOk = res.ok
-                            ocrStatusText = if (res.ok) {
-                                when (ocrMode) {
-                                    RelayGateManager.MODE_OFFLINE -> res.statusText.ifBlank { "已就绪" }
-                                    "builtin_cn" -> "真·官方中继 · 已连通 ${res.latencyMs}ms"
-                                    else -> "已连通 ${res.latencyMs}ms"
-                                }
-                            } else {
-                                res.error.ifBlank { "连接失败" }
-                            }
-                        }
-                    },
-                    customHost = ocrHost,
-                    onCustomHostChange = { ocrHost = it },
-                    customPort = ocrPort,
-                    onCustomPortChange = { ocrPort = it },
-                    customPortPlaceholder = DEFAULT_OCR_PORT.toString(),
-                    onSaveCustomClick = {
-                        opScope.launch {
-                            val parsed = validateOcrInputs().getOrElse { err ->
-                                val msg = err.message ?: "服务地址无效"
-                                ocrPingOk = false
-                                ocrStatusText = msg
-                                showToast(msg)
-                                return@launch
-                            }
-                            ocrHost = parsed.host
-                            ocrPort = parsed.port.toString()
-                            ocrBusy = true
-                            ocrPingOk = null
-                            val saveRes = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    vault.saveOcrConfig(
-                                        host = parsed.host,
-                                        port = parsed.port,
-                                        autoIndex = ocrAutoIndex,
-                                        mode = "custom",
-                                    )
-                                    vault.getConfig()
-                                }
-                            }
-                            val updated = saveRes.getOrElse { err ->
-                                ocrBusy = false
-                                val msg = err.message ?: "服务地址无效"
-                                ocrPingOk = false
-                                ocrStatusText = msg
-                                showToast(msg)
-                                return@launch
-                            }
-                            onConfigUpdated(updated)
-                            val res = withContext(Dispatchers.IO) { OcrClient.ping(updated.ocr) }
-                            ocrBusy = false
-                            ocrPingOk = res.ok
-                            ocrStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "已保存" }
-                            showToast("已保存识别服务")
-                        }
-                    },
-                    middleContent = {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("自动索引识图文字", style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
-                            Switch(
-                                checked = ocrAutoIndex,
-                                enabled = !ocrBusy,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = colors.onAccent,
-                                    checkedTrackColor = colors.accent,
-                                ),
-                                onCheckedChange = { checked ->
-                                    ocrAutoIndex = checked
-                                    val parsedCustom = if (ocrMode == "custom" && ocrHost.trim().isNotBlank()) {
-                                        validateOcrInputs().getOrNull()
-                                    } else {
-                                        null
-                                    }
-                                    if (parsedCustom != null) {
-                                        ocrHost = parsedCustom.host
-                                        ocrPort = parsedCustom.port.toString()
-                                    }
-                                    val portSnapshot = ocrPort.trim().toIntOrNull()?.takeIf { it in 1..65535 }
-                                    val modeSnapshot = ocrMode
-                                    opScope.launch {
-                                        val res = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                if (parsedCustom != null) {
-                                                    vault.saveOcrConfig(
-                                                        host = parsedCustom.host,
-                                                        port = parsedCustom.port,
-                                                        autoIndex = checked,
-                                                        mode = "custom",
-                                                    )
-                                                    vault.getConfig()
-                                                } else {
-                                                    vault.saveConfig { cur ->
-                                                        val nextMode = when {
-                                                            modeSnapshot == RelayGateManager.MODE_OFFLINE -> RelayGateManager.MODE_OFFLINE
-                                                            modeSnapshot == "builtin_cn" -> "builtin_cn"
-                                                            modeSnapshot == "builtin" -> "builtin"
-                                                            modeSnapshot == "custom" && cur.ocr.host.isNotBlank() -> "custom"
-                                                            else -> cur.ocr.mode
-                                                        }
-                                                        cur.copy(
-                                                            ocr = cur.ocr.copy(
-                                                                autoIndex = checked,
-                                                                port = portSnapshot ?: cur.ocr.port,
-                                                                mode = nextMode,
-                                                            ),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        res.onSuccess { onConfigUpdated(it) }
-                                            .onFailure {
-                                                ocrAutoIndex = !checked
-                                                showToast(it.message ?: "保存失败")
-                                            }
-                                    }
-                                },
-                            )
-                        }
-                    },
-                    customExtraContent = {
-                        OcrDeployGuideCard(
-                            onCopy = {
-                                clipboard.setText(AnnotatedString(OcrClient.OCR_DEPLOY_CMD))
-                                showToast("已复制命令")
-                            },
-                        )
-                    },
-                )
+                        },
+                    )
+                }
             }
 
-            // Voice & Translation
-            SettingsSection("语音与翻译") {
-                RelayModeSelectorCard(
-                    mode = voiceMode,
-                    statusText = voiceStatusText,
-                    pingOk = voicePingOk,
-                    busy = voiceBusy,
-                    allowOffline = true,
-                    isCnUnlocked = voiceMode == "builtin_cn" || normalizeVoiceMode(config.voice.mode) == "builtin_cn",
-                    onSelectOfflineTab = {
-                        if (voiceMode != RelayGateManager.MODE_OFFLINE) {
-                            voiceMode = RelayGateManager.MODE_OFFLINE
-                            voicePingOk = null
-                            voiceStatusText = "本地离线"
-                            val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
-                            val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
-                            opScope.launch {
-                                val saveRes = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveVoiceConfig(
-                                            host = preservedHost,
-                                            port = preservedPort,
-                                            mode = RelayGateManager.MODE_OFFLINE,
-                                        )
-                                        vault.getConfig()
-                                    }
-                                }
-                                saveRes.onSuccess { updated ->
-                                    onConfigUpdated(updated)
-                                    val res = withContext(Dispatchers.IO) {
-                                        VoiceClient.ping(updated.voice, context = context)
-                                    }
-                                    voicePingOk = res.ok
-                                    voiceStatusText = if (res.ok) res.statusText.ifBlank { "已就绪" } else "本地离线"
-                                }.onFailure { err ->
-                                    showToast(err.message ?: "切换失败")
-                                }
-                            }
-                        }
-                    },
-                    onSelectBuiltinTab = {
-                        val savedMode = normalizeVoiceMode(config.voice.mode)
-                        if (voiceMode == "custom" || voiceMode == RelayGateManager.MODE_OFFLINE) {
-                            if (savedMode == "custom" || savedMode == RelayGateManager.MODE_OFFLINE) {
-                                voiceMode = "builtin"
-                                voicePingOk = null
-                                voiceStatusText = "官方中继"
-                                val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
-                                val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
-                                opScope.launch {
-                                    val saveRes = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            vault.saveVoiceConfig(
-                                                host = preservedHost,
-                                                port = preservedPort,
-                                                mode = "builtin",
-                                            )
-                                            vault.getConfig()
-                                        }
-                                    }
-                                    saveRes.onSuccess { updated ->
-                                        onConfigUpdated(updated)
-                                    }.onFailure { err ->
-                                        showToast(err.message ?: "切换失败")
-                                    }
-                                }
-                            } else {
-                                voiceMode = savedMode
-                                voicePingOk = null
-                                voiceStatusText = RelayGateManager.statusLabel(voiceMode)
-                            }
-                        } else {
-                            voiceMode = savedMode
-                            voiceStatusText = RelayGateManager.statusLabel(voiceMode)
-                        }
-                    },
-                    onSelectCustomTab = {
-                        voiceMode = "custom"
-                        val parsedExisting = if (voiceHost.trim().isNotBlank()) validateVoiceInputs().getOrNull() else null
-                        if (parsedExisting != null) {
-                            voiceHost = parsedExisting.host
-                            voicePort = parsedExisting.port.toString()
-                            voiceBusy = true
-                            voicePingOk = null
-                            voiceStatusText = "测试中..."
-                            opScope.launch {
-                                val saveRes = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveVoiceConfig(
-                                            host = parsedExisting.host,
-                                            port = parsedExisting.port,
-                                            mode = "custom",
-                                        )
-                                        vault.getConfig()
-                                    }
-                                }
-                                saveRes.onSuccess { updated ->
-                                    onConfigUpdated(updated)
-                                    val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
-                                    voicePingOk = res.ok
-                                    voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "自定义中继" }
-                                }.onFailure {
-                                    voicePingOk = null
-                                    voiceStatusText = "自定义中继"
-                                }
-                                voiceBusy = false
-                            }
-                        } else {
-                            voicePingOk = null
-                            voiceStatusText = "未配置自定义中继"
-                        }
-                    },
-                    onToggleCnMode = { verifiedPass ->
-                        val targetMode = if (verifiedPass == null) "builtin" else "builtin_cn"
-                        val preservedPort = voicePort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: config.voice.port
-                        val preservedHost = voiceHost.trim().ifEmpty { config.voice.host }
-                        opScope.launch {
-                            voiceBusy = true
-                            voicePingOk = null
-                            val saveRes = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    vault.saveVoiceConfig(
-                                        host = preservedHost,
-                                        port = preservedPort,
-                                        mode = targetMode,
-                                    )
-                                    vault.getConfig()
-                                }
-                            }
-                            saveRes.onSuccess { updated ->
-                                onConfigUpdated(updated)
-                                voiceMode = targetMode
-                                if (targetMode == "builtin_cn") {
-                                    voiceStatusText = "真·官方中继"
-                                    showToast("已切换为真·官方中继")
-                                    val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
-                                    voicePingOk = res.ok
-                                    voiceStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
-                                } else {
-                                    voiceStatusText = "官方中继"
-                                    showToast("已切换为官方中继")
-                                }
-                            }.onFailure { err ->
-                                showToast(err.message ?: "切换失败")
-                            }
-                            voiceBusy = false
-                        }
-                    },
-                    onInvalidPasscode = { showToast("口令错误") },
-                    onTestClick = {
-                        opScope.launch {
-                            voiceBusy = true
-                            voicePingOk = null
-                            voiceStatusText = "测试中..."
-                            val parsedCustom = if (voiceMode == "custom") {
-                                val parsed = validateVoiceInputs().getOrElse { err ->
-                                    voiceBusy = false
-                                    voicePingOk = false
-                                    voiceStatusText = err.message ?: "地址无效"
-                                    showToast(voiceStatusText)
-                                    return@launch
-                                }
-                                voiceHost = parsed.host
-                                voicePort = parsed.port.toString()
-                                parsed
-                            } else {
-                                null
-                            }
-                            val targetCfg = if (parsedCustom != null) {
-                                VoiceConfig(host = parsedCustom.host, port = parsedCustom.port, mode = "custom")
-                            } else {
-                                VoiceConfig(host = config.voice.host, port = config.voice.port, mode = voiceMode)
-                            }
-                            val res = withContext(Dispatchers.IO) { VoiceClient.ping(targetCfg, context = context) }
-                            if (res.ok && parsedCustom != null) {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        vault.saveVoiceConfig(
-                                            host = parsedCustom.host,
-                                            port = parsedCustom.port,
-                                            mode = "custom",
-                                        )
-                                        vault.getConfig()
-                                    }
-                                }.onSuccess { onConfigUpdated(it) }
-                            }
-                            voiceBusy = false
-                            voicePingOk = res.ok
-                            voiceStatusText = if (res.ok) {
-                                when (voiceMode) {
-                                    RelayGateManager.MODE_OFFLINE -> res.statusText.ifBlank { "已就绪" }
-                                    "builtin_cn" -> "真·官方中继 · 已连通 ${res.latencyMs}ms"
-                                    else -> "已连通 ${res.latencyMs}ms"
-                                }
-                            } else {
-                                res.error.ifBlank { "连接失败" }
-                            }
-                        }
-                    },
-                    customHost = voiceHost,
-                    onCustomHostChange = { voiceHost = it },
-                    customPort = voicePort,
-                    onCustomPortChange = { voicePort = it },
-                    customPortPlaceholder = DEFAULT_VOICE_PORT.toString(),
-                    onSaveCustomClick = {
-                        opScope.launch {
-                            val parsed = validateVoiceInputs().getOrElse { err ->
-                                val msg = err.message ?: "服务地址无效"
-                                voicePingOk = false
-                                voiceStatusText = msg
-                                showToast(msg)
-                                return@launch
-                            }
-                            voiceHost = parsed.host
-                            voicePort = parsed.port.toString()
-                            voiceBusy = true
-                            voicePingOk = null
-                            val saveRes = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    vault.saveVoiceConfig(
-                                        host = parsed.host,
-                                        port = parsed.port,
-                                        mode = "custom",
-                                    )
-                                    vault.getConfig()
-                                }
-                            }
-                            val updated = saveRes.getOrElse { err ->
-                                voiceBusy = false
-                                val msg = err.message ?: "服务地址无效"
-                                voicePingOk = false
-                                voiceStatusText = msg
-                                showToast(msg)
-                                return@launch
-                            }
-                            onConfigUpdated(updated)
-                            val res = withContext(Dispatchers.IO) { VoiceClient.ping(updated.voice) }
-                            voiceBusy = false
-                            voicePingOk = res.ok
-                            voiceStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "已保存" }
-                            showToast("已保存")
-                        }
-                    },
-                    customExtraContent = {
-                        VoiceDeployGuideCard(
-                            onCopy = {
-                                clipboard.setText(AnnotatedString(VoiceClient.VOICE_DEPLOY_CMD))
-                                showToast("已复制命令")
-                            },
-                        )
-                    },
-                )
-            }
-
-            // Sync Relay
-            SettingsSection("同步中继") {
+            // Multi-Device Sync
+            SettingsSection("多端同步") {
                 RelayModeSelectorCard(
                     mode = relayModeKey(relayMode),
                     statusText = relayStatusText,
