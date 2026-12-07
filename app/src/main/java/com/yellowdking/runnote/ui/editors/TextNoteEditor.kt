@@ -1264,7 +1264,7 @@ fun TextNoteEditor(
                             editorMode = nextMode
                         }
                     },
-                    modifier = Modifier.width(120.dp),
+                    modifier = Modifier.width(128.dp),
                 )
             }
 
