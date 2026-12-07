@@ -582,6 +582,8 @@ internal fun PdfAttachmentViewerDialog(
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = coralRed,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
 
@@ -602,7 +604,12 @@ internal fun PdfAttachmentViewerDialog(
                                     shape = RoundedCornerShape(RunNoteRadii.pill),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
                                 ) {
-                                    Text("保存", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        text = "保存",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                             }
 
@@ -616,7 +623,12 @@ internal fun PdfAttachmentViewerDialog(
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
                             ) {
-                                Text("导出 PDF", style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    text = "导出 PDF",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
 
                             IconButton(
