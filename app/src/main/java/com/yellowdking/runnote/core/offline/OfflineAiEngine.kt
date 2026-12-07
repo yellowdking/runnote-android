@@ -460,7 +460,7 @@ object OfflineAiEngine {
                 bytes[4] == '-'.code.toByte())
 
         if (isPdf) {
-            return@withContext recognizePdfBytesOffline(bytes, context)
+            return@withContext recognizePdfBytesOffline(bytes, context, format)
         }
 
         var decoded: Bitmap? = null
@@ -490,8 +490,10 @@ object OfflineAiEngine {
     private suspend fun recognizePdfBytesOffline(
         pdfBytes: ByteArray,
         context: Context?,
+        format: String = "text",
     ): OcrRecognizeResult {
         val t0 = System.nanoTime()
+        val normFmt = format.trim().lowercase()
         val baseDir = resolveContext(context)?.cacheDir ?: File(System.getProperty("java.io.tmpdir", "."))
         baseDir.mkdirs()
         val tmpPdf = File(baseDir, "rn_ocr_${UUID.randomUUID().toString().replace("-", "")}.pdf")
@@ -519,7 +521,14 @@ object OfflineAiEngine {
                     pageBmp = bmp
                     Canvas(bmp).drawColor(Color.WHITE)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    recognizeImage(bmp).text
+                    val res = recognizeImage(bmp)
+                    when (normFmt) {
+                        "table" -> res.layout?.tableMarkdown?.ifBlank {
+                            res.layout.richMarkdown.ifBlank { res.text }
+                        } ?: res.text
+                        "markdown" -> res.layout?.richMarkdown?.ifBlank { res.text } ?: res.text
+                        else -> res.text
+                    }
                 }
                 pageBmp?.let { runCatching { it.recycle() } }
                 if (pageText.isNotBlank()) {
