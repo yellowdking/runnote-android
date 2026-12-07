@@ -2,9 +2,12 @@ package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
+import com.yellowdking.runnote.core.offline.OfflineTtsPlayer
 import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import com.yellowdking.runnote.core.search.DocTextCacheEnvelope
 import com.yellowdking.runnote.core.search.FtsSearchEngine
+import com.yellowdking.runnote.core.search.SemanticVisionEngine
+import com.yellowdking.runnote.core.search.VisualTagsCacheEnvelope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -94,6 +97,7 @@ class VaultManager internal constructor(
     val configFile: File = File(dataDir, "config.enc")
     val indexFile: File = File(dataDir, "index.enc")
     val docTextCacheFile: File = File(dataDir, "doc_text_cache.enc")
+    val visualTagsCacheFile: File = File(dataDir, "visual_tags_cache.enc")
     val syncStateFile: File = File(dataDir, "sync_state.enc")
     internal val syncMigrationFile: File = File(dataDir, "sync_state.migration.enc")
 
@@ -110,6 +114,7 @@ class VaultManager internal constructor(
     private val lastSnapshotMeta: MutableMap<String, Pair<Long, String>> = HashMap()
     private val assetMimeCache = ConcurrentHashMap<String, String>()
     private val docTextCache = ConcurrentHashMap<String, String>()
+    private val visualTagsCache = ConcurrentHashMap<String, List<String>>()
     internal val ftsEngine = FtsSearchEngine()
 
     init {
@@ -179,6 +184,64 @@ class VaultManager internal constructor(
         VaultCrypto.atomicWriteBytes(docTextCacheFile, blob)
     }
 
+    private fun persistVisualTagsCache(key: ByteArray) {
+        val blob = VaultCrypto.encryptJson(
+            VisualTagsCacheEnvelope(version = 1, entries = visualTagsCache.toMap()),
+            key,
+            VaultCrypto.KIND_INDEX,
+            "visual_tags_cache",
+        )
+        VaultCrypto.atomicWriteBytes(visualTagsCacheFile, blob)
+    }
+
+    private fun collectVisualAssetIdsForNote(note: Note?): List<String> {
+        if (note == null) return emptyList()
+        val ids = LinkedHashSet<String>()
+        val embeds = note.content["embeds"] as? JsonArray
+        embeds?.forEach { el ->
+            val obj = el as? JsonObject ?: return@forEach
+            val srcId = obj["sourceNoteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (srcId.isNotEmpty() && !srcId.equals("undefined", ignoreCase = true)) return@forEach
+            val aid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+            if (ASSET_ID_REGEX.matches(aid)) ids.add(aid)
+        }
+        val mdStr = note.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val htmlStr = note.content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val inlineImgRe = Regex("""(?:data-asset-id=["']|asset://)([a-f0-9]{64})""", RegexOption.IGNORE_CASE)
+        inlineImgRe.findAll("$mdStr\n$htmlStr").forEach { m ->
+            ids.add(m.groupValues[1].lowercase())
+        }
+        for (video in parseTextVideoAttachments(note.content)) {
+            if (video.posterAssetId.isNotBlank() && ASSET_ID_REGEX.matches(video.posterAssetId)) {
+                ids.add(video.posterAssetId.lowercase())
+            }
+        }
+        val bgAid = note.content["backgroundAssetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        if (ASSET_ID_REGEX.matches(bgAid)) ids.add(bgAid)
+        return ids.toList()
+    }
+
+    private fun resolveNoteVisualTagsLocked(note: Note?, key: ByteArray): Pair<String, Boolean> {
+        val imgAssetIds = collectVisualAssetIdsForNote(note)
+        if (imgAssetIds.isEmpty()) return "" to false
+        var mutated = false
+        val allTags = LinkedHashSet<String>()
+        for (aid in imgAssetIds) {
+            val cached = visualTagsCache[aid]
+            if (cached != null) {
+                allTags.addAll(cached)
+            } else {
+                val rawPair = runCatching { decodeEncryptedAssetFile(assetsDir, aid, key) }.getOrNull() ?: continue
+                if (!rawPair.second.lowercase().startsWith("image/")) continue
+                val extracted = SemanticVisionEngine.extractVisualTagsFromBytes(rawPair.first, rawPair.second)
+                visualTagsCache[aid] = extracted
+                mutated = true
+                allTags.addAll(extracted)
+            }
+        }
+        return allTags.joinToString(" ") to mutated
+    }
+
     private fun isNoteLockedEffectiveLocked(noteId: String): Boolean {
         val cleanId = noteId.trim()
         if (cleanId.isEmpty() || cleanId in unlockedNoteIds) return false
@@ -212,7 +275,13 @@ class VaultManager internal constructor(
             return
         }
         var cacheMutated = false
-        ftsEngine.upsertNote(summary = summary, note = note, isLockedEffective = false) { doc ->
+        val (visualText, visualCacheMutated) = resolveNoteVisualTagsLocked(note, key)
+        ftsEngine.upsertNote(
+            summary = summary,
+            note = note,
+            isLockedEffective = false,
+            visualTagsText = visualText,
+        ) { doc ->
             val aid = doc.assetId.trim().lowercase()
             if (!ASSET_ID_REGEX.matches(aid)) return@upsertNote ""
             docTextCache[aid]?.let { return@upsertNote it }
@@ -226,11 +295,15 @@ class VaultManager internal constructor(
         if (cacheMutated) {
             runCatching { persistDocTextCache(key) }
         }
+        if (visualCacheMutated) {
+            runCatching { persistVisualTagsCache(key) }
+        }
     }
 
     private fun rebuildFtsIndexLocked(key: ByteArray) {
         ftsEngine.closeAndClear()
         docTextCache.clear()
+        visualTagsCache.clear()
         if (docTextCacheFile.isFile) {
             try {
                 val loaded = VaultCrypto.decryptJson<DocTextCacheEnvelope>(
@@ -249,7 +322,26 @@ class VaultManager internal constructor(
                 runCatching { docTextCacheFile.delete() }
             }
         }
+        if (visualTagsCacheFile.isFile) {
+            try {
+                val loaded = VaultCrypto.decryptJson<VisualTagsCacheEnvelope>(
+                    visualTagsCacheFile.readBytes(),
+                    key,
+                    VaultCrypto.KIND_INDEX,
+                    "visual_tags_cache",
+                )
+                for ((k, v) in loaded.entries) {
+                    val clean = k.trim().lowercase()
+                    if (ASSET_ID_REGEX.matches(clean)) {
+                        visualTagsCache[clean] = v
+                    }
+                }
+            } catch (_: VaultCryptoException) {
+                runCatching { visualTagsCacheFile.delete() }
+            }
+        }
         var cacheMutated = false
+        var visualMutated = false
         for (summary in index.values) {
             if (summary.trashed) continue
             val lockedEff = summary.noteLocked && summary.id !in unlockedNoteIds
@@ -265,7 +357,14 @@ class VaultManager internal constructor(
             } else {
                 null
             }
-            ftsEngine.upsertNote(summary = summary, note = note, isLockedEffective = false) { doc ->
+            val (visualText, noteVisualMutated) = resolveNoteVisualTagsLocked(note, key)
+            if (noteVisualMutated) visualMutated = true
+            ftsEngine.upsertNote(
+                summary = summary,
+                note = note,
+                isLockedEffective = false,
+                visualTagsText = visualText,
+            ) { doc ->
                 val aid = doc.assetId.trim().lowercase()
                 if (!ASSET_ID_REGEX.matches(aid)) return@upsertNote ""
                 docTextCache[aid]?.let { return@upsertNote it }
@@ -279,6 +378,9 @@ class VaultManager internal constructor(
         }
         if (cacheMutated) {
             runCatching { persistDocTextCache(key) }
+        }
+        if (visualMutated) {
+            runCatching { persistVisualTagsCache(key) }
         }
     }
 
@@ -395,6 +497,7 @@ class VaultManager internal constructor(
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
         docTextCache.clear()
+        visualTagsCache.clear()
         ftsEngine.closeAndClear()
 
         val seeds = buildSeedNotes()
@@ -462,6 +565,7 @@ class VaultManager internal constructor(
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
         docTextCache.clear()
+        visualTagsCache.clear()
         ftsEngine.closeAndClear()
 
         config = if (configFile.isFile) {
@@ -552,7 +656,9 @@ class VaultManager internal constructor(
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
         docTextCache.clear()
+        visualTagsCache.clear()
         ftsEngine.closeAndClear()
+        runCatching { OfflineTtsPlayer.stopAndUnloadAsync() }
         val st = status()
         notifyVaultMutated()
         st
@@ -571,7 +677,9 @@ class VaultManager internal constructor(
         lastSnapshotMeta.clear()
         assetMimeCache.clear()
         docTextCache.clear()
+        visualTagsCache.clear()
         ftsEngine.closeAndClear()
+        runCatching { OfflineTtsPlayer.stopAndUnloadAsync() }
     }
 
     fun setOrChangePassword(currentPassword: String, newPassword: String): VaultStatus = lock.withLock {
@@ -1998,6 +2106,25 @@ class VaultManager internal constructor(
                 }
             }
         }
+        val videoAtts = note?.content?.get("videoAttachments") as? JsonArray
+        if (videoAtts != null) {
+            for (el in videoAtts) {
+                val obj = el as? JsonObject ?: continue
+                val vid = obj["assetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                if (vid == aid) {
+                    val vmime = obj["mime"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!vmime.isNullOrEmpty()) {
+                        assetMimeCache[aid] = vmime
+                        return@withLock vmime
+                    }
+                }
+                val pid = obj["posterAssetId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                if (pid == aid) {
+                    assetMimeCache[aid] = "image/jpeg"
+                    return@withLock "image/jpeg"
+                }
+            }
+        }
         withDek { key -> runCatching { decodeEncryptedAssetFile(assetsDir, aid, key).second }.getOrNull() }
             ?.also { assetMimeCache[aid] = it }
     }
@@ -2045,6 +2172,7 @@ class VaultManager internal constructor(
     ): Int {
         return withDek { key ->
             var docCacheMutated = false
+            var visualCacheMutated = false
             val removed = pruneUnreferencedAssetFiles(
                 notesDir = notesDir,
                 historyDir = historyDir,
@@ -2058,10 +2186,16 @@ class VaultManager internal constructor(
                     if (docTextCache.remove(aid) != null) {
                         docCacheMutated = true
                     }
+                    if (visualTagsCache.remove(aid) != null) {
+                        visualCacheMutated = true
+                    }
                 },
             )
             if (docCacheMutated) {
                 runCatching { persistDocTextCache(key) }
+            }
+            if (visualCacheMutated) {
+                runCatching { persistVisualTagsCache(key) }
             }
             removed
         }
@@ -2191,7 +2325,7 @@ class VaultManager internal constructor(
             listOf(notesDir, assetsDir, historyDir).forEach { dir ->
                 dir.listFiles()?.forEach { it.deleteRecursively() }
             }
-            listOf(configFile, indexFile, docTextCacheFile, manifestFile).forEach { it.delete() }
+            listOf(configFile, indexFile, docTextCacheFile, visualTagsCacheFile, manifestFile).forEach { it.delete() }
             if (preservedSyncPlain != null) {
                 syncStateFile.delete()
             }
