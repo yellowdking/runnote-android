@@ -185,167 +185,72 @@ fun NoteListScreen(
                         text = "润记",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 },
                 actions = {
-                    Surface(
+                    IconButton(
                         onClick = onOpenTodoBoard,
                         enabled = !openingNote,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = colors.bgSurface,
-                        border = BorderStroke(1.dp, colors.border),
-                        modifier = Modifier.padding(end = 4.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
+                        Box {
                             Icon(
                                 imageVector = Icons.Rounded.CheckBox,
                                 contentDescription = "待办",
                                 tint = colors.accent,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "待办",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                softWrap = false,
                             )
                             if (pendingTodoCount > 0) {
                                 Surface(
                                     shape = CircleShape,
-                                    color = colors.accentSoft,
+                                    color = colors.accent,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(16.dp),
                                 ) {
-                                    Text(
-                                        text = if (pendingTodoCount > 99) "99+" else pendingTodoCount.toString(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = colors.accent,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                    )
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = if (pendingTodoCount > 9) "9+" else pendingTodoCount.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onAccent,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    Surface(
+                    IconButton(
                         onClick = onOpenKnowledgeGraph,
                         enabled = !openingNote,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = colors.bgSurface,
-                        border = BorderStroke(1.dp, colors.border),
-                        modifier = Modifier.padding(end = 4.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Hub,
-                                contentDescription = "图谱",
-                                tint = colors.info,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "图谱",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Hub,
+                            contentDescription = "图谱",
+                            tint = colors.info,
+                        )
                     }
 
-                    Surface(
+                    IconButton(
                         onClick = onOpenQuickCapture,
                         enabled = !openingNote,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = colors.accentSoft,
-                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.32f)),
-                        modifier = Modifier.padding(end = 2.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Edit,
-                                contentDescription = "速记",
-                                tint = colors.accent,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "速记",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.accent,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-
-                    Box {
-                        IconButton(
-                            onClick = { showSortMenu = true },
-                            enabled = !openingNote,
-                            modifier = Modifier.size(38.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SwapVert,
-                                contentDescription = "排序",
-                                tint = colors.textPrimary,
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = showSortMenu,
-                            onDismissRequest = { showSortMenu = false },
-                            containerColor = colors.bgSurface,
-                        ) {
-                            listOf(
-                                "default" to "默认排序",
-                                "updated" to "最近更新",
-                                "title" to "按标题",
-                            ).forEach { (key, label) ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = label,
-                                            color = if (sortOrder == key) colors.accent else colors.textPrimary,
-                                        )
-                                    },
-                                    trailingIcon = if (sortOrder == key) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                tint = colors.accent,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                    } else null,
-                                    onClick = {
-                                        showSortMenu = false
-                                        onSelectSortOrder(key)
-                                    },
-                                )
-                            }
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "速记",
+                            tint = colors.accent,
+                        )
                     }
 
                     IconButton(
                         onClick = onOpenSync,
                         enabled = !openingNote,
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
                         Box {
                             Icon(
@@ -366,6 +271,8 @@ fun NoteListScreen(
                                             text = if (inboxCount > 9) "9+" else inboxCount.toString(),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.onAccent,
+                                            maxLines = 1,
+                                            softWrap = false,
                                         )
                                     }
                                 }
@@ -375,7 +282,7 @@ fun NoteListScreen(
                     IconButton(
                         onClick = onOpenSettings,
                         enabled = !openingNote,
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
@@ -544,7 +451,7 @@ fun NoteListScreen(
                 }
             }
 
-            // Notebook / Star / Trash chips
+            // Sort / Notebook / Star / Trash chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -553,6 +460,68 @@ fun NoteListScreen(
                     .padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Box {
+                    val isCustomSort = sortOrder != "default"
+                    val sortChipLabel = when (sortOrder) {
+                        "updated" -> "最近更新"
+                        "title" -> "按标题"
+                        else -> "排序"
+                    }
+                    FilterChip(
+                        selected = isCustomSort,
+                        onClick = { if (!openingNote) showSortMenu = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapVert,
+                                contentDescription = "排序",
+                                modifier = Modifier.size(15.dp),
+                                tint = if (isCustomSort) colors.accent else colors.textMuted,
+                            )
+                        },
+                        label = { Text(sortChipLabel) },
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = colors.bgInset,
+                            labelColor = colors.textSecondary,
+                            selectedContainerColor = colors.accentSoft,
+                            selectedLabelColor = colors.accent,
+                        ),
+                    )
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false },
+                        containerColor = colors.bgSurface,
+                    ) {
+                        listOf(
+                            "default" to "默认排序",
+                            "updated" to "最近更新",
+                            "title" to "按标题",
+                        ).forEach { (key, label) ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = label,
+                                        color = if (sortOrder == key) colors.accent else colors.textPrimary,
+                                    )
+                                },
+                                trailingIcon = if (sortOrder == key) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    showSortMenu = false
+                                    onSelectSortOrder(key)
+                                },
+                            )
+                        }
+                    }
+                }
                 FilterChip(
                     selected = !favoriteOnly && !trashedOnly && selectedNotebookId == null,
                     onClick = {
