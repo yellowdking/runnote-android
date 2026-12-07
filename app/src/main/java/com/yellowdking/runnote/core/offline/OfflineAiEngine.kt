@@ -67,7 +67,7 @@ object OfflineAiEngine {
     const val FALLBACK_CHUNK_SEC: Int = 15
     private const val VAD_WINDOW_SAMPLES: Int = 512
     private const val MAX_DIRECT_PDF_OCR_PAGES: Int = 30
-    private const val MAX_OCR_STRIP_HEIGHT: Int = 3200
+    const val PDF_OCR_RENDER_MAX_DIM: Int = 2600
     private const val MAX_SENTENCE_CHUNK_CHARS: Int = 360
 
     val SUPPORTED_TRANSLATE_CODES: Set<String> = setOf("zh", "en", "ja", "ko")
@@ -102,6 +102,7 @@ object OfflineAiEngine {
 
     suspend fun warmUpLocalModels(context: Context? = appContext): Unit = withContext(Dispatchers.IO) {
         val ctx = resolveContext(context)
+        runCatching { PpOcrV6Engine.warmUp(ctx) }
         if (ctx != null && hasBundledAsrAssets(ctx)) {
             asrMutex.withLock {
                 runCatching { ensureAsrEnginesLocked(ctx) }
@@ -272,7 +273,7 @@ object OfflineAiEngine {
         return out
     }
 
-    // ---- Offline OCR (ML Kit Chinese + English Bundled) ----
+    // ---- Offline OCR (PP-OCRv6 + RapidOrientation + SLANet-Plus ONNX Primary, ML Kit Fallback) ----
 
     private fun getOrCreateOcrRecognizerLocked(): TextRecognizer {
         ocrRecognizer?.let { return it }
@@ -281,9 +282,16 @@ object OfflineAiEngine {
         return created
     }
 
-    suspend fun pingOcr(): OcrPingResult = withContext(Dispatchers.IO) {
+    suspend fun pingOcr(context: Context? = appContext): OcrPingResult = withContext(Dispatchers.IO) {
         val t0 = System.nanoTime()
         try {
+            val ctx = resolveContext(context)
+            if (PpOcrV6Engine.hasBundledAssets(ctx)) {
+                if (PpOcrV6Engine.isReady(ctx)) {
+                    val ms = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                    return@withContext OcrPingResult(ok = true, latencyMs = ms, statusText = "已就绪")
+                }
+            }
             ocrMutex.withLock {
                 getOrCreateOcrRecognizerLocked()
                 Unit
@@ -296,6 +304,25 @@ object OfflineAiEngine {
             DiagLogger.record("OFFLINE-OCR-PING-ERR", "离线识图初始化失败", t.message.orEmpty())
             OcrPingResult(ok = false, error = "未就绪", code = "OFFLINE_NOT_READY")
         }
+    }
+
+    suspend fun recognizeArgbImage(
+        image: ArgbImage,
+        includeLayout: Boolean = true,
+        context: Context? = appContext,
+    ): OfflineOcrResult = withContext(Dispatchers.IO) {
+        val ctx = resolveContext(context)
+        val res = PpOcrV6Engine.recognizeArgbImage(
+            image = image,
+            includeLayout = includeLayout,
+            context = ctx,
+        )
+        OfflineOcrResult(
+            text = res.text,
+            lines = res.lines.map { it.text },
+            elapsedMs = res.elapsedMs,
+            layout = res.layout,
+        )
     }
 
     private fun collectVisionBoxes(
@@ -391,6 +418,16 @@ object OfflineAiEngine {
     }
 
     suspend fun recognizeImage(bitmap: Bitmap): OfflineOcrResult = withContext(Dispatchers.IO) {
+        val ctx = resolveContext(appContext)
+        if (PpOcrV6Engine.hasBundledAssets(ctx)) {
+            val argb = ArgbImage.fromBitmap(bitmap)
+            return@withContext recognizeArgbImage(
+                image = argb,
+                includeLayout = true,
+                context = ctx,
+            )
+        }
+
         val t0 = System.nanoTime()
         val allLines = ArrayList<String>()
         val paragraphs = ArrayList<String>()
@@ -398,25 +435,92 @@ object OfflineAiEngine {
 
         ocrMutex.withLock {
             val recognizer = getOrCreateOcrRecognizerLocked()
-
-            val isTallStrip = bitmap.height > MAX_OCR_STRIP_HEIGHT && bitmap.height >= bitmap.width * 2
-            if (!isTallStrip) {
+            val shouldSlice = OcrPreprocessEngine.shouldSliceLongImage(bitmap.width, bitmap.height)
+            if (!shouldSlice) {
                 val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(bitmap, 0)))
                 collectVisionBoxes(visionText, 0, allLines, paragraphs, collectedBoxes)
             } else {
-                var y = 0
-                while (y < bitmap.height) {
-                    val stripH = minOf(MAX_OCR_STRIP_HEIGHT, bitmap.height - y)
-                    val stripBmp = Bitmap.createBitmap(bitmap, 0, y, bitmap.width, stripH)
+                val intervals = ArrayList<Pair<Int, Int>>()
+                var pos = 0
+                while (pos < bitmap.height) {
+                    val end = minOf(bitmap.height, pos + OcrPreprocessEngine.SLICE_WINDOW_PX)
+                    intervals.add(pos to end)
+                    if (end >= bitmap.height) break
+                    pos += OcrPreprocessEngine.SLICE_STEP_PX
+                }
+                val cuts = List(max(0, intervals.size - 1)) { idx ->
+                    0.5f * (intervals[idx + 1].first + intervals[idx].second).toFloat()
+                }
+                val candidates = ArrayList<SliceCandidate>()
+                for ((sliceIdx, interval) in intervals.withIndex()) {
+                    val sStart = interval.first
+                    val sEnd = interval.second
+                    val stripH = (sEnd - sStart).coerceAtLeast(1)
+                    val stripBmp = Bitmap.createBitmap(bitmap, 0, sStart, bitmap.width, stripH)
                     try {
                         val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(stripBmp, 0)))
-                        collectVisionBoxes(visionText, y, allLines, paragraphs, collectedBoxes)
+                        val sliceBoxes = ArrayList<OcrTextBox>()
+                        collectVisionBoxes(
+                            visionText = visionText,
+                            yOffset = sStart,
+                            allLinesOut = ArrayList(),
+                            paragraphsOut = ArrayList(),
+                            boxesOut = sliceBoxes,
+                        )
+                        for (b in sliceBoxes) {
+                            val cy = 0.5f * (b.top + b.bottom)
+                            val dTop = if (sliceIdx > 0) (cy - sStart.toFloat()) else Float.POSITIVE_INFINITY
+                            val dBot = if (sliceIdx + 1 < intervals.size) (sEnd.toFloat() - cy) else Float.POSITIVE_INFINITY
+                            val quad = listOf(
+                                OcrPointF(b.left.toFloat(), b.top.toFloat()),
+                                OcrPointF(b.right.toFloat(), b.top.toFloat()),
+                                OcrPointF(b.right.toFloat(), b.bottom.toFloat()),
+                                OcrPointF(b.left.toFloat(), b.bottom.toFloat()),
+                            )
+                            candidates.add(
+                                SliceCandidate(
+                                    minX = b.left.toFloat(),
+                                    minY = b.top.toFloat(),
+                                    maxX = b.right.toFloat(),
+                                    maxY = b.bottom.toFloat(),
+                                    box = quad,
+                                    text = b.text,
+                                    score = 0.9f,
+                                    edgeDist = minOf(dTop, dBot),
+                                    sliceIdx = sliceIdx,
+                                )
+                            )
+                        }
                     } finally {
                         if (stripBmp !== bitmap) {
                             runCatching { stripBmp.recycle() }
                         }
                     }
-                    y += stripH
+                }
+                val deduped = OcrPreprocessEngine.deduplicateSeamCandidates(
+                    candidates = candidates,
+                    cuts = cuts,
+                    vertical = true,
+                    overlapPx = OcrPreprocessEngine.SLICE_OVERLAP_PX,
+                )
+                val lineItems = deduped.map { c ->
+                    OcrLineItem(
+                        text = c.text,
+                        score = c.score,
+                        box = c.box,
+                        left = c.minX.toInt(),
+                        top = c.minY.toInt(),
+                        right = c.maxX.toInt().coerceAtLeast(c.minX.toInt() + 1),
+                        bottom = c.maxY.toInt().coerceAtLeast(c.minY.toInt() + 1),
+                    )
+                }
+                val (ordered, joinedTxt) = OcrPreprocessEngine.sortLinesReadingOrder(lineItems)
+                for (ln in ordered) {
+                    allLines.add(ln.text)
+                    collectedBoxes.add(ln.toTextBox())
+                }
+                if (joinedTxt.isNotEmpty()) {
+                    paragraphs.add(joinedTxt)
                 }
             }
         }
@@ -508,10 +612,10 @@ object OfflineAiEngine {
             for (pageIdx in 0 until totalPages) {
                 var pageBmp: Bitmap? = null
                 val pageText = renderer.openPage(pageIdx).use { page ->
-                    val maxDim = 2200
+                    val maxDim = PDF_OCR_RENDER_MAX_DIM
                     val srcLong = max(page.width, page.height).coerceAtLeast(1)
                     val scale = if (srcLong < maxDim) {
-                        (maxDim.toFloat() / srcLong.toFloat()).coerceAtMost(3.0f)
+                        (maxDim.toFloat() / srcLong.toFloat()).coerceAtMost(4.0f)
                     } else {
                         maxDim.toFloat() / srcLong.toFloat()
                     }
@@ -566,12 +670,13 @@ object OfflineAiEngine {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         val longEdge = max(bounds.outWidth, bounds.outHeight)
-        val isLongStrip = minOf(bounds.outWidth, bounds.outHeight) > 0 &&
-            longEdge > 2560 &&
-            longEdge.toDouble() / minOf(bounds.outWidth, bounds.outHeight).toDouble() >= 2.8
-        val maxTargetLong = if (isLongStrip) 16_384 else 3840
+        val isLongStrip = OcrPreprocessEngine.shouldSliceLongImage(bounds.outWidth, bounds.outHeight)
+        val maxTargetLong = if (isLongStrip) OcrPreprocessEngine.SLICE_MAX_LONG_SIDE else 3840
         var inSample = 1
-        while (longEdge / inSample > maxTargetLong) {
+        while (
+            longEdge / inSample > maxTargetLong ||
+            (bounds.outWidth.toLong() / inSample) * (bounds.outHeight.toLong() / inSample) > 36_000_000L
+        ) {
             inSample *= 2
         }
 
