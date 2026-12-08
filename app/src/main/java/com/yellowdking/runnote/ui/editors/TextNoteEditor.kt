@@ -64,8 +64,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
+import com.yellowdking.runnote.data.ContinuousMobileWrapPlacement
 import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
+import com.yellowdking.runnote.data.MobileWrapBoundaryAction
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteBodyBlock
 import com.yellowdking.runnote.data.Notebook
@@ -79,8 +81,10 @@ import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
 import com.yellowdking.runnote.data.convertVideoUriToGifBytes
 import com.yellowdking.runnote.data.countVisibleBodyChars
+import com.yellowdking.runnote.data.effectiveImageWrapLeftPct
 import com.yellowdking.runnote.data.formatImageAltMeta
 import com.yellowdking.runnote.data.htmlToMarkdown
+import com.yellowdking.runnote.data.parseImageAltMetaFull
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.parseNoteBodyBlocks
 import com.yellowdking.runnote.data.parseTextDocAttachments
@@ -496,6 +500,8 @@ fun TextNoteEditor(
                         b.alt,
                         b.widthPercent,
                         b.wrapMode,
+                        b.wrapXPct,
+                        b.wrapYDp,
                     )
                     is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(allocateSegmentUid(), b.voiceId)
                     is NoteBodyBlock.Doc -> EditableNoteSegment.Doc(allocateSegmentUid(), b.docId)
@@ -651,6 +657,16 @@ fun TextNoteEditor(
         val segIndex = editSegments.indexOfFirst { it.uid == segUid }
         if (segIndex < 0) return
         val updated = applyImageLayoutUpdate(editSegments, segIndex, nextWidth, nextWrap) ?: return
+        editSegments = updated
+        bodyRevision++
+        hasDirtyChanges = true
+        saveStatus = "未保存"
+    }
+
+    fun updateImageSegmentContinuousPlacementByUid(segUid: Long, placement: ContinuousMobileWrapPlacement) {
+        val segIndex = editSegments.indexOfFirst { it.uid == segUid }
+        if (segIndex < 0) return
+        val updated = applyContinuousMobileWrapPlacementToSegments(editSegments, segIndex, placement) ?: return
         editSegments = updated
         bodyRevision++
         hasDirtyChanges = true
@@ -1403,6 +1419,11 @@ fun TextNoteEditor(
                                         (editSegments.getOrNull(curIdx + 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true ||
                                             curIdx + 2 < editSegments.size
                                     )
+                                    val prevTextNonEmpty =
+                                        (editSegments.getOrNull(curIdx - 1) as? EditableNoteSegment.Text)?.field?.text?.isNotBlank() == true
+                                    val nextTextNonEmpty =
+                                        (editSegments.getOrNull(curIdx + 1) as? EditableNoteSegment.Text)?.field?.text?.isNotBlank() == true
+                                    val canCrossDownBeyondPaired = curIdx + 2 < editSegments.size
                                     WrappedImageAndTextSegmentRow(
                                         imgSeg = seg,
                                         wrappedTextSeg = nextWrappedText,
@@ -1416,6 +1437,9 @@ fun TextNoteEditor(
                                         },
                                         canMoveUp = canUp,
                                         canMoveDown = canDown,
+                                        hasPrevNonEmptyText = prevTextNonEmpty,
+                                        hasNextNonEmptyText = nextTextNonEmpty,
+                                        canCrossDownBeyondPairedText = canCrossDownBeyondPaired,
                                         onPreview = { previewImageItem = item },
                                         onOcr = { runOcrForAssets(listOf(seg.assetId)) },
                                         onRecognizeTable = { runOcrForAssets(listOf(seg.assetId), forceFormat = "table") },
@@ -1433,6 +1457,10 @@ fun TextNoteEditor(
                                         onWrapChange = { wr ->
                                             notifyUserActivity()
                                             updateImageSegmentLayoutByUid(imgUid, nextWrap = wr)
+                                        },
+                                        onContinuousPlacementChange = { placement ->
+                                            notifyUserActivity()
+                                            updateImageSegmentContinuousPlacementByUid(imgUid, placement)
                                         },
                                         onMoveUp = { moveImageSegmentByUid(imgUid, -1) },
                                         onMoveDown = { moveImageSegmentByUid(imgUid, 1) },
@@ -1609,7 +1637,29 @@ fun TextNoteEditor(
                             if (lineIdx in lines.indices) {
                                 val line = lines[lineIdx]
                                 if (matchRange.first >= 0 && matchRange.last < line.length) {
-                                    val formattedAlt = formatImageAltMeta(baseAlt, nextPct, wrapMode)
+                                    val existingToken = line.substring(matchRange.first, matchRange.last + 1)
+                                    val existingAltRaw = MD_INLINE_IMAGE_REGEX.matchEntire(existingToken)?.groupValues?.get(1) ?: baseAlt
+                                    val existingMeta = parseImageAltMetaFull(existingAltRaw)
+                                    val anchoredX = if (
+                                        (wrapMode == "left" || wrapMode == "right") &&
+                                        existingMeta.wrapXPct != null
+                                    ) {
+                                        val prevCenter = effectiveImageWrapLeftPct(
+                                            existingMeta.widthPercent,
+                                            wrapMode,
+                                            existingMeta.wrapXPct,
+                                        ) + existingMeta.widthPercent * 0.5f
+                                        (prevCenter - nextPct * 0.5f).coerceIn(0f, (100f - nextPct).coerceAtLeast(0f))
+                                    } else {
+                                        existingMeta.wrapXPct
+                                    }
+                                    val formattedAlt = formatImageAltMeta(
+                                        baseAlt = baseAlt,
+                                        widthPercent = nextPct,
+                                        wrapMode = wrapMode,
+                                        wrapXPct = anchoredX,
+                                        wrapYDp = existingMeta.wrapYDp,
+                                    )
                                     val replacement = "![$formattedAlt](asset://$assetId)"
                                     lines[lineIdx] = line.substring(0, matchRange.first) +
                                         replacement +
@@ -1633,6 +1683,57 @@ fun TextNoteEditor(
                             val nextText = updateMarkdownImageWrapAtLine(serializedMarkdown, lineIdx, assetId, nextWrap)
                             if (nextText != null) {
                                 replaceSegmentsFromMarkdown(nextText, embeds)
+                                hasDirtyChanges = true
+                                saveStatus = "未保存"
+                            }
+                        },
+                        onContinuousPlacementImageAtLine = { lineIdx, assetId, placement ->
+                            notifyUserActivity()
+                            var workingMd = serializedMarkdown
+                            var targetLine = lineIdx
+                            when (placement.boundaryAction) {
+                                MobileWrapBoundaryAction.MOVE_UP_SEGMENT,
+                                MobileWrapBoundaryAction.ENTER_FROM_ABOVE_TEXT,
+                                -> {
+                                    val moved = moveMarkdownImageLineTrackingSelectionKey(workingMd, targetLine, assetId, -1)
+                                    if (moved != null) {
+                                        workingMd = moved.first
+                                        if (selectedImageKey?.startsWith("prev:${assetId.trim().lowercase()}#") == true) {
+                                            selectedImageKey = moved.second
+                                        }
+                                        val newLines = workingMd.split('\n')
+                                        val found = newLines.indexOfFirst { it.contains("asset://$assetId", ignoreCase = true) }
+                                        if (found >= 0) targetLine = found
+                                    }
+                                }
+                                MobileWrapBoundaryAction.EXIT_TO_STANDALONE_BOTTOM -> {
+                                    val curLines = workingMd.split('\n')
+                                    val wrappedRange = collectConsecutiveWrappedPreviewParagraphLines(curLines, targetLine)?.first
+                                    if (wrappedRange != null) {
+                                        val mutLines = curLines.toMutableList()
+                                        val imgLn = mutLines.removeAt(targetLine)
+                                        val insertAt = wrappedRange.last.coerceIn(0, mutLines.size)
+                                        mutLines.add(insertAt, imgLn)
+                                        workingMd = mutLines.joinToString("\n")
+                                        targetLine = insertAt
+                                        if (selectedImageKey?.startsWith("prev:${assetId.trim().lowercase()}#") == true) {
+                                            selectedImageKey = computePreviewImageSelectionKeyAtLine(workingMd, targetLine, assetId)
+                                        }
+                                    }
+                                }
+                                else -> Unit
+                            }
+                            val updatedMd = updateMarkdownImageWrapAtLine(
+                                markdown = workingMd,
+                                lineIndex = targetLine,
+                                assetId = assetId,
+                                nextWrapMode = placement.wrapMode,
+                                nextWidthPercent = placement.widthPercent,
+                                nextWrapXPct = placement.wrapXPct,
+                                nextWrapYDp = placement.wrapYDp,
+                            ) ?: if (workingMd != serializedMarkdown) workingMd else null
+                            if (updatedMd != null) {
+                                replaceSegmentsFromMarkdown(updatedMd, embeds)
                                 hasDirtyChanges = true
                                 saveStatus = "未保存"
                             }
