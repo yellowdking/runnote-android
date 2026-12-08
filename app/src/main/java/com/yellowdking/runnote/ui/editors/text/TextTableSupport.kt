@@ -97,6 +97,8 @@ internal sealed interface EditableNoteSegment {
         val alt: String = "图片",
         val widthPercent: Int = 100,
         val wrapMode: String = "none",
+        val wrapXPct: Float? = null,
+        val wrapYDp: Int? = null,
     ) : EditableNoteSegment
     data class Voice(
         override val uid: Long,
@@ -150,6 +152,8 @@ internal fun buildEditableSegments(
                 block.alt,
                 block.widthPercent,
                 block.wrapMode,
+                block.wrapXPct,
+                block.wrapYDp,
             )
             is NoteBodyBlock.Voice -> EditableNoteSegment.Voice(
                 allocateSegmentUid(),
@@ -170,7 +174,14 @@ internal fun buildEditableSegments(
 internal fun segmentsToBlocks(segments: List<EditableNoteSegment>): List<NoteBodyBlock> = segments.map {
     when (it) {
         is EditableNoteSegment.Text -> NoteBodyBlock.Text(it.field.text)
-        is EditableNoteSegment.Image -> NoteBodyBlock.Image(it.assetId, it.alt, it.widthPercent, it.wrapMode)
+        is EditableNoteSegment.Image -> NoteBodyBlock.Image(
+            it.assetId,
+            it.alt,
+            it.widthPercent,
+            it.wrapMode,
+            it.wrapXPct,
+            it.wrapYDp,
+        )
         is EditableNoteSegment.Voice -> NoteBodyBlock.Voice(it.voiceId)
         is EditableNoteSegment.Doc -> NoteBodyBlock.Doc(it.docId)
         is EditableNoteSegment.Video -> NoteBodyBlock.Video(it.videoId)
