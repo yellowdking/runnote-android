@@ -5,7 +5,6 @@ import com.yellowdking.runnote.core.offline.AudioPcmDecoder
 import com.yellowdking.runnote.core.offline.OcrLayoutEngine
 import com.yellowdking.runnote.core.offline.OcrTextBox
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
-import com.yellowdking.runnote.core.offline.OfflineTtsPlayer
 import com.yellowdking.runnote.core.offline.OfflineVoicePlusEngine
 import com.yellowdking.runnote.core.offline.SpeakerTurn
 import com.yellowdking.runnote.core.registry.NoteBlockRegistry
@@ -192,36 +191,6 @@ class V430SixModulesTest {
         val (mixedProse, inlineFormulas) = OcrLayoutEngine.formatLineWithMath("圆的标准方程为 x² + y² = r²，满足对称性。")
         assertEquals("圆的标准方程为 \$x^{2} + y^{2} = r^{2}$，满足对称性。", mixedProse)
         assertEquals(1, inlineFormulas.size)
-    }
-
-    // =========================================================================
-    // Module 3: Local Neural TTS Markdown Sanitizer & Sentence Splitter
-    // =========================================================================
-
-    @Test
-    fun offlineTtsMarkdownCleanerAndSentenceChunking() {
-        assertEquals(listOf(1.0f, 1.25f, 1.5f), OfflineTtsPlayer.SPEEDS)
-        val md = """
-            # 周会纪要
-            关联 [[note-123|产品路线图]]，重点推进以下事项：
-            - [x] 完成表格重建
-            ![图片](asset://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef)
-            ![视频](video://vid-demo01)
-            ```kotlin
-            val hiddenCode = 42
-            ```
-        """.trimIndent()
-        val speech = OfflineTtsPlayer.stripMarkdownForSpeech(md)
-        assertTrue(speech.contains("周会纪要"))
-        assertTrue(speech.contains("产品路线图"))
-        assertTrue(speech.contains("完成表格重建"))
-        assertFalse(speech.contains("note-123"))
-        assertFalse(speech.contains("asset://"))
-        assertFalse(speech.contains("video://"))
-        assertFalse(speech.contains("hiddenCode"))
-
-        val sentences = OfflineTtsPlayer.splitReadableSentences(md)
-        assertTrue(sentences.isNotEmpty())
     }
 
     // =========================================================================

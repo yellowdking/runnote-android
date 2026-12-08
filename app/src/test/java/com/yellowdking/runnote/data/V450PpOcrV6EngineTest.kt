@@ -404,11 +404,11 @@ class V450PpOcrV6EngineTest {
     @Test
     fun v450VersionCode37GitignoreAndCiWorkflowOfflineOcrProvisioningInvariants() {
         val root = resolveProjectRoot()
-        assertEquals("4.9.2", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.3", File(root, "VERSION").readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 43"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.2""""))
+        assertTrue(gradleSrc.contains("versionCode = 44"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.3""""))
 
         val gitignoreSrc = File(root, ".gitignore").readText(Charsets.UTF_8)
         for (pattern in listOf(
@@ -416,16 +416,15 @@ class V450PpOcrV6EngineTest {
             "app/src/main/assets/offline_mt/**",
             "app/src/main/assets/offline_diarization/**",
             "app/src/main/assets/offline_denoiser/**",
-            "app/src/main/assets/offline_tts/**",
         )) {
             assertTrue(".gitignore must ignore $pattern", gitignoreSrc.contains(pattern))
         }
 
         val workflowSrc = File(root, ".github/workflows/android.yml").readText(Charsets.UTF_8)
         assertTrue(workflowSrc.contains("app/src/main/assets/offline_ocr"))
-        assertTrue(workflowSrc.contains("key: android-offline-ai-v203-v4"))
+        assertTrue(workflowSrc.contains("key: android-offline-ai-v203-notts-v5"))
         assertTrue(workflowSrc.contains("restore-keys:"))
-        assertTrue(workflowSrc.contains("android-offline-ai-v203-"))
+        assertTrue(workflowSrc.contains("android-offline-ai-v203-notts-"))
         for (onnxName in listOf(
             "PP-OCRv6_det_small.onnx",
             "PP-OCRv6_rec_small.onnx",
