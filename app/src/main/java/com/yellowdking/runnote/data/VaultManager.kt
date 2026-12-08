@@ -137,7 +137,7 @@ class VaultManager internal constructor(
             block(key)
         } finally {
             VaultCrypto.zeroBytes(key)
-        }()
+        }
     }
 
     private fun ensureDirs() {
