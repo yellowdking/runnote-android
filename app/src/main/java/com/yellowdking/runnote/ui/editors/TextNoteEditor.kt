@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -136,6 +137,7 @@ fun TextNoteEditor(
     val host = LocalEditorChromeHost.current
     val notifyUserActivity = LocalNotifyUserActivity.current
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val bgScope = backgroundScope ?: scope
@@ -179,6 +181,8 @@ fun TextNoteEditor(
     var currentMetaNote by remember(note.id) { mutableStateOf(note) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasDirtyChanges by remember(note.id) { mutableStateOf(false) }
+    var selectedImageKey by remember(note.id) { mutableStateOf<String?>(null) }
+    val latestSelectedImageKey by rememberUpdatedState(selectedImageKey)
 
     val currentBodyBlocks = remember(editSegments) { segmentsToBlocks(editSegments) }
     val serializedMarkdown = remember(currentBodyBlocks) { serializeNoteBodyBlocks(currentBodyBlocks) }
@@ -217,6 +221,9 @@ fun TextNoteEditor(
             videoAttachments = nextVideoAttachments,
         )
         editSegments = rebuilt
+        if (selectedImageKey?.startsWith("seg:") == true) {
+            selectedImageKey = null
+        }
         val focusTarget = if (targetBlockIndex in rebuilt.indices && rebuilt[targetBlockIndex] is EditableNoteSegment.Text) {
             rebuilt[targetBlockIndex].uid
         } else {
@@ -454,6 +461,9 @@ fun TextNoteEditor(
         val currentSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Text ?: return
         focusedSegUid = currentSeg.uid
         if (nextField.text == currentSeg.field.text) {
+            if (nextField.selection != currentSeg.field.selection && nextField.composition == currentSeg.field.composition) {
+                selectedImageKey = null
+            }
             if (nextField.selection != currentSeg.field.selection || nextField.composition != currentSeg.field.composition) {
                 editSegments = editSegments.toMutableList().also {
                     it[segIndex] = currentSeg.copy(field = nextField)
@@ -462,6 +472,7 @@ fun TextNoteEditor(
             return
         }
 
+        selectedImageKey = null
         val prevMd = serializedMarkdown
         val prevSel = currentSeg.field.selection
         val updatedList = editSegments.toMutableList()
@@ -619,6 +630,7 @@ fun TextNoteEditor(
     }
 
     fun insertImageSegmentAtCursor(item: TextEmbedItem) {
+        selectedImageKey = null
         val idx = activeTextIndex()
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), idx)
         val nextEmbeds = if (embeds.any { it.assetId.equals(item.assetId, ignoreCase = true) }) embeds else embeds + item
@@ -657,6 +669,9 @@ fun TextNoteEditor(
     }
 
     fun removeImageSegmentByUid(segUid: Long) {
+        if (selectedImageKey == "seg:$segUid") {
+            selectedImageKey = null
+        }
         val segIndex = editSegments.indexOfFirst { it.uid == segUid }
         val imgSeg = editSegments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return
         pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
@@ -1112,6 +1127,7 @@ fun TextNoteEditor(
                 ocrBusy = ocrBusyId != null,
                 visibleCharCount = visibleCharCount,
                 onUndo = {
+                    selectedImageKey = null
                     flushPendingUndoCheckpoint()
                     if (undoStack.isNotEmpty()) {
                         redoStack.add(
@@ -1140,6 +1156,7 @@ fun TextNoteEditor(
                     }
                 },
                 onRedo = {
+                    selectedImageKey = null
                     flushPendingUndoCheckpoint()
                     if (redoStack.isNotEmpty()) {
                         undoStack.add(
@@ -1220,6 +1237,7 @@ fun TextNoteEditor(
                     value = title,
                     onValueChange = { next ->
                         if (next != title) {
+                            selectedImageKey = null
                             notifyUserActivity()
                             recordTypingUndo(
                                 prevTitle = title,
@@ -1247,13 +1265,17 @@ fun TextNoteEditor(
                         }
                         inner()
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { if (it.isFocused) selectedImageKey = null },
                 )
                 PillToggleGroup(
                     options = listOf("edit" to "编辑", "preview" to "预览"),
                     selectedKey = editorMode,
                     onSelect = { nextMode ->
                         if (nextMode != editorMode) {
+                            selectedImageKey = null
+                            focusManager.clearFocus()
                             if (editorMode == "edit") {
                                 autoRecordClipId = null
                                 host.flushRegistry.finalizeActiveRecordings()
@@ -1279,6 +1301,10 @@ fun TextNoteEditor(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .clearImageSelectionOnBlankTap(
+                        enabled = { latestSelectedImageKey != null },
+                        onClearSelection = { selectedImageKey = null },
+                    )
                     .onGloballyPositioned { viewportCoords ->
                         val topY = viewportCoords.positionInRoot().y
                         scrollBridge.viewportTopInRootPx = topY
@@ -1358,12 +1384,14 @@ fun TextNoteEditor(
                                             .onFocusChanged { fs ->
                                                 if (fs.isFocused) {
                                                     focusedSegUid = seg.uid
+                                                    selectedImageKey = null
                                                 }
                                             },
                                     )
                                 }
                                 is EditableNoteSegment.Image -> {
                                     val imgUid = seg.uid
+                                    val imgSelectionKey = "seg:$imgUid"
                                     val txtIdx = curIdx + 1
                                     val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
                                         ?: TextEmbedItem(seg.assetId, "image/png", "image")
@@ -1380,6 +1408,12 @@ fun TextNoteEditor(
                                         wrappedTextSeg = nextWrappedText,
                                         vault = vault,
                                         ocrBusy = ocrBusyId == seg.assetId,
+                                        isSelected = selectedImageKey == imgSelectionKey,
+                                        onSelect = {
+                                            notifyUserActivity()
+                                            focusManager.clearFocus()
+                                            selectedImageKey = imgSelectionKey
+                                        },
                                         canMoveUp = canUp,
                                         canMoveDown = canDown,
                                         onPreview = { previewImageItem = item },
@@ -1408,7 +1442,10 @@ fun TextNoteEditor(
                                             null
                                         },
                                         onTextFocused = if (nextWrappedText != null) {
-                                            { focusedSegUid = nextWrappedText.uid }
+                                            {
+                                                focusedSegUid = nextWrappedText.uid
+                                                selectedImageKey = null
+                                            }
                                         } else {
                                             null
                                         },
@@ -1512,8 +1549,17 @@ fun TextNoteEditor(
                         videoAttachments = videoAttachments,
                         voiceConfig = voiceConfig,
                         ocrBusyAssetId = ocrBusyId,
+                        selectedImageKey = selectedImageKey,
+                        onSelectImageKey = { nextKey ->
+                            if (nextKey != null) {
+                                notifyUserActivity()
+                                focusManager.clearFocus()
+                            }
+                            selectedImageKey = nextKey
+                        },
                         onPreviewAssetItem = { previewImageItem = it },
                         onToggleTodoLine = { lineIdx ->
+                            selectedImageKey = null
                             val lines = serializedMarkdown.split('\n').toMutableList()
                             if (lineIdx in lines.indices) {
                                 val line = lines[lineIdx]
@@ -1604,8 +1650,12 @@ fun TextNoteEditor(
                         },
                         onMoveImageAtLine = { lineIdx, assetId, direction ->
                             notifyUserActivity()
-                            val nextText = moveMarkdownImageLine(serializedMarkdown, lineIdx, assetId, direction)
-                            if (nextText != null) {
+                            val moved = moveMarkdownImageLineTrackingSelectionKey(serializedMarkdown, lineIdx, assetId, direction)
+                            if (moved != null) {
+                                val (nextText, nextPreviewKey) = moved
+                                if (selectedImageKey?.startsWith("prev:${assetId.trim().lowercase()}#") == true) {
+                                    selectedImageKey = nextPreviewKey
+                                }
                                 replaceSegmentsFromMarkdown(nextText, embeds)
                                 hasDirtyChanges = true
                                 saveStatus = "未保存"
@@ -1797,6 +1847,7 @@ fun TextNoteEditor(
         onReplaceNoteAsset = onReplaceNoteAsset,
         onInsertImageItem = { insertImageSegmentAtCursor(it) },
         onAssetReplacedInNote = { replaced, nextMd, nextEmbeds, nextDiagrams ->
+            selectedImageKey = null
             pushUndo(title, serializedMarkdown, embeds)
             currentMetaNote = replaced.note
             embeds = nextEmbeds
