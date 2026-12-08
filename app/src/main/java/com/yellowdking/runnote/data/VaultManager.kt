@@ -2,7 +2,6 @@ package com.yellowdking.runnote.data
 
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
-import com.yellowdking.runnote.core.offline.OfflineTtsPlayer
 import com.yellowdking.runnote.core.registry.NoteBlockRegistry
 import com.yellowdking.runnote.core.search.DocTextCacheEnvelope
 import com.yellowdking.runnote.core.search.FtsSearchEngine
@@ -138,7 +137,7 @@ class VaultManager internal constructor(
             block(key)
         } finally {
             VaultCrypto.zeroBytes(key)
-        }
+        }()
     }
 
     private fun ensureDirs() {
@@ -658,7 +657,6 @@ class VaultManager internal constructor(
         docTextCache.clear()
         visualTagsCache.clear()
         ftsEngine.closeAndClear()
-        runCatching { OfflineTtsPlayer.stopAndUnloadAsync() }
         val st = status()
         notifyVaultMutated()
         st
@@ -679,7 +677,6 @@ class VaultManager internal constructor(
         docTextCache.clear()
         visualTagsCache.clear()
         ftsEngine.closeAndClear()
-        runCatching { OfflineTtsPlayer.stopAndUnloadAsync() }
         Unit
     }
 
