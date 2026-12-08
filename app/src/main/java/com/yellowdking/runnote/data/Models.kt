@@ -851,6 +851,28 @@ fun resolveImageDragWrapMode(relXFraction: Float): String {
     }
 }
 
+fun resolveImageDragWrapModeWithHysteresis(relativeX: Float, currentWrap: String): String {
+    val normCurrent = if (currentWrap == "left" || currentWrap == "right") currentWrap else "none"
+    if (!relativeX.isFinite()) return normCurrent
+    return when (normCurrent) {
+        "left" -> when {
+            relativeX <= 0.38f -> "left"
+            relativeX > 0.68f -> "right"
+            else -> "none"
+        }
+        "right" -> when {
+            relativeX >= 0.62f -> "right"
+            relativeX < 0.32f -> "left"
+            else -> "none"
+        }
+        else -> when {
+            relativeX < 0.32f -> "left"
+            relativeX > 0.68f -> "right"
+            else -> "none"
+        }
+    }
+}
+
 fun formatImageAltMeta(baseAlt: String, widthPercent: Int = 100, wrapMode: String = "none"): String {
     val cleanBase = baseAlt.substringBefore('|').replace("]", "").trim().ifBlank { "图片" }
     val w = widthPercent.coerceIn(20, 100)
