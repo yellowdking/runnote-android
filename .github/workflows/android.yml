@@ -50,22 +50,21 @@ jobs:
             app/src/main/assets/offline_ocr
             app/src/main/assets/offline_diarization
             app/src/main/assets/offline_denoiser
-            app/src/main/assets/offline_tts
             app/src/main/assets/offline_mt
-          key: android-offline-ai-v203-v4
+          key: android-offline-ai-v203-notts-v5
           restore-keys: |
-            android-offline-ai-v203-
+            android-offline-ai-v203-notts-
 
       - name: Fetch Bundled Offline ASR Engine & Models
         run: |
           set -euo pipefail
+          rm -rf app/src/main/assets/offline_tts app/src/main/assets/models/tts
           mkdir -p \
             app/libs \
             app/src/main/assets/offline_asr \
             app/src/main/assets/offline_ocr \
             app/src/main/assets/offline_diarization \
             app/src/main/assets/offline_denoiser \
-            app/src/main/assets/offline_tts \
             app/src/main/assets/offline_mt/mul-en \
             app/src/main/assets/offline_mt/en-zh \
             app/src/main/assets/offline_mt/en-ja \
@@ -111,18 +110,6 @@ jobs:
             curl -fL --retry 3 \
               "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx" \
               -o app/src/main/assets/offline_denoiser/gtcrn_simple.onnx
-          fi
-          if [ ! -s app/src/main/assets/offline_tts/model.int8.onnx ] || [ ! -s app/src/main/assets/offline_tts/voices.bin ]; then
-            TMP_TTS_DIR="$(mktemp -d)"
-            curl -fL --retry 3 \
-              "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2" \
-              -o "$TMP_TTS_DIR/kokoro.tar.bz2"
-            tar -xjf "$TMP_TTS_DIR/kokoro.tar.bz2" -C "$TMP_TTS_DIR"
-            for fname in model.int8.onnx voices.bin tokens.txt lexicon-us-en.txt lexicon-zh.txt phone-zh.fst date-zh.fst number-zh.fst; do
-              FSRC="$(find "$TMP_TTS_DIR" -maxdepth 3 -type f -name "$fname" | head -n 1)"
-              cp "$FSRC" "app/src/main/assets/offline_tts/$fname"
-            done
-            rm -rf "$TMP_TTS_DIR"
           fi
           MUL_DIR="app/src/main/assets/offline_mt/mul-en"
           if [ ! -s "$MUL_DIR/encoder.onnx" ] || [ ! -s "$MUL_DIR/decoder.onnx" ] || [ ! -s "$MUL_DIR/source.tsv" ] || [ ! -s "$MUL_DIR/meta.json" ]; then
@@ -304,7 +291,6 @@ jobs:
             app/src/main/assets/offline_ocr/ \
             app/src/main/assets/offline_diarization/ \
             app/src/main/assets/offline_denoiser/ \
-            app/src/main/assets/offline_tts/ \
             app/src/main/assets/offline_mt/mul-en/ \
             app/src/main/assets/offline_mt/en-zh/ \
             app/src/main/assets/offline_mt/en-ja/ \

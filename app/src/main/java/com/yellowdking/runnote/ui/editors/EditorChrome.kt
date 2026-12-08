@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemGestures
@@ -30,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.rounded.Add
@@ -41,9 +39,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureAsPdf
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.RestoreFromTrash
@@ -51,7 +47,6 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -79,7 +74,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -93,7 +87,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -101,16 +94,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
-import com.yellowdking.runnote.core.offline.OfflineTtsPlayer
-import com.yellowdking.runnote.core.offline.TtsPlaybackState
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteVersion
 import com.yellowdking.runnote.data.NoteVersionSummary
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.VaultManager
-import com.yellowdking.runnote.data.extractSearchAndExcerpt
-import com.yellowdking.runnote.data.parseVoiceNoteContent
-import com.yellowdking.runnote.data.stripHtml
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.TagChip
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
@@ -120,8 +108,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -230,14 +216,6 @@ fun ProvideEditorChromeHost(
     content: @Composable () -> Unit,
 ) {
     val overlayHost = remember { FullscreenOverlayHostState() }
-    val ttsState by OfflineTtsPlayer.state.collectAsState()
-    val context = LocalContext.current
-
-    DisposableEffect(Unit) {
-        onDispose {
-            OfflineTtsPlayer.stop()
-        }
-    }
 
     CompositionLocalProvider(
         LocalEditorChromeHost provides host,
@@ -245,123 +223,10 @@ fun ProvideEditorChromeHost(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             content()
-            if (ttsState.active) {
-                FloatingTtsPlaybackBar(
-                    state = ttsState,
-                    onTogglePlayPause = { OfflineTtsPlayer.pauseOrResume(context) },
-                    onCycleSpeed = { OfflineTtsPlayer.cycleSpeed(context) },
-                    onStop = { OfflineTtsPlayer.stop() },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 56.dp),
-                )
-            }
             for (entry in overlayHost.entries) {
                 key(entry.key) {
                     entry.content()
                 }
-            }
-        }
-    }
-}
-
-private fun extractReadableTextForTts(note: Note): String {
-    val titlePart = note.title.trim().takeIf { it.isNotEmpty() && !it.startsWith("未命名") }.orEmpty()
-    val bodyPart = when (note.type) {
-        "text" -> {
-            val md = note.content["markdown"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val html = note.content["html"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            md.ifBlank { stripHtml(html) }
-        }
-        "voice" -> {
-            val vc = parseVoiceNoteContent(note.content)
-            listOf(vc.transcript.trim(), vc.summaryNote.trim())
-                .filter { it.isNotEmpty() }
-                .joinToString("\n")
-        }
-        else -> extractSearchAndExcerpt(note).first
-    }
-    return listOf(titlePart, bodyPart)
-        .filter { it.isNotBlank() }
-        .joinToString("\n")
-        .trim()
-}
-
-@Composable
-private fun FloatingTtsPlaybackBar(
-    state: TtsPlaybackState,
-    onTogglePlayPause: () -> Unit,
-    onCycleSpeed: () -> Unit,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = RunNoteTheme.colors
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.pill),
-        color = colors.bgSurface,
-        border = BorderStroke(1.dp, colors.border),
-        shadowElevation = 6.dp,
-        modifier = modifier,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                contentDescription = "朗读",
-                tint = colors.accent,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = if (state.totalChunks > 1) {
-                    "朗读 ${state.currentIndex + 1}/${state.totalChunks}"
-                } else {
-                    "朗读"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary,
-            )
-            Surface(
-                shape = RoundedCornerShape(RunNoteRadii.pill),
-                color = colors.bgInset,
-                border = BorderStroke(1.dp, colors.borderSubtle),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(RunNoteRadii.pill))
-                    .clickable(onClick = onCycleSpeed),
-            ) {
-                val speedTxt = if (state.speed == 1.0f) "1.0x" else if (state.speed == 1.25f) "1.25x" else "1.5x"
-                Text(
-                    text = speedTxt,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textPrimary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                )
-            }
-            IconButton(
-                onClick = onTogglePlayPause,
-                modifier = Modifier.size(28.dp),
-            ) {
-                Icon(
-                    imageVector = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (state.playing) "暂停" else "继续",
-                    tint = colors.accent,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            IconButton(
-                onClick = onStop,
-                modifier = Modifier.size(28.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Stop,
-                    contentDescription = "停止",
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(17.dp),
-                )
             }
         }
     }
@@ -408,30 +273,6 @@ fun EditorTopBar(
     var showPermanentDeleteConfirm by remember { mutableStateOf(false) }
     var presentingNote by remember { mutableStateOf<Note?>(null) }
     val topBarScope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val ttsState by OfflineTtsPlayer.state.collectAsState()
-
-    fun triggerReadAloud() {
-        effOnFlushPending?.invoke()
-        topBarScope.launch {
-            effAwaitPendingSave?.invoke()
-            val fresh = withContext(Dispatchers.IO) {
-                if (effVault != null) {
-                    if (runCatching { effVault.isNoteLockedEffective(note.id) }.getOrDefault(false)) {
-                        null
-                    } else {
-                        runCatching { effVault.getNote(note.id) }.getOrNull() ?: note
-                    }
-                } else {
-                    note
-                }
-            } ?: return@launch
-            val speakText = extractReadableTextForTts(fresh)
-            if (speakText.isNotBlank()) {
-                OfflineTtsPlayer.toggleSpeak(context, fresh.id, speakText)
-            }
-        }
-    }
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(
@@ -540,19 +381,6 @@ fun EditorTopBar(
                 }
             } else {
                 extraActions?.invoke(this)
-                if (extraActions == null) {
-                    IconButton(
-                        onClick = { triggerReadAloud() },
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        val isSpeakingThis = ttsState.active && ttsState.noteId == note.id
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                            contentDescription = "朗读",
-                            tint = if (isSpeakingThis) colors.accent else colors.textPrimary,
-                        )
-                    }
-                }
                 IconButton(
                     onClick = {
                         onUpdateNoteMeta(note.copy(favorite = !note.favorite))
@@ -634,30 +462,6 @@ fun EditorTopBar(
                         )
                     }
                 } else {
-                    val isSpeakingThis = ttsState.active && ttsState.noteId == note.id
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = if (isSpeakingThis) "停止朗读" else "朗读",
-                                color = if (isSpeakingThis) colors.accent else colors.textPrimary,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (isSpeakingThis) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = null,
-                                tint = if (isSpeakingThis) colors.accent else colors.textSecondary,
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            if (isSpeakingThis) {
-                                OfflineTtsPlayer.stop()
-                            } else {
-                                triggerReadAloud()
-                            }
-                        },
-                    )
                     if (effVault != null) {
                         DropdownMenuItem(
                             text = { Text("预览", color = colors.textPrimary) },
