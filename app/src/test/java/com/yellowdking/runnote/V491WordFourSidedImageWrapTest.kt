@@ -129,9 +129,9 @@ class V491WordFourSidedImageWrapTest {
         val containerW = 360f
         val textHeight = 240f
 
-        // 1. Entering wrap from standalone 100% width right in the DEAD CENTER (50% X) auto-shrinks to 45% and wraps!
+        // 1. Entering wrap from standalone 100% width right in the DEAD CENTER (50% X) auto-shrinks to 40% and wraps!
         val enterCenter = computeContinuousMobileWrapPlacement(
-            desiredLeftDp = 99f, // 99 / 360 = 27.5%, center = 27.5% + 22.5% = 50.0%
+            desiredLeftDp = 108f, // 108 / 360 = 30.0%, center = 30.0% + 20.0% = 50.0%
             desiredTopDp = 36f,
             containerWidthDp = containerW,
             currentWidthPercent = 100,
@@ -141,15 +141,15 @@ class V491WordFourSidedImageWrapTest {
             hasPrevText = true,
             hasNextText = true,
         )
-        assertEquals(45, enterCenter.widthPercent)
+        assertEquals(40, enterCenter.widthPercent)
         assertEquals("left", enterCenter.wrapMode)
-        assertEquals(27.5f, enterCenter.wrapXPct!!, 1e-3f)
+        assertEquals(30.0f, enterCenter.wrapXPct!!, 1e-3f)
         assertEquals(36, enterCenter.wrapYDp)
         assertEquals("around", enterCenter.badgeKey)
         assertEquals("四周环绕", enterCenter.badgeLabel)
         assertEquals(MobileWrapBoundaryAction.ENTER_FROM_BELOW_TEXT, enterCenter.boundaryAction)
 
-        // Preserves existing user width when already <= 65%
+        // Preserves existing user width when already <= 58%
         val preserveWidth50 = computeContinuousMobileWrapPlacement(
             desiredLeftDp = 90f,
             desiredTopDp = 20f,
@@ -166,7 +166,7 @@ class V491WordFourSidedImageWrapTest {
 
         // 2. Sweep horizontally across the entire container (left, magnet-left, mid-left, dead-center, mid-right, magnet-right, right)
         //    proving ZERO snap to "none" anywhere in [0 .. 100 - widthPct]!
-        val sweepLeftDps = listOf(0f, 7f, 45f, 99f, 144f, 191f, 198f)
+        val sweepLeftDps = listOf(0f, 5f, 45f, 99f, 144f, 193f, 198f)
         val sweepResults = sweepLeftDps.map { leftDp ->
             computeContinuousMobileWrapPlacement(
                 desiredLeftDp = leftDp,
@@ -183,7 +183,7 @@ class V491WordFourSidedImageWrapTest {
             assertEquals(88, p.wrapYDp)
             assertEquals(MobileWrapBoundaryAction.STAY, p.boundaryAction)
         }
-        // Soft 10.dp edge magnetism at left (0dp, 7dp -> 0%) and right (191dp, 198dp -> 55%)
+        // Soft 6.dp edge magnetism at left (0dp, 5dp -> 0%) and right (193dp, 198dp -> 55%)
         assertEquals(0f, sweepResults[0].wrapXPct!!, 1e-3f)
         assertEquals("左环绕", sweepResults[0].badgeLabel)
         assertEquals(0f, sweepResults[1].wrapXPct!!, 1e-3f)
@@ -405,10 +405,10 @@ class V491WordFourSidedImageWrapTest {
         assertEquals("上下包裹", imageWrapModeBadgeLabel("none"))
 
         val root = resolveProjectRoot()
-        assertEquals("4.9.1", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.2", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 42"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.1""""))
+        assertTrue(gradleSrc.contains("versionCode = 43"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.2""""))
 
         val imgSupportSrc = File(
             root,
