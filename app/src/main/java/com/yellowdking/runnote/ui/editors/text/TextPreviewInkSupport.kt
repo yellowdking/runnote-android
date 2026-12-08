@@ -322,6 +322,8 @@ internal fun TextLockedPreviewSection(
     videoAttachments: List<VideoAttachmentData> = emptyList(),
     voiceConfig: VoiceConfig = VoiceConfig(),
     ocrBusyAssetId: String? = null,
+    selectedImageKey: String? = null,
+    onSelectImageKey: ((String?) -> Unit)? = null,
     onPreviewAssetItem: (TextEmbedItem) -> Unit,
     onToggleTodoLine: (Int) -> Unit,
     onUpdateDoc: (DocAttachmentData) -> Unit,
@@ -340,6 +342,12 @@ internal fun TextLockedPreviewSection(
     var inkTool by remember { mutableStateOf("browse") }
     var inkColor by remember { mutableStateOf(TEXT_INK_PALETTE[0]) }
     val inkStrokes = remember { mutableStateListOf<TextInkStroke>() }
+
+    LaunchedEffect(inkTool) {
+        if (inkTool != "browse" && selectedImageKey != null) {
+            onSelectImageKey?.invoke(null)
+        }
+    }
 
     val inlineReferencedIds = remember(serializedMarkdown) {
         PREVIEW_INLINE_IMAGE_REGEX.findAll(serializedMarkdown).map { it.groupValues[2].lowercase() }.toSet()
@@ -427,6 +435,8 @@ internal fun TextLockedPreviewSection(
                 videoAttachments = videoAttachments,
                 voiceConfig = voiceConfig,
                 ocrBusyAssetId = ocrBusyAssetId,
+                selectedImageKey = if (inkTool == "browse") selectedImageKey else null,
+                onSelectImageKey = if (inkTool == "browse") onSelectImageKey else null,
                 onUpdateDoc = onUpdateDoc,
                 onUpdateVideo = onUpdateVideo,
                 onOpenWikiLink = onOpenWikiLink,
@@ -448,11 +458,19 @@ internal fun TextLockedPreviewSection(
                         .padding(top = 4.dp, bottom = if (hasLinkedDiagrams) 8.dp else 32.dp),
                 ) {
                     for (item in unreferencedEmbeds) {
+                        val unrefKey = "prev:${item.assetId.trim().lowercase()}#0"
                         InlineAssetImageBlock(
                             assetId = item.assetId,
                             vault = vault,
                             onClick = { onPreviewAssetItem(item) },
                             ocrBusy = ocrBusyAssetId != null && ocrBusyAssetId.equals(item.assetId, ignoreCase = true),
+                            isSelected = inkTool == "browse" && selectedImageKey == unrefKey,
+                            onSelect = if (inkTool == "browse" && onSelectImageKey != null) {
+                                { onSelectImageKey(unrefKey) }
+                            } else {
+                                null
+                            },
+                            readOnly = inkTool != "browse",
                             onDragStart = if (inkTool == "browse") (onDragImageStart ?: onResizeImageStart) else null,
                             onResizeStart = if (inkTool == "browse") onResizeImageStart else null,
                             onResizeChange = if (inkTool == "browse" && onResizeUnreferencedAsset != null) {
@@ -502,6 +520,8 @@ internal fun MarkdownPreviewView(
     videoAttachments: List<VideoAttachmentData> = emptyList(),
     voiceConfig: VoiceConfig = VoiceConfig(),
     ocrBusyAssetId: String? = null,
+    selectedImageKey: String? = null,
+    onSelectImageKey: ((String?) -> Unit)? = null,
     onUpdateDoc: ((DocAttachmentData) -> Unit)? = null,
     onUpdateVideo: ((VideoAttachmentData) -> Unit)? = null,
     onOpenWikiLink: ((String) -> Unit)? = null,
@@ -525,6 +545,21 @@ internal fun MarkdownPreviewView(
     val parentContainerBounds = LocalNoteBodyContainerBounds.current
     var measuredBounds by remember { mutableStateOf(NoteBodyContainerBounds()) }
     val effectiveBounds = if (parentContainerBounds.widthPx > 1f) parentContainerBounds else measuredBounds
+    var internalSelectedPreviewImageKey by remember { mutableStateOf<String?>(null) }
+    val effectiveSelectedKey = if (onSelectImageKey != null) selectedImageKey else internalSelectedPreviewImageKey
+    val effectiveOnSelectKey: ((String?) -> Unit)? = when {
+        readOnly -> null
+        onSelectImageKey != null -> onSelectImageKey
+        onWrapImageAtLine != null || onMoveImageAtLine != null || onResizeImageAtLine != null -> { nextKey ->
+            internalSelectedPreviewImageKey = nextKey
+        }
+        else -> null
+    }
+    val clearSelectionFallback: (() -> Unit)? = if (effectiveSelectedKey != null && effectiveOnSelectKey != null) {
+        { effectiveOnSelectKey(null) }
+    } else {
+        null
+    }
     val highlightBg = colors.amber.copy(alpha = 0.28f)
     val lines = remember(markdown) { markdown.split('\n') }
     CompositionLocalProvider(LocalNoteBodyContainerBounds provides effectiveBounds) {
@@ -651,6 +686,7 @@ internal fun MarkdownPreviewView(
                         style = MaterialTheme.typography.bodyLarge,
                         color = colors.textPrimary,
                         onOpenWikiLink = onOpenWikiLink,
+                        onFallbackClick = clearSelectionFallback,
                     )
                     idx++
                 }
@@ -721,6 +757,7 @@ internal fun MarkdownPreviewView(
                             style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
                             onOpenWikiLink = onOpenWikiLink,
+                            onFallbackClick = clearSelectionFallback,
                         )
                     } else if (textWithoutImages.startsWith("## ")) {
                         WikiLinkAnnotatedText(
@@ -728,6 +765,7 @@ internal fun MarkdownPreviewView(
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
                             onOpenWikiLink = onOpenWikiLink,
+                            onFallbackClick = clearSelectionFallback,
                         )
                     } else if (textWithoutImages.startsWith("### ")) {
                         WikiLinkAnnotatedText(
@@ -735,6 +773,7 @@ internal fun MarkdownPreviewView(
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
                             onOpenWikiLink = onOpenWikiLink,
+                            onFallbackClick = clearSelectionFallback,
                         )
                     } else if (textWithoutImages.startsWith("> ")) {
                         Surface(
@@ -755,6 +794,7 @@ internal fun MarkdownPreviewView(
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colors.textSecondary,
                                     onOpenWikiLink = onOpenWikiLink,
+                                    onFallbackClick = clearSelectionFallback,
                                 )
                             }
                         }
@@ -769,6 +809,7 @@ internal fun MarkdownPreviewView(
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = colors.textPrimary,
                                 onOpenWikiLink = onOpenWikiLink,
+                                onFallbackClick = clearSelectionFallback,
                             )
                         }
                     } else if (orderedMatch != null) {
@@ -789,6 +830,7 @@ internal fun MarkdownPreviewView(
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = colors.textPrimary,
                                 onOpenWikiLink = onOpenWikiLink,
+                                onFallbackClick = clearSelectionFallback,
                             )
                         }
                     } else {
@@ -802,6 +844,7 @@ internal fun MarkdownPreviewView(
                             style = MaterialTheme.typography.bodyLarge,
                             color = colors.textPrimary,
                             onOpenWikiLink = onOpenWikiLink,
+                            onFallbackClick = clearSelectionFallback,
                         )
                     }
                 }
@@ -820,6 +863,7 @@ internal fun MarkdownPreviewView(
                         val aidKey = onlyAid.lowercase()
                         val occurrence = assetOccurrenceCounts.getOrDefault(aidKey, 0)
                         assetOccurrenceCounts[aidKey] = occurrence + 1
+                        val previewSelectionKey = "prev:$aidKey#$occurrence"
                         val wrappedParagraphs = if (imgWrap == "left" || imgWrap == "right") {
                             collectConsecutiveWrappedPreviewParagraphLines(lines, idx)
                         } else {
@@ -845,10 +889,18 @@ internal fun MarkdownPreviewView(
                                 highlightBg = highlightBg,
                                 textColor = colors.textPrimary,
                                 ocrBusy = isBusy,
+                                isSelected = !readOnly && effectiveSelectedKey == previewSelectionKey,
+                                onSelect = if (!readOnly && effectiveOnSelectKey != null) {
+                                    { effectiveOnSelectKey(previewSelectionKey) }
+                                } else {
+                                    null
+                                },
+                                readOnly = readOnly,
                                 canMoveUp = canUp,
                                 canMoveDown = canDown,
                                 onPreviewAsset = { onPreviewAsset(onlyAid) },
                                 onOpenWikiLink = onOpenWikiLink,
+                                onFallbackTextClick = clearSelectionFallback,
                                 onDragStart = if (!readOnly) (onDragImageStart ?: onResizeImageStart) else null,
                                 onResizeStart = if (!readOnly) onResizeImageStart else null,
                                 onResizeChange = if (!readOnly && onResizeImageAtLine != null) {
@@ -892,6 +944,10 @@ internal fun MarkdownPreviewView(
                     val (baseAlt, imgW, imgWrap) = parseImageAltMeta(match.groupValues[1])
                     val assetId = match.groupValues[2]
                     if (assetId.isNotBlank()) {
+                        val aidKey = assetId.lowercase()
+                        val occurrence = assetOccurrenceCounts.getOrDefault(aidKey, 0)
+                        assetOccurrenceCounts[aidKey] = occurrence + 1
+                        val previewSelectionKey = "prev:$aidKey#$occurrence"
                         val isSideAligned = imgWrap == "left" || imgWrap == "right"
                         val effW = if (isSideAligned) imgW.coerceIn(20, 65) else imgW.coerceIn(20, 100)
                         Box(
@@ -909,6 +965,13 @@ internal fun MarkdownPreviewView(
                                 widthFraction = effW / 100f,
                                 wrapMode = if (isSideAligned) imgWrap else "none",
                                 ocrBusy = ocrBusyAssetId != null && ocrBusyAssetId.equals(assetId, ignoreCase = true),
+                                isSelected = !readOnly && effectiveSelectedKey == previewSelectionKey,
+                                onSelect = if (!readOnly && effectiveOnSelectKey != null) {
+                                    { effectiveOnSelectKey(previewSelectionKey) }
+                                } else {
+                                    null
+                                },
+                                readOnly = readOnly,
                                 onDragStart = if (!readOnly) (onDragImageStart ?: onResizeImageStart) else null,
                                 onResizeStart = if (!readOnly) onResizeImageStart else null,
                                 onResizeChange = if (!readOnly && onResizeImageAtLine != null) {
@@ -1008,10 +1071,14 @@ private fun PreviewImageWithSquareWrapBlock(
     highlightBg: Color,
     textColor: Color,
     ocrBusy: Boolean,
+    isSelected: Boolean = false,
+    onSelect: (() -> Unit)? = null,
+    readOnly: Boolean = false,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onPreviewAsset: () -> Unit,
     onOpenWikiLink: ((String) -> Unit)?,
+    onFallbackTextClick: (() -> Unit)? = null,
     onDragStart: (() -> Unit)?,
     onResizeStart: (() -> Unit)?,
     onResizeChange: ((Int) -> Unit)?,
@@ -1139,6 +1206,9 @@ private fun PreviewImageWithSquareWrapBlock(
                         fillContainerWidth = fillWidth,
                         initialWidthPercent = effW,
                         ocrBusy = ocrBusy,
+                        isSelected = isSelected,
+                        onSelect = onSelect,
+                        readOnly = readOnly,
                         canMoveUp = canMoveUp,
                         canMoveDown = canMoveDown,
                         onDragStart = onDragStart,
@@ -1165,6 +1235,7 @@ private fun PreviewImageWithSquareWrapBlock(
                             style = bodyStyle,
                             color = textColor,
                             onOpenWikiLink = onOpenWikiLink,
+                            onFallbackClick = onFallbackTextClick,
                             modifier = Modifier.weight(txtWeight),
                         )
                     }
@@ -1175,6 +1246,7 @@ private fun PreviewImageWithSquareWrapBlock(
                             style = bodyStyle,
                             color = textColor,
                             onOpenWikiLink = onOpenWikiLink,
+                            onFallbackClick = onFallbackTextClick,
                             modifier = Modifier.weight(txtWeight),
                         )
                     }
@@ -1191,6 +1263,7 @@ private fun PreviewImageWithSquareWrapBlock(
                 style = bodyStyle,
                 color = textColor,
                 onOpenWikiLink = onOpenWikiLink,
+                onFallbackClick = onFallbackTextClick,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
