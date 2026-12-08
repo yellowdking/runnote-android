@@ -68,6 +68,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,6 +78,7 @@ import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -88,6 +90,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
@@ -109,6 +112,8 @@ import androidx.core.content.FileProvider
 import com.yellowdking.runnote.data.ContinuousMobileWrapPlacement
 import com.yellowdking.runnote.data.DocAttachmentData
 import com.yellowdking.runnote.data.LinkedDiagramEmbed
+import com.yellowdking.runnote.data.MOBILE_WRAP_EDGE_MAGNET_DP
+import com.yellowdking.runnote.data.MOBILE_WRAP_EXIT_THRESHOLD_DP
 import com.yellowdking.runnote.data.MobileWrapBoundaryAction
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.OcrClient
@@ -136,6 +141,7 @@ import com.yellowdking.runnote.data.parseGifMeta
 import com.yellowdking.runnote.data.parseImageAltMeta
 import com.yellowdking.runnote.data.parseImageAltMetaFull
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
+import com.yellowdking.runnote.data.resolveContinuousWrapEntryWidthPercent
 import com.yellowdking.runnote.data.resolveImageDragWrapMode
 import com.yellowdking.runnote.data.resolveImageDragWrapModeWithHysteresis
 import com.yellowdking.runnote.data.resolveImageWrapBadgeKey
@@ -232,6 +238,63 @@ internal fun Modifier.clearImageSelectionOnBlankTap(
         }
     }
 }
+
+internal class CoordsHolder(var coords: LayoutCoordinates? = null)
+
+internal val LocalUnifiedImageStageCoords = compositionLocalOf<CoordsHolder?> { null }
+
+internal fun mapCardLocalPointerToRoot(
+    cardCoordsHolder: CoordsHolder,
+    localPointerInCard: Offset,
+): Offset {
+    val cardCoords = cardCoordsHolder.coords
+    return if (cardCoords != null && cardCoords.isAttached) {
+        cardCoords.localToRoot(localPointerInCard)
+    } else {
+        localPointerInCard
+    }
+}
+
+internal fun mapCardLocalPointerToStage(
+    stageCoordsHolder: CoordsHolder?,
+    cardCoordsHolder: CoordsHolder,
+    localPointerInCard: Offset,
+    fallbackFingerInRoot: Offset = Offset.Zero,
+): Offset {
+    val stageCoords = stageCoordsHolder?.coords
+    val cardCoords = cardCoordsHolder.coords
+    if (stageCoords != null && stageCoords.isAttached && cardCoords != null && cardCoords.isAttached) {
+        return stageCoords.localPositionOf(cardCoords, localPointerInCard)
+    }
+    if (stageCoords != null && stageCoords.isAttached) {
+        return fallbackFingerInRoot - stageCoords.positionInRoot()
+    }
+    return fallbackFingerInRoot
+}
+
+internal fun mapRootPointerToStage(
+    stageCoordsHolder: CoordsHolder?,
+    fingerInRoot: Offset,
+): Offset {
+    val stageCoords = stageCoordsHolder?.coords
+    return if (stageCoords != null && stageCoords.isAttached) {
+        fingerInRoot - stageCoords.positionInRoot()
+    } else {
+        fingerInRoot
+    }
+}
+
+/**
+ * Pure synchronous layout-coordinate pointer mapping:
+ * When the card's `.offset` moves synchronously in the layout pass to `liveCardOffsetInStage`,
+ * hit-testing delivers `localPointerInCard = trueFingerInStage - liveCardOffsetInStage`.
+ * Querying the live `LayoutCoordinates` reference box (`liveCardOffsetInStage + localPointerInCard`)
+ * recovers `trueFingerInStage` with 0.00px 1-frame phase lag on every frame!
+ */
+internal fun mapMovingCardLocalPointerSynchronouslyToStage(
+    liveCardOffsetInStagePx: Offset,
+    localPointerInCardPx: Offset,
+): Offset = liveCardOffsetInStagePx + localPointerInCardPx
 
 internal data class NoteBodyContainerBounds(
     val leftInRootPx: Float = 0f,
@@ -346,7 +409,8 @@ internal fun rememberVaultAssetState(
 
 private fun Modifier.inlineImageSingleFingerGestures(
     key1: Any,
-    getCardOriginInRoot: () -> Offset,
+    cardCoordsHolder: CoordsHolder,
+    stageCoordsHolder: CoordsHolder? = null,
     getCardWidthPx: () -> Float = { 1f },
     anchorRootYRef: FloatArray,
     dragUndoRecordedRef: BooleanArray,
@@ -356,6 +420,7 @@ private fun Modifier.inlineImageSingleFingerGestures(
     getCurrentWrapMode: () -> String,
     canWrapDrag: () -> Boolean,
     computeRelXFractionFromRootX: (fingerInRootX: Float) -> Float,
+    onContinuousDragInStage: (() -> ((fingerInStage: Offset, grabRatioX: Float, grabOffsetYPx: Float) -> String?)?) = { null },
     onContinuousDragFingerInRoot: (() -> ((fingerInRoot: Offset, grabRatioX: Float, grabOffsetYPx: Float) -> String?)?) = { null },
     onDragVisualUpdate: (active: Boolean, visualOffsetPx: Offset, badgeWrapMode: String?) -> Unit,
     onDragMutationStartOnce: () -> Unit,
@@ -379,7 +444,7 @@ private fun Modifier.inlineImageSingleFingerGestures(
         val startCardW = getCardWidthPx().coerceAtLeast(1f)
         val grabRatioX = (firstDown.position.x / startCardW).coerceIn(0.08f, 0.92f)
         val grabOffsetYPx = firstDown.position.y.coerceAtLeast(0f)
-        val startFingerRoot = getCardOriginInRoot() + firstDown.position
+        val startFingerRoot = mapCardLocalPointerToRoot(cardCoordsHolder, firstDown.position)
         onFingerRootYChanged(startFingerRoot.y)
         onFingerRootStateChanged(startFingerRoot, grabRatioX, grabOffsetYPx)
         val downAtMs = SystemClock.uptimeMillis()
@@ -450,7 +515,7 @@ private fun Modifier.inlineImageSingleFingerGestures(
                     } else if (tapCandidate && !cancelledByScrollOrMulti) {
                         val up = event.changes.firstOrNull { it.id == firstDown.id } ?: event.changes.firstOrNull()
                         if (up != null && !up.isConsumed) {
-                            val upRoot = getCardOriginInRoot() + up.position
+                            val upRoot = mapCardLocalPointerToRoot(cardCoordsHolder, up.position)
                             if ((upRoot - startFingerRoot).getDistance() < longPressStationarySlopPx) {
                                 up.consume()
                                 if (canTap()) {
@@ -480,11 +545,25 @@ private fun Modifier.inlineImageSingleFingerGestures(
                 }
 
                 val primary = pressed.firstOrNull { it.id == firstDown.id } ?: pressed[0]
-                val fingerInRoot = getCardOriginInRoot() + primary.position
+                val fingerInRoot = mapCardLocalPointerToRoot(cardCoordsHolder, primary.position)
                 onFingerRootYChanged(fingerInRoot.y)
                 onFingerRootStateChanged(fingerInRoot, grabRatioX, grabOffsetYPx)
 
                 if (drag2DActive) {
+                    val stageHandler = onContinuousDragInStage()
+                    if (stageHandler != null) {
+                        recordDragUndoOnce()
+                        val fingerInStage = mapCardLocalPointerToStage(
+                            stageCoordsHolder = stageCoordsHolder,
+                            cardCoordsHolder = cardCoordsHolder,
+                            localPointerInCard = primary.position,
+                            fallbackFingerInRoot = fingerInRoot,
+                        )
+                        val badgeKey = stageHandler(fingerInStage, grabRatioX, grabOffsetYPx)
+                        onDragVisualUpdate(true, Offset.Zero, badgeKey)
+                        primary.consume()
+                        continue
+                    }
                     val continuousHandler = onContinuousDragFingerInRoot()
                     if (continuousHandler != null) {
                         recordDragUndoOnce()
@@ -562,6 +641,20 @@ private fun Modifier.inlineImageSingleFingerGestures(
                     tapCandidate = false
                     anchorRootX = fingerInRoot.x
                     anchorRootYRef[0] = fingerInRoot.y
+                    val stageHandler = onContinuousDragInStage()
+                    if (stageHandler != null) {
+                        recordDragUndoOnce()
+                        val fingerInStage = mapCardLocalPointerToStage(
+                            stageCoordsHolder = stageCoordsHolder,
+                            cardCoordsHolder = cardCoordsHolder,
+                            localPointerInCard = primary.position,
+                            fallbackFingerInRoot = fingerInRoot,
+                        )
+                        val badgeKey = stageHandler(fingerInStage, grabRatioX, grabOffsetYPx)
+                        onDragVisualUpdate(true, Offset.Zero, badgeKey)
+                        primary.consume()
+                        continue
+                    }
                     val continuousHandler = onContinuousDragFingerInRoot()
                     if (continuousHandler != null) {
                         recordDragUndoOnce()
@@ -661,6 +754,7 @@ internal fun InlineAssetImageBlock(
     assetId: String,
     vault: VaultManager,
     onClick: () -> Unit,
+    instanceKey: Any = assetId,
     widthFraction: Float = 1f,
     wrapMode: String = "none",
     wrapXPct: Float? = null,
@@ -673,10 +767,12 @@ internal fun InlineAssetImageBlock(
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,
     onDragStart: (() -> Unit)? = null,
+    onDragCommit: (() -> Unit)? = null,
     onResizeStart: (() -> Unit)? = null,
     onLivePctChange: ((Float, Boolean) -> Unit)? = null,
     onResizeChange: ((Int) -> Unit)? = null,
     onWrapChange: ((String) -> Unit)? = null,
+    onContinuousDragInStage: ((fingerInStage: Offset, grabRatioX: Float, grabOffsetYPx: Float) -> String?)? = null,
     onContinuousDragFingerInRoot: ((fingerInRoot: Offset, grabRatioX: Float, grabOffsetYPx: Float) -> String?)? = null,
     onMoveUp: (() -> Unit)? = null,
     onMoveDown: (() -> Unit)? = null,
@@ -690,6 +786,8 @@ internal fun InlineAssetImageBlock(
     val liftedShadowPx = with(density) { 10.dp.toPx() }
     val containerBounds = LocalNoteBodyContainerBounds.current
     val scrollBridge = LocalNoteEditorScrollBridge.current
+    val stageCoordsHolder = LocalUnifiedImageStageCoords.current
+    val cardCoordsHolder = remember(instanceKey) { CoordsHolder() }
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
     val policy = resolveImageTapAndDragPolicy(
@@ -703,31 +801,31 @@ internal fun InlineAssetImageBlock(
         (widthFraction * 100f).coerceIn(20f, maxPct)
     }
 
-    var pinchingResize by remember(assetId) { mutableStateOf(false) }
-    var isDragging2D by remember(assetId) { mutableStateOf(false) }
-    var dragVisualOffset by remember(assetId) { mutableStateOf(Offset.Zero) }
-    var dragWrapPreview by remember(assetId) { mutableStateOf<String?>(null) }
-    var livePctFloat by remember(assetId) { mutableFloatStateOf(targetPctFloat) }
-    var lastGestureEndUptimeMs by remember(assetId) { mutableLongStateOf(0L) }
-    var cardOriginInRoot by remember(assetId) { mutableStateOf(Offset.Zero) }
-    var cardWidthPx by remember(assetId) { mutableFloatStateOf(0f) }
-    var dragFingerRootY by remember(assetId) { mutableFloatStateOf(0f) }
-    var dragFingerRoot by remember(assetId) { mutableStateOf(Offset.Zero) }
-    var activeGrabRatioX by remember(assetId) { mutableFloatStateOf(0.5f) }
-    var activeGrabOffsetYPx by remember(assetId) { mutableFloatStateOf(0f) }
-    val anchorRootYRef = remember(assetId) { floatArrayOf(0f) }
-    val dragUndoRecordedRef = remember(assetId) { booleanArrayOf(false) }
+    var pinchingResize by remember(instanceKey) { mutableStateOf(false) }
+    var isDragging2D by remember(instanceKey) { mutableStateOf(false) }
+    var dragVisualOffset by remember(instanceKey) { mutableStateOf(Offset.Zero) }
+    var dragWrapPreview by remember(instanceKey) { mutableStateOf<String?>(null) }
+    var livePctFloat by remember(instanceKey) { mutableFloatStateOf(targetPctFloat) }
+    var lastGestureEndUptimeMs by remember(instanceKey) { mutableLongStateOf(0L) }
+    var cardWidthPx by remember(instanceKey) { mutableFloatStateOf(0f) }
+    var dragFingerRootY by remember(instanceKey) { mutableFloatStateOf(0f) }
+    var dragFingerRoot by remember(instanceKey) { mutableStateOf(Offset.Zero) }
+    var activeGrabRatioX by remember(instanceKey) { mutableFloatStateOf(0.5f) }
+    var activeGrabOffsetYPx by remember(instanceKey) { mutableFloatStateOf(0f) }
+    val anchorRootYRef = remember(instanceKey) { floatArrayOf(0f) }
+    val dragUndoRecordedRef = remember(instanceKey) { booleanArrayOf(false) }
 
-    val latestCardOriginInRoot by rememberUpdatedState(cardOriginInRoot)
     val latestCardWidthPx by rememberUpdatedState(cardWidthPx)
     val latestPolicy by rememberUpdatedState(policy)
     val latestOnSelect by rememberUpdatedState(onSelect)
     val latestOnClick by rememberUpdatedState(onClick)
     val latestOnDragStart by rememberUpdatedState(onDragStart ?: onResizeStart)
+    val latestOnDragCommit by rememberUpdatedState(onDragCommit)
     val latestOnResize by rememberUpdatedState(onResizeChange)
     val latestOnResizeStart by rememberUpdatedState(onResizeStart)
     val latestOnLivePct by rememberUpdatedState(onLivePctChange)
     val latestOnWrapChange by rememberUpdatedState(onWrapChange)
+    val latestOnContinuousDragInStage by rememberUpdatedState(onContinuousDragInStage)
     val latestOnContinuousDrag by rememberUpdatedState(onContinuousDragFingerInRoot)
     val latestCanMoveUp by rememberUpdatedState(canMoveUp)
     val latestCanMoveDown by rememberUpdatedState(canMoveDown)
@@ -770,8 +868,17 @@ internal fun InlineAssetImageBlock(
             if (abs(velocityPx) > 0.5f) {
                 val consumed = scrollBridge.scrollState.scrollBy(velocityPx)
                 if (abs(consumed) > 0.5f) {
+                    val stageHandler = latestOnContinuousDragInStage
                     val contHandler = latestOnContinuousDrag
-                    if (contHandler != null) {
+                    if (stageHandler != null) {
+                        withFrameMillis { }
+                        if (!dragUndoRecordedRef[0]) {
+                            dragUndoRecordedRef[0] = true
+                            latestOnDragStart?.invoke()
+                        }
+                        val stagePt = mapRootPointerToStage(stageCoordsHolder, dragFingerRoot)
+                        dragWrapPreview = stageHandler(stagePt, activeGrabRatioX, activeGrabOffsetYPx)
+                    } else if (contHandler != null) {
                         if (!dragUndoRecordedRef[0]) {
                             dragUndoRecordedRef[0] = true
                             latestOnDragStart?.invoke()
@@ -822,12 +929,13 @@ internal fun InlineAssetImageBlock(
                 .fillMaxWidth(effFraction)
                 .heightIn(min = 56.dp)
                 .onGloballyPositioned { coords ->
-                    cardOriginInRoot = coords.positionInRoot()
+                    cardCoordsHolder.coords = coords
                     cardWidthPx = coords.size.width.toFloat()
                 }
                 .inlineImageSingleFingerGestures(
-                    key1 = assetId,
-                    getCardOriginInRoot = { latestCardOriginInRoot },
+                    key1 = instanceKey,
+                    cardCoordsHolder = cardCoordsHolder,
+                    stageCoordsHolder = stageCoordsHolder,
                     getCardWidthPx = { latestCardWidthPx },
                     anchorRootYRef = anchorRootYRef,
                     dragUndoRecordedRef = dragUndoRecordedRef,
@@ -852,10 +960,19 @@ internal fun InlineAssetImageBlock(
                     enable2DDrag = {
                         latestPolicy.allow2DDrag &&
                             !pinchingResize &&
-                            (latestOnContinuousDrag != null || latestOnWrapChange != null || latestOnMoveUp != null || latestOnMoveDown != null)
+                            (
+                                latestOnContinuousDragInStage != null ||
+                                    latestOnContinuousDrag != null ||
+                                    latestOnWrapChange != null ||
+                                    latestOnMoveUp != null ||
+                                    latestOnMoveDown != null
+                                )
                     },
                     getCurrentWrapMode = { latestWrapMode },
-                    canWrapDrag = { (latestOnWrapChange != null || latestOnContinuousDrag != null) && !pinchingResize },
+                    canWrapDrag = {
+                        (latestOnWrapChange != null || latestOnContinuousDrag != null || latestOnContinuousDragInStage != null) &&
+                            !pinchingResize
+                    },
                     computeRelXFractionFromRootX = { fingerRootX ->
                         computeRelativeContainerXFraction(
                             fingerInRootX = fingerRootX,
@@ -864,6 +981,7 @@ internal fun InlineAssetImageBlock(
                             fallbackWidthPx = max(cardWidthPx, screenWidthPx),
                         )
                     },
+                    onContinuousDragInStage = { latestOnContinuousDragInStage },
                     onContinuousDragFingerInRoot = { latestOnContinuousDrag },
                     onDragVisualUpdate = { active, visOffset, badgeMode ->
                         isDragging2D = active
@@ -900,6 +1018,7 @@ internal fun InlineAssetImageBlock(
                         dragVisualOffset = Offset.Zero
                         dragWrapPreview = null
                         lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                        latestOnDragCommit?.invoke()
                     },
                     enableLongPressOcr = { latestOnLongPressOcr != null && !pinchingResize },
                     onLongPressOcr = {
@@ -912,7 +1031,7 @@ internal fun InlineAssetImageBlock(
                 )
                 .twoFingerLinearPinchResize(
                     enabled = onResizeChange != null,
-                    key1 = assetId,
+                    key1 = instanceKey,
                     getWrapMode = { latestWrapMode },
                     getCurrentPctFloat = { latestLivePct },
                     onPinchStart = {
@@ -1017,6 +1136,7 @@ internal fun EditorInlineImageCard(
     assetId: String,
     vault: VaultManager,
     ocrBusy: Boolean,
+    instanceKey: Any = assetId,
     widthPercent: Int = 100,
     wrapMode: String = "none",
     wrapXPct: Float? = null,
@@ -1032,10 +1152,12 @@ internal fun EditorInlineImageCard(
     onRectify: () -> Unit = {},
     onRemove: () -> Unit,
     onDragStart: (() -> Unit)? = null,
+    onDragCommit: (() -> Unit)? = null,
     onResizeStart: (() -> Unit)? = null,
     onLivePctChange: ((Float, Boolean) -> Unit)? = null,
     onResizeChange: ((Int) -> Unit)? = null,
     onWrapChange: ((String) -> Unit)? = null,
+    onContinuousDragInStage: ((fingerInStage: Offset, grabRatioX: Float, grabOffsetYPx: Float) -> String?)? = null,
     onContinuousDragFingerInRoot: ((fingerInRoot: Offset, grabRatioX: Float, grabOffsetYPx: Float) -> String?)? = null,
     onMoveUp: (() -> Unit)? = null,
     onMoveDown: (() -> Unit)? = null,
@@ -1048,6 +1170,8 @@ internal fun EditorInlineImageCard(
     val liftedShadowPx = with(density) { 10.dp.toPx() }
     val containerBounds = LocalNoteBodyContainerBounds.current
     val scrollBridge = LocalNoteEditorScrollBridge.current
+    val stageCoordsHolder = LocalUnifiedImageStageCoords.current
+    val cardCoordsHolder = remember(instanceKey) { CoordsHolder() }
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
     val policy = resolveImageTapAndDragPolicy(
@@ -1057,23 +1181,21 @@ internal fun EditorInlineImageCard(
     val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
     val clampedTarget = widthPercent.toFloat().coerceIn(20f, maxPct)
 
-    var pinchingResize by remember(assetId) { mutableStateOf(false) }
-    var isDragging2D by remember(assetId) { mutableStateOf(false) }
-    var dragVisualOffset by remember(assetId) { mutableStateOf(Offset.Zero) }
-    var dragWrapPreview by remember(assetId) { mutableStateOf<String?>(null) }
-    var livePctFloat by remember(assetId) { mutableFloatStateOf(clampedTarget) }
-    var lastGestureEndUptimeMs by remember(assetId) { mutableLongStateOf(0L) }
-    var lastDispatchedPct by remember(assetId) { mutableIntStateOf(widthPercent) }
-    var cardOriginInRoot by remember(assetId) { mutableStateOf(Offset.Zero) }
-    var cardWidthPx by remember(assetId) { mutableFloatStateOf(0f) }
-    var dragFingerRootY by remember(assetId) { mutableFloatStateOf(0f) }
-    var dragFingerRoot by remember(assetId) { mutableStateOf(Offset.Zero) }
-    var activeGrabRatioX by remember(assetId) { mutableFloatStateOf(0.5f) }
-    var activeGrabOffsetYPx by remember(assetId) { mutableFloatStateOf(0f) }
-    val anchorRootYRef = remember(assetId) { floatArrayOf(0f) }
-    val dragUndoRecordedRef = remember(assetId) { booleanArrayOf(false) }
+    var pinchingResize by remember(instanceKey) { mutableStateOf(false) }
+    var isDragging2D by remember(instanceKey) { mutableStateOf(false) }
+    var dragVisualOffset by remember(instanceKey) { mutableStateOf(Offset.Zero) }
+    var dragWrapPreview by remember(instanceKey) { mutableStateOf<String?>(null) }
+    var livePctFloat by remember(instanceKey) { mutableFloatStateOf(clampedTarget) }
+    var lastGestureEndUptimeMs by remember(instanceKey) { mutableLongStateOf(0L) }
+    var lastDispatchedPct by remember(instanceKey) { mutableIntStateOf(widthPercent) }
+    var cardWidthPx by remember(instanceKey) { mutableFloatStateOf(0f) }
+    var dragFingerRootY by remember(instanceKey) { mutableFloatStateOf(0f) }
+    var dragFingerRoot by remember(instanceKey) { mutableStateOf(Offset.Zero) }
+    var activeGrabRatioX by remember(instanceKey) { mutableFloatStateOf(0.5f) }
+    var activeGrabOffsetYPx by remember(instanceKey) { mutableFloatStateOf(0f) }
+    val anchorRootYRef = remember(instanceKey) { floatArrayOf(0f) }
+    val dragUndoRecordedRef = remember(instanceKey) { booleanArrayOf(false) }
 
-    val latestCardOriginInRoot by rememberUpdatedState(cardOriginInRoot)
     val latestCardWidthPx by rememberUpdatedState(cardWidthPx)
     val latestPolicy by rememberUpdatedState(policy)
     val latestOnSelect by rememberUpdatedState(onSelect)
@@ -1085,10 +1207,12 @@ internal fun EditorInlineImageCard(
     val latestOnPreview by rememberUpdatedState(onPreview)
     val latestOnOcr by rememberUpdatedState(onOcr)
     val latestOnDragStart by rememberUpdatedState(onDragStart ?: onResizeStart)
+    val latestOnDragCommit by rememberUpdatedState(onDragCommit)
     val latestOnResize by rememberUpdatedState(onResizeChange)
     val latestOnResizeStart by rememberUpdatedState(onResizeStart)
     val latestOnLivePct by rememberUpdatedState(onLivePctChange)
     val latestOnWrapChange by rememberUpdatedState(onWrapChange)
+    val latestOnContinuousDragInStage by rememberUpdatedState(onContinuousDragInStage)
     val latestOnContinuousDrag by rememberUpdatedState(onContinuousDragFingerInRoot)
     val latestOnMoveUp by rememberUpdatedState(onMoveUp)
     val latestOnMoveDown by rememberUpdatedState(onMoveDown)
@@ -1127,8 +1251,17 @@ internal fun EditorInlineImageCard(
             if (abs(velocityPx) > 0.5f) {
                 val consumed = scrollBridge.scrollState.scrollBy(velocityPx)
                 if (abs(consumed) > 0.5f) {
+                    val stageHandler = latestOnContinuousDragInStage
                     val contHandler = latestOnContinuousDrag
-                    if (contHandler != null) {
+                    if (stageHandler != null) {
+                        withFrameMillis { }
+                        if (!dragUndoRecordedRef[0]) {
+                            dragUndoRecordedRef[0] = true
+                            latestOnDragStart?.invoke()
+                        }
+                        val stagePt = mapRootPointerToStage(stageCoordsHolder, dragFingerRoot)
+                        dragWrapPreview = stageHandler(stagePt, activeGrabRatioX, activeGrabOffsetYPx)
+                    } else if (contHandler != null) {
                         if (!dragUndoRecordedRef[0]) {
                             dragUndoRecordedRef[0] = true
                             latestOnDragStart?.invoke()
@@ -1178,12 +1311,13 @@ internal fun EditorInlineImageCard(
             modifier = Modifier
                 .fillMaxWidth(effFraction)
                 .onGloballyPositioned { coords ->
-                    cardOriginInRoot = coords.positionInRoot()
+                    cardCoordsHolder.coords = coords
                     cardWidthPx = coords.size.width.toFloat()
                 }
                 .inlineImageSingleFingerGestures(
-                    key1 = assetId,
-                    getCardOriginInRoot = { latestCardOriginInRoot },
+                    key1 = instanceKey,
+                    cardCoordsHolder = cardCoordsHolder,
+                    stageCoordsHolder = stageCoordsHolder,
                     getCardWidthPx = { latestCardWidthPx },
                     anchorRootYRef = anchorRootYRef,
                     dragUndoRecordedRef = dragUndoRecordedRef,
@@ -1208,10 +1342,19 @@ internal fun EditorInlineImageCard(
                     enable2DDrag = {
                         latestPolicy.allow2DDrag &&
                             !pinchingResize &&
-                            (latestOnContinuousDrag != null || latestOnWrapChange != null || latestOnMoveUp != null || latestOnMoveDown != null)
+                            (
+                                latestOnContinuousDragInStage != null ||
+                                    latestOnContinuousDrag != null ||
+                                    latestOnWrapChange != null ||
+                                    latestOnMoveUp != null ||
+                                    latestOnMoveDown != null
+                                )
                     },
                     getCurrentWrapMode = { latestWrapMode },
-                    canWrapDrag = { (latestOnWrapChange != null || latestOnContinuousDrag != null) && !pinchingResize },
+                    canWrapDrag = {
+                        (latestOnWrapChange != null || latestOnContinuousDrag != null || latestOnContinuousDragInStage != null) &&
+                            !pinchingResize
+                    },
                     computeRelXFractionFromRootX = { fingerRootX ->
                         computeRelativeContainerXFraction(
                             fingerInRootX = fingerRootX,
@@ -1220,6 +1363,7 @@ internal fun EditorInlineImageCard(
                             fallbackWidthPx = max(cardWidthPx, screenWidthPx),
                         )
                     },
+                    onContinuousDragInStage = { latestOnContinuousDragInStage },
                     onContinuousDragFingerInRoot = { latestOnContinuousDrag },
                     onDragVisualUpdate = { active, visOffset, badgeMode ->
                         isDragging2D = active
@@ -1256,6 +1400,7 @@ internal fun EditorInlineImageCard(
                         dragVisualOffset = Offset.Zero
                         dragWrapPreview = null
                         lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                        latestOnDragCommit?.invoke()
                     },
                     enableLongPressOcr = { !pinchingResize },
                     onLongPressOcr = {
@@ -1268,7 +1413,7 @@ internal fun EditorInlineImageCard(
                 )
                 .twoFingerLinearPinchResize(
                     enabled = onResizeChange != null,
-                    key1 = assetId,
+                    key1 = instanceKey,
                     getWrapMode = { latestWrapMode },
                     getCurrentPctFloat = { latestLivePct },
                     onPinchStart = {
@@ -1422,13 +1567,13 @@ internal fun WrappedImageAndTextSegmentRow(
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val stageCoordsHolder = remember(imgSeg.uid) { CoordsHolder() }
     val isSideWrapped = (imgSeg.wrapMode == "left" || imgSeg.wrapMode == "right") && wrappedTextSeg != null
     val maxPct = if (isSideWrapped) 65 else 100
     var livePinching by remember(imgSeg.uid) { mutableStateOf(false) }
     var livePct by remember(imgSeg.uid) { mutableFloatStateOf(imgSeg.widthPercent.coerceIn(20, maxPct).toFloat()) }
     var imgCardHeightPx by remember(imgSeg.uid) { mutableIntStateOf(0) }
     var actualTextHeightDp by remember(imgSeg.uid) { mutableFloatStateOf(0f) }
-    var hostOriginInRootPx by remember(imgSeg.uid) { mutableStateOf(Offset.Zero) }
     var lastBoundaryJumpMs by remember(imgSeg.uid) { mutableLongStateOf(0L) }
     var lastBadgeKey by remember(imgSeg.uid) {
         mutableStateOf(resolveImageWrapBadgeKey(imgSeg.wrapMode, imgSeg.widthPercent, imgSeg.wrapXPct))
@@ -1462,168 +1607,171 @@ internal fun WrappedImageAndTextSegmentRow(
     val latestHasNextText by rememberUpdatedState(hasNextNonEmptyText)
     val latestCanMoveUp by rememberUpdatedState(canMoveUp)
     val latestCanCrossDown by rememberUpdatedState(canCrossDownBeyondPairedText)
-    val latestHostOriginInRoot by rememberUpdatedState(hostOriginInRootPx)
     val latestOnContinuousPlacement by rememberUpdatedState(onContinuousPlacementChange)
 
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .onGloballyPositioned { coords ->
-                hostOriginInRootPx = coords.positionInRoot()
-            },
-    ) {
-        val containerMaxWidth = maxWidth
-        val containerWidthDp = containerMaxWidth.value.coerceAtLeast(120f)
-        val containerWidthPx = with(density) { containerMaxWidth.toPx() }.coerceAtLeast(120f)
-
-        val liveLeftPct = if (isSideWrapped) {
-            if (livePinching && imgSeg.wrapXPct != null) {
-                val baseCenter = effectiveImageWrapLeftPct(imgSeg.widthPercent, imgSeg.wrapMode, imgSeg.wrapXPct) +
-                    imgSeg.widthPercent * 0.5f
-                (baseCenter - livePct * 0.5f).coerceIn(0f, (100f - livePct).coerceAtLeast(0f))
-            } else {
-                effectiveImageWrapLeftPct(livePct.roundToInt(), imgSeg.wrapMode, imgSeg.wrapXPct)
-            }
-        } else {
-            ((100f - livePct) * 0.5f).coerceAtLeast(0f)
-        }
-        val liveYDp = if (isSideWrapped) (imgSeg.wrapYDp ?: 0).coerceIn(0, 4000) else 0
-        val cardWidthFraction = (livePct / 100f).coerceIn(0.20f, if (isSideWrapped) 0.65f else 1f)
-        val cardWidthDp = containerMaxWidth * cardWidthFraction
-        val xOffsetDp = (containerMaxWidth * (liveLeftPct / 100f))
-            .coerceIn(0.dp, (containerMaxWidth - cardWidthDp).coerceAtLeast(0.dp))
-        val yOffsetDp = liveYDp.dp
-        val minContainerHeightDp = maxOf(minImgSlotHeightDp, yOffsetDp + minImgSlotHeightDp)
-
-        val exclusionBox = if (pairedText != null) {
-            val imgWidthPx = containerWidthPx * cardWidthFraction
-            val imgLeftPx = (containerWidthPx * (liveLeftPct / 100f))
-                .coerceIn(0f, (containerWidthPx - imgWidthPx).coerceAtLeast(0f))
-            val imgTopPx = with(density) { yOffsetDp.toPx() }
-            val imgHeightPx = max(imgCardHeightPx.toFloat(), with(density) { 56.dp.toPx() })
-            computeFourSidedExclusionBox(
-                containerWidthPx = containerWidthPx,
-                imgLeftPx = imgLeftPx,
-                imgTopPx = imgTopPx,
-                imgWidthPx = imgWidthPx,
-                imgHeightPx = imgHeightPx,
-                gapXPx = with(density) { FOUR_SIDED_WRAP_GAP_X_DP.dp.toPx() },
-                gapYPx = with(density) { FOUR_SIDED_WRAP_GAP_Y_DP.dp.toPx() },
-                minSideColPx = with(density) { FOUR_SIDED_MIN_SIDE_COL_DP.dp.toPx() },
-            )
-        } else {
-            null
-        }
-
-        val continuousDragCallback: ((Offset, Float, Float) -> String?)? = if (onContinuousPlacementChange != null) {
-            { fingerInRoot, grabRatioX, grabOffsetYPx ->
-                val curSeg = latestImgSeg
-                val effWForGrab = if (curSeg.widthPercent > 65) 45 else curSeg.widthPercent.coerceIn(20, 65)
-                val wrappedCardWidthPx = containerWidthPx * (effWForGrab / 100f)
-                val desiredLeftPx = fingerInRoot.x - latestHostOriginInRoot.x - wrappedCardWidthPx * grabRatioX
-                val desiredTopPx = fingerInRoot.y - latestHostOriginInRoot.y - grabOffsetYPx
-                val desiredLeftDp = with(density) { desiredLeftPx.toDp().value }
-                val desiredTopDp = with(density) { desiredTopPx.toDp().value }
-
-                val rawPlacement = computeContinuousMobileWrapPlacement(
-                    desiredLeftDp = desiredLeftDp,
-                    desiredTopDp = desiredTopDp,
-                    containerWidthDp = containerWidthDp,
-                    currentWidthPercent = curSeg.widthPercent,
-                    currentWrapMode = curSeg.wrapMode,
-                    hasPairedText = latestIsSideWrapped && latestPairedNonEmpty,
-                    pairedTextHeightDp = latestPairedHeightDp,
-                    hasPrevText = latestHasPrevText,
-                    hasNextText = latestHasNextText,
-                    canMoveUpSegment = latestCanMoveUp,
-                    canMoveDownSegment = latestCanCrossDown,
-                )
-
-                val nowMs = SystemClock.uptimeMillis()
-                val placement = if (
-                    rawPlacement.boundaryAction != MobileWrapBoundaryAction.STAY &&
-                    nowMs - lastBoundaryJumpMs < 150L
-                ) {
-                    rawPlacement.copy(
-                        boundaryAction = MobileWrapBoundaryAction.STAY,
-                        wrapMode = if (curSeg.wrapMode == "left" || curSeg.wrapMode == "right") curSeg.wrapMode else rawPlacement.wrapMode,
-                        wrapYDp = curSeg.wrapYDp ?: 0,
-                    )
-                } else {
-                    if (rawPlacement.boundaryAction != MobileWrapBoundaryAction.STAY) {
-                        lastBoundaryJumpMs = nowMs
-                    }
-                    rawPlacement
-                }
-
-                if (placement.badgeKey != lastBadgeKey || placement.boundaryAction != MobileWrapBoundaryAction.STAY) {
-                    lastBadgeKey = placement.badgeKey
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                }
-                latestOnContinuousPlacement?.invoke(placement)
-                placement.badgeKey
-            }
-        } else {
-            null
-        }
-
-        if (pairedText != null) {
-            key("txt") {
-                FourSidedWrappedTextEditor(
-                    value = pairedText.field,
-                    exclusionBox = exclusionBox,
-                    isImageSelected = isSelected,
-                    minHeightDp = minContainerHeightDp,
-                    onValueChange = { nextVal -> onTextChange?.invoke(nextVal) },
-                    onFocused = { onTextFocused?.invoke() },
-                    onActualTextHeightDpChanged = { actualTextHeightDp = it },
-                )
-            }
-        } else {
-            Box(modifier = Modifier.fillMaxWidth().heightIn(min = minImgSlotHeightDp))
-        }
-
-        key("img") {
-            Column(
-                modifier = Modifier
-                    .offset { IntOffset(xOffsetDp.roundToPx(), yOffsetDp.roundToPx()) }
-                    .width(cardWidthDp)
-                    .onSizeChanged { imgCardHeightPx = it.height },
-                horizontalAlignment = when (imgSeg.wrapMode) {
-                    "left" -> Alignment.Start
-                    "right" -> Alignment.End
-                    else -> Alignment.CenterHorizontally
+    CompositionLocalProvider(LocalUnifiedImageStageCoords provides stageCoordsHolder) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    stageCoordsHolder.coords = coords
                 },
-            ) {
-                EditorInlineImageCard(
-                    assetId = imgSeg.assetId,
-                    vault = vault,
-                    ocrBusy = ocrBusy,
-                    widthPercent = imgSeg.widthPercent,
-                    wrapMode = imgSeg.wrapMode,
-                    wrapXPct = imgSeg.wrapXPct,
-                    fillContainerWidth = true,
-                    isSelected = isSelected,
-                    onSelect = onSelect,
-                    canMoveUp = canMoveUp,
-                    canMoveDown = canMoveDown,
-                    onPreview = onPreview,
-                    onOcr = onOcr,
-                    onRecognizeTable = onRecognizeTable,
-                    onRectify = onRectify,
-                    onRemove = onRemove,
-                    onDragStart = onDragStart,
-                    onResizeStart = onResizeStart,
-                    onLivePctChange = { pct, active ->
-                        livePinching = active
-                        livePct = pct.coerceIn(20f, if (isSideWrapped) 65f else 100f)
-                    },
-                    onResizeChange = onResizeChange,
-                    onWrapChange = onWrapChange,
-                    onContinuousDragFingerInRoot = continuousDragCallback,
-                    onMoveUp = onMoveUp,
-                    onMoveDown = onMoveDown,
+        ) {
+            val containerMaxWidth = maxWidth
+            val containerWidthDp = containerMaxWidth.value.coerceAtLeast(120f)
+            val containerWidthPx = with(density) { containerMaxWidth.toPx() }.coerceAtLeast(120f)
+
+            val liveLeftPct = if (isSideWrapped) {
+                if (livePinching && imgSeg.wrapXPct != null) {
+                    val baseCenter = effectiveImageWrapLeftPct(imgSeg.widthPercent, imgSeg.wrapMode, imgSeg.wrapXPct) +
+                        imgSeg.widthPercent * 0.5f
+                    (baseCenter - livePct * 0.5f).coerceIn(0f, (100f - livePct).coerceAtLeast(0f))
+                } else {
+                    effectiveImageWrapLeftPct(livePct.roundToInt(), imgSeg.wrapMode, imgSeg.wrapXPct)
+                }
+            } else {
+                ((100f - livePct) * 0.5f).coerceAtLeast(0f)
+            }
+            val liveYDp = if (isSideWrapped) (imgSeg.wrapYDp ?: 0).coerceIn(0, 4000) else 0
+            val cardWidthFraction = (livePct / 100f).coerceIn(0.20f, if (isSideWrapped) 0.65f else 1f)
+            val cardWidthDp = containerMaxWidth * cardWidthFraction
+            val xOffsetDp = (containerMaxWidth * (liveLeftPct / 100f))
+                .coerceIn(0.dp, (containerMaxWidth - cardWidthDp).coerceAtLeast(0.dp))
+            val yOffsetDp = liveYDp.dp
+            val minContainerHeightDp = maxOf(minImgSlotHeightDp, yOffsetDp + minImgSlotHeightDp)
+
+            val exclusionBox = if (pairedText != null) {
+                val imgWidthPx = containerWidthPx * cardWidthFraction
+                val imgLeftPx = (containerWidthPx * (liveLeftPct / 100f))
+                    .coerceIn(0f, (containerWidthPx - imgWidthPx).coerceAtLeast(0f))
+                val imgTopPx = with(density) { yOffsetDp.toPx() }
+                val imgHeightPx = max(imgCardHeightPx.toFloat(), with(density) { 56.dp.toPx() })
+                computeFourSidedExclusionBox(
+                    containerWidthPx = containerWidthPx,
+                    imgLeftPx = imgLeftPx,
+                    imgTopPx = imgTopPx,
+                    imgWidthPx = imgWidthPx,
+                    imgHeightPx = imgHeightPx,
+                    gapXPx = with(density) { FOUR_SIDED_WRAP_GAP_X_DP.dp.toPx() },
+                    gapYPx = with(density) { FOUR_SIDED_WRAP_GAP_Y_DP.dp.toPx() },
+                    minSideColPx = with(density) { FOUR_SIDED_MIN_SIDE_COL_DP.dp.toPx() },
                 )
+            } else {
+                null
+            }
+
+            val continuousStageDragCallback: ((Offset, Float, Float) -> String?)? = if (onContinuousPlacementChange != null) {
+                { fingerInStage, grabRatioX, grabOffsetYPx ->
+                    val curSeg = latestImgSeg
+                    val startedWrapped = curSeg.wrapMode == "left" || curSeg.wrapMode == "right"
+                    val effWForGrab = resolveContinuousWrapEntryWidthPercent(curSeg.widthPercent, startedWrapped)
+                    val wrappedCardWidthPx = containerWidthPx * (effWForGrab / 100f)
+                    val desiredLeftPx = fingerInStage.x - wrappedCardWidthPx * grabRatioX
+                    val desiredTopPx = fingerInStage.y - grabOffsetYPx
+                    val desiredLeftDp = with(density) { desiredLeftPx.toDp().value }
+                    val desiredTopDp = with(density) { desiredTopPx.toDp().value }
+
+                    val rawPlacement = computeContinuousMobileWrapPlacement(
+                        desiredLeftDp = desiredLeftDp,
+                        desiredTopDp = desiredTopDp,
+                        containerWidthDp = containerWidthDp,
+                        currentWidthPercent = curSeg.widthPercent,
+                        currentWrapMode = curSeg.wrapMode,
+                        hasPairedText = latestIsSideWrapped && latestPairedNonEmpty,
+                        pairedTextHeightDp = latestPairedHeightDp,
+                        hasPrevText = latestHasPrevText,
+                        hasNextText = latestHasNextText,
+                        canMoveUpSegment = latestCanMoveUp,
+                        canMoveDownSegment = latestCanCrossDown,
+                    )
+
+                    val nowMs = SystemClock.uptimeMillis()
+                    val placement = if (
+                        rawPlacement.boundaryAction != MobileWrapBoundaryAction.STAY &&
+                        nowMs - lastBoundaryJumpMs < 150L
+                    ) {
+                        rawPlacement.copy(
+                            boundaryAction = MobileWrapBoundaryAction.STAY,
+                            wrapMode = if (curSeg.wrapMode == "left" || curSeg.wrapMode == "right") curSeg.wrapMode else rawPlacement.wrapMode,
+                            wrapYDp = curSeg.wrapYDp ?: 0,
+                        )
+                    } else {
+                        if (rawPlacement.boundaryAction != MobileWrapBoundaryAction.STAY) {
+                            lastBoundaryJumpMs = nowMs
+                        }
+                        rawPlacement
+                    }
+
+                    if (placement.badgeKey != lastBadgeKey || placement.boundaryAction != MobileWrapBoundaryAction.STAY) {
+                        lastBadgeKey = placement.badgeKey
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    latestOnContinuousPlacement?.invoke(placement)
+                    placement.badgeKey
+                }
+            } else {
+                null
+            }
+
+            if (pairedText != null) {
+                key("txt") {
+                    FourSidedWrappedTextEditor(
+                        value = pairedText.field,
+                        exclusionBox = exclusionBox,
+                        isImageSelected = isSelected,
+                        minHeightDp = minContainerHeightDp,
+                        onValueChange = { nextVal -> onTextChange?.invoke(nextVal) },
+                        onFocused = { onTextFocused?.invoke() },
+                        onActualTextHeightDpChanged = { actualTextHeightDp = it },
+                    )
+                }
+            } else {
+                Box(modifier = Modifier.fillMaxWidth().heightIn(min = minImgSlotHeightDp))
+            }
+
+            key("img") {
+                Column(
+                    modifier = Modifier
+                        .offset { IntOffset(xOffsetDp.roundToPx(), yOffsetDp.roundToPx()) }
+                        .width(cardWidthDp)
+                        .onSizeChanged { imgCardHeightPx = it.height },
+                    horizontalAlignment = when (imgSeg.wrapMode) {
+                        "left" -> Alignment.Start
+                        "right" -> Alignment.End
+                        else -> Alignment.CenterHorizontally
+                    },
+                ) {
+                    EditorInlineImageCard(
+                        assetId = imgSeg.assetId,
+                        vault = vault,
+                        ocrBusy = ocrBusy,
+                        instanceKey = imgSeg.uid,
+                        widthPercent = imgSeg.widthPercent,
+                        wrapMode = imgSeg.wrapMode,
+                        wrapXPct = imgSeg.wrapXPct,
+                        fillContainerWidth = true,
+                        isSelected = isSelected,
+                        onSelect = onSelect,
+                        canMoveUp = canMoveUp,
+                        canMoveDown = canMoveDown,
+                        onPreview = onPreview,
+                        onOcr = onOcr,
+                        onRecognizeTable = onRecognizeTable,
+                        onRectify = onRectify,
+                        onRemove = onRemove,
+                        onDragStart = onDragStart,
+                        onResizeStart = onResizeStart,
+                        onLivePctChange = { pct, active ->
+                            livePinching = active
+                            livePct = pct.coerceIn(20f, if (isSideWrapped) 65f else 100f)
+                        },
+                        onResizeChange = onResizeChange,
+                        onWrapChange = onWrapChange,
+                        onContinuousDragInStage = continuousStageDragCallback,
+                        onMoveUp = onMoveUp,
+                        onMoveDown = onMoveDown,
+                    )
+                }
             }
         }
     }
