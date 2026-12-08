@@ -222,14 +222,14 @@ class V470ImageWrapGifAndOcrAuditTest {
             "。，“”‘’\"'、：；？！（）《》【】「」『』·—….,:;?!",
             PpOcrV6Engine.DELICATE_PUNCT_SET,
         )
-        assertEquals(460L, INLINE_IMAGE_LONG_PRESS_MS)
+        assertEquals(500L, INLINE_IMAGE_LONG_PRESS_MS)
 
-        // 2. Version 4.7.0 / versionCode 39 & minimalist UI audit
+        // 2. Version 4.8.0 / versionCode 40 & minimalist UI audit
         val root = resolveProjectRoot()
-        assertEquals("4.7.0", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.8.0", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 39"))
-        assertTrue(gradleSrc.contains("""versionName = "4.7.0""""))
+        assertTrue(gradleSrc.contains("versionCode = 40"))
+        assertTrue(gradleSrc.contains("""versionName = "4.8.0""""))
 
         val imgSupportSrc = File(
             root,
@@ -238,7 +238,7 @@ class V470ImageWrapGifAndOcrAuditTest {
         assertFalse("Cluttered bottom option row ('不环绕') must be removed", imgSupportSrc.contains("不环绕"))
         assertTrue("Minimalist wrap badges must be present", imgSupportSrc.contains("左环绕") && imgSupportSrc.contains("右环绕") && imgSupportSrc.contains("上下包裹"))
         assertTrue("Minimalist OCR busy pill '识别中' must be present", imgSupportSrc.contains("识别中"))
-        assertTrue("Floating 2D drag grip '⋮⋮' must be present", imgSupportSrc.contains("⋮⋮"))
+        assertFalse("Tiny corner grip '⋮⋮' must be removed in favor of full-card short-press 2D drag", imgSupportSrc.contains("⋮⋮"))
         assertTrue("Long-press haptic feedback must be wired", imgSupportSrc.contains("HapticFeedbackType.LongPress"))
 
         val previewSupportSrc = File(
