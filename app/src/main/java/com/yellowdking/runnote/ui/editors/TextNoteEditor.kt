@@ -1344,13 +1344,187 @@ fun TextNoteEditor(
                     while (segIdx < editSegments.size) {
                         val seg = editSegments[segIdx]
                         val curIdx = segIdx
-                        val nextWrappedText = if (
-                            seg is EditableNoteSegment.Image &&
-                            (seg.wrapMode == "left" || seg.wrapMode == "right")
-                        ) {
-                            editSegments.getOrNull(curIdx + 1) as? EditableNoteSegment.Text
-                        } else {
-                            null
+
+                        if (seg is EditableNoteSegment.Text || seg is EditableNoteSegment.Image) {
+                            var runEnd = curIdx
+                            var hasImageInRun = seg is EditableNoteSegment.Image
+                            while (
+                                runEnd + 1 < editSegments.size &&
+                                (editSegments[runEnd + 1] is EditableNoteSegment.Text || editSegments[runEnd + 1] is EditableNoteSegment.Image)
+                            ) {
+                                runEnd++
+                                if (editSegments[runEnd] is EditableNoteSegment.Image) {
+                                    hasImageInRun = true
+                                }
+                            }
+
+                            if (hasImageInRun) {
+                                val runStart = curIdx
+                                val sliceSegs = editSegments.subList(runStart, runEnd + 1).toList()
+                                val isTailRun = runEnd == editSegments.lastIndex
+                                val barrierUid = if (runStart == 0) 0L else editSegments[runStart - 1].uid
+                                val minStageTextHeightDp = if (isTailRun) 220f else 56f
+                                val bottomPad = if (isTailRun) {
+                                    if (linkedDiagrams.isEmpty()) 48.dp else 16.dp
+                                } else {
+                                    0.dp
+                                }
+
+                                key("unified_stage_after_$barrierUid") {
+                                    UnifiedNoteTextAndImagesStage(
+                                        sliceSegments = sliceSegs,
+                                        focusedSegUid = focusedSegUid,
+                                        pendingFocusUid = pendingFocusUid,
+                                        onPendingFocusConsumed = { pendingFocusUid = -1L },
+                                        selectedImageKey = selectedImageKey,
+                                        onSelectImageKey = { nextKey ->
+                                            notifyUserActivity()
+                                            focusManager.clearFocus()
+                                            selectedImageKey = nextKey
+                                        },
+                                        embeds = embeds,
+                                        vault = vault,
+                                        ocrBusyId = ocrBusyId,
+                                        minTextHeightDp = minStageTextHeightDp,
+                                        placeholderText = if (runStart == 0 && allTextEmpty) "输入内容…" else "",
+                                        onPreviewImage = { item -> previewImageItem = item },
+                                        onOcrImage = { aid -> runOcrForAssets(listOf(aid)) },
+                                        onRecognizeTableImage = { aid -> runOcrForAssets(listOf(aid), forceFormat = "table") },
+                                        onRectifyImage = { aid -> openCropForAsset(aid) },
+                                        onRemoveImageUid = { imgUid ->
+                                            val imgSelectionKey = "seg:$imgUid"
+                                            if (selectedImageKey == imgSelectionKey) {
+                                                selectedImageKey = null
+                                            }
+                                            removeImageSegmentByUid(imgUid)
+                                        },
+                                        onPushUndoBeforeMutation = {
+                                            notifyUserActivity()
+                                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
+                                        },
+                                        onUpdateSliceFromTyping = { nextSliceSegs, nextFocusUid, isComposing, wikiTargetByUid ->
+                                            val prevMd = serializedMarkdown
+                                            val prevSel = activeSelection()
+                                            val prevActiveIdx = activeTextIndex()
+
+                                            val expandedSlice = if (!isComposing && nextSliceSegs.any {
+                                                    it is EditableNoteSegment.Text && MD_INLINE_IMAGE_REGEX.containsMatchIn(it.field.text)
+                                                }
+                                            ) {
+                                                val outExpanded = ArrayList<EditableNoteSegment>(nextSliceSegs.size + 4)
+                                                var nextEmbeds = embeds
+                                                for (s in nextSliceSegs) {
+                                                    if (s is EditableNoteSegment.Text && MD_INLINE_IMAGE_REGEX.containsMatchIn(s.field.text)) {
+                                                        val parsedBlocks = parseNoteBodyBlocks(s.field.text)
+                                                        for (b in parsedBlocks) {
+                                                            when (b) {
+                                                                is NoteBodyBlock.Text -> outExpanded.add(
+                                                                    EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue(b.text, TextRange(b.text.length)))
+                                                                )
+                                                                is NoteBodyBlock.Image -> {
+                                                                    if (nextEmbeds.none { it.assetId.equals(b.assetId, ignoreCase = true) }) {
+                                                                        nextEmbeds = nextEmbeds + TextEmbedItem(b.assetId, "image/png", "image")
+                                                                    }
+                                                                    outExpanded.add(
+                                                                        EditableNoteSegment.Image(
+                                                                            allocateSegmentUid(),
+                                                                            b.assetId,
+                                                                            b.alt,
+                                                                            b.widthPercent,
+                                                                            b.wrapMode,
+                                                                            b.wrapXPct,
+                                                                            b.wrapYDp,
+                                                                        )
+                                                                    )
+                                                                }
+                                                                is NoteBodyBlock.Voice -> outExpanded.add(EditableNoteSegment.Voice(allocateSegmentUid(), b.voiceId))
+                                                                is NoteBodyBlock.Doc -> outExpanded.add(EditableNoteSegment.Doc(allocateSegmentUid(), b.docId))
+                                                                is NoteBodyBlock.Video -> outExpanded.add(EditableNoteSegment.Video(allocateSegmentUid(), b.videoId))
+                                                            }
+                                                        }
+                                                    } else {
+                                                        outExpanded.add(s)
+                                                    }
+                                                }
+                                                embeds = nextEmbeds
+                                                ensureSegmentTextSlotsAroundMedia(outExpanded)
+                                            } else {
+                                                nextSliceSegs
+                                            }
+
+                                            val updatedAll = ArrayList<EditableNoteSegment>(
+                                                editSegments.size - (runEnd - runStart + 1) + expandedSlice.size
+                                            )
+                                            for (i in 0 until runStart) updatedAll.add(editSegments[i])
+                                            updatedAll.addAll(expandedSlice)
+                                            for (i in (runEnd + 1) until editSegments.size) updatedAll.add(editSegments[i])
+
+                                            val resolvedFocusUid = if (updatedAll.any { it.uid == nextFocusUid }) {
+                                                nextFocusUid
+                                            } else {
+                                                expandedSlice.lastOrNull { it is EditableNoteSegment.Text }?.uid ?: focusedSegUid
+                                            }
+                                            focusedSegUid = resolvedFocusUid
+                                            val nextMd = serializeNoteBodyBlocks(segmentsToBlocks(updatedAll))
+                                            if (nextMd == prevMd) {
+                                                if (!isComposing) {
+                                                    selectedImageKey = null
+                                                }
+                                                editSegments = updatedAll
+                                            } else {
+                                                selectedImageKey = null
+                                                notifyUserActivity()
+                                                recordTypingUndo(
+                                                    prevTitle = title,
+                                                    prevBody = prevMd,
+                                                    prevSelection = prevSel,
+                                                    prevBlockIdx = prevActiveIdx,
+                                                    nextText = nextMd,
+                                                    isComposing = isComposing,
+                                                )
+                                                editSegments = updatedAll
+                                                bodyRevision++
+                                                hasDirtyChanges = true
+                                                saveStatus = "未保存"
+                                                if (wikiTargetByUid != null) {
+                                                    val targetIdx = updatedAll.indexOfFirst { it.uid == wikiTargetByUid.first }
+                                                    if (targetIdx >= 0 && updatedAll[targetIdx] is EditableNoteSegment.Text) {
+                                                        wikiTriggerTarget = targetIdx to wikiTargetByUid.second
+                                                        showWikiLinkPicker = true
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onCommitSliceImageLayout = { nextSliceSegs, nextFocusUid ->
+                                            notifyUserActivity()
+                                            val updatedAll = ArrayList<EditableNoteSegment>(
+                                                editSegments.size - (runEnd - runStart + 1) + nextSliceSegs.size
+                                            )
+                                            for (i in 0 until runStart) updatedAll.add(editSegments[i])
+                                            updatedAll.addAll(nextSliceSegs)
+                                            for (i in (runEnd + 1) until editSegments.size) updatedAll.add(editSegments[i])
+                                            if (updatedAll != editSegments) {
+                                                editSegments = updatedAll
+                                                if (updatedAll.any { it.uid == nextFocusUid }) {
+                                                    focusedSegUid = nextFocusUid
+                                                }
+                                                bodyRevision++
+                                                hasDirtyChanges = true
+                                                saveStatus = "未保存"
+                                            }
+                                        },
+                                        onTextFocused = { targetTextUid ->
+                                            if (targetTextUid > 0L) {
+                                                focusedSegUid = targetTextUid
+                                            }
+                                            selectedImageKey = null
+                                        },
+                                        modifier = Modifier.padding(bottom = bottomPad),
+                                    )
+                                }
+                                segIdx = runEnd + 1
+                                continue
+                            }
                         }
 
                         key(seg.uid) {
@@ -1405,80 +1579,7 @@ fun TextNoteEditor(
                                             },
                                     )
                                 }
-                                is EditableNoteSegment.Image -> {
-                                    val imgUid = seg.uid
-                                    val imgSelectionKey = "seg:$imgUid"
-                                    val txtIdx = curIdx + 1
-                                    val item = embeds.firstOrNull { it.assetId.equals(seg.assetId, ignoreCase = true) }
-                                        ?: TextEmbedItem(seg.assetId, "image/png", "image")
-                                    val canUp = curIdx > 0 && (
-                                        (editSegments.getOrNull(curIdx - 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true ||
-                                            curIdx >= 2
-                                    )
-                                    val canDown = curIdx < editSegments.lastIndex && (
-                                        (editSegments.getOrNull(curIdx + 1) as? EditableNoteSegment.Text)?.field?.text?.isNotEmpty() == true ||
-                                            curIdx + 2 < editSegments.size
-                                    )
-                                    val prevTextNonEmpty =
-                                        (editSegments.getOrNull(curIdx - 1) as? EditableNoteSegment.Text)?.field?.text?.isNotBlank() == true
-                                    val nextTextNonEmpty =
-                                        (editSegments.getOrNull(curIdx + 1) as? EditableNoteSegment.Text)?.field?.text?.isNotBlank() == true
-                                    val canCrossDownBeyondPaired = curIdx + 2 < editSegments.size
-                                    WrappedImageAndTextSegmentRow(
-                                        imgSeg = seg,
-                                        wrappedTextSeg = nextWrappedText,
-                                        vault = vault,
-                                        ocrBusy = ocrBusyId == seg.assetId,
-                                        isSelected = selectedImageKey == imgSelectionKey,
-                                        onSelect = {
-                                            notifyUserActivity()
-                                            focusManager.clearFocus()
-                                            selectedImageKey = imgSelectionKey
-                                        },
-                                        canMoveUp = canUp,
-                                        canMoveDown = canDown,
-                                        hasPrevNonEmptyText = prevTextNonEmpty,
-                                        hasNextNonEmptyText = nextTextNonEmpty,
-                                        canCrossDownBeyondPairedText = canCrossDownBeyondPaired,
-                                        onPreview = { previewImageItem = item },
-                                        onOcr = { runOcrForAssets(listOf(seg.assetId)) },
-                                        onRecognizeTable = { runOcrForAssets(listOf(seg.assetId), forceFormat = "table") },
-                                        onRectify = { openCropForAsset(seg.assetId) },
-                                        onRemove = { removeImageSegmentByUid(imgUid) },
-                                        onDragStart = {
-                                            notifyUserActivity()
-                                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-                                        },
-                                        onResizeStart = {
-                                            notifyUserActivity()
-                                            pushUndo(title, serializedMarkdown, embeds, linkedDiagrams, voiceClips, activeSelection(), activeTextIndex())
-                                        },
-                                        onResizeChange = { w -> updateImageSegmentLayoutByUid(imgUid, nextWidth = w) },
-                                        onWrapChange = { wr ->
-                                            notifyUserActivity()
-                                            updateImageSegmentLayoutByUid(imgUid, nextWrap = wr)
-                                        },
-                                        onContinuousPlacementChange = { placement ->
-                                            notifyUserActivity()
-                                            updateImageSegmentContinuousPlacementByUid(imgUid, placement)
-                                        },
-                                        onMoveUp = { moveImageSegmentByUid(imgUid, -1) },
-                                        onMoveDown = { moveImageSegmentByUid(imgUid, 1) },
-                                        onTextChange = if (nextWrappedText != null) {
-                                            { nextVal -> updateSegmentText(txtIdx, nextVal) }
-                                        } else {
-                                            null
-                                        },
-                                        onTextFocused = if (nextWrappedText != null) {
-                                            {
-                                                focusedSegUid = nextWrappedText.uid
-                                                selectedImageKey = null
-                                            }
-                                        } else {
-                                            null
-                                        },
-                                    )
-                                }
+                                is EditableNoteSegment.Image -> Unit
                                 is EditableNoteSegment.Voice -> {
                                     val vClip = voiceClips.firstOrNull { it.id == seg.voiceId }
                                         ?: VoiceClipData(id = seg.voiceId, title = "语音片段")
@@ -1564,7 +1665,7 @@ fun TextNoteEditor(
                                 }
                             }
                         }
-                        segIdx += if (seg is EditableNoteSegment.Image && nextWrappedText != null) 2 else 1
+                        segIdx += 1
                     }
                 } else {
                     TextLockedPreviewSection(
@@ -1736,6 +1837,17 @@ fun TextNoteEditor(
                                 replaceSegmentsFromMarkdown(updatedMd, embeds)
                                 hasDirtyChanges = true
                                 saveStatus = "未保存"
+                            }
+                        },
+                        onCommitPreviewMarkdown = { nextMd, nextSelectedPreviewKey ->
+                            notifyUserActivity()
+                            if (nextMd != serializedMarkdown) {
+                                replaceSegmentsFromMarkdown(nextMd, embeds)
+                                selectedImageKey = nextSelectedPreviewKey
+                                hasDirtyChanges = true
+                                saveStatus = "未保存"
+                            } else if (nextSelectedPreviewKey != selectedImageKey) {
+                                selectedImageKey = nextSelectedPreviewKey
                             }
                         },
                         onWrapUnreferencedAsset = { assetId, nextWrap ->
