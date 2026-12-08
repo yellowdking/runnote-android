@@ -224,12 +224,12 @@ class V470ImageWrapGifAndOcrAuditTest {
         )
         assertEquals(500L, INLINE_IMAGE_LONG_PRESS_MS)
 
-        // 2. Version 4.9.0 / versionCode 41 & minimalist UI audit
+        // 2. Version 4.9.1 / versionCode 42 & minimalist UI audit
         val root = resolveProjectRoot()
-        assertEquals("4.9.0", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.1", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 41"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.0""""))
+        assertTrue(gradleSrc.contains("versionCode = 42"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.1""""))
 
         val imgSupportSrc = File(
             root,

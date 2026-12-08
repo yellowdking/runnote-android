@@ -108,10 +108,10 @@ class V490SelectFirstImageInteractionTest {
     @Test
     fun v490SourceContractsSelectFirstFocusClearAutoDeselectAndVersion490() {
         val root = resolveProjectRoot()
-        assertEquals("4.9.0", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.1", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 41"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.0""""))
+        assertTrue(gradleSrc.contains("versionCode = 42"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.1""""))
 
         val imgSupportSrc = File(
             root,
