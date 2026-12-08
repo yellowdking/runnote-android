@@ -1019,8 +1019,10 @@ fun resolveImageWrapBadgeKey(
     }
 }
 
-const val MOBILE_WRAP_EDGE_MAGNET_DP: Float = 10f
+const val MOBILE_WRAP_EDGE_MAGNET_DP: Float = 6f
 const val MOBILE_WRAP_EXIT_THRESHOLD_DP: Float = 18f
+const val DEFAULT_CONTINUOUS_WRAP_AUTO_WIDTH_PCT: Int = 40
+const val CONTINUOUS_WRAP_PRESERVE_MAX_WIDTH_PCT: Int = 58
 
 enum class MobileWrapBoundaryAction {
     STAY,
@@ -1041,6 +1043,17 @@ data class ContinuousMobileWrapPlacement(
     val badgeLabel: String,
     val boundaryAction: MobileWrapBoundaryAction = MobileWrapBoundaryAction.STAY,
 )
+
+fun resolveContinuousWrapEntryWidthPercent(
+    currentWidthPercent: Int,
+    isCurrentlyWrapped: Boolean,
+): Int = if (isCurrentlyWrapped) {
+    currentWidthPercent.coerceIn(20, 65)
+} else if (currentWidthPercent > CONTINUOUS_WRAP_PRESERVE_MAX_WIDTH_PCT) {
+    DEFAULT_CONTINUOUS_WRAP_AUTO_WIDTH_PCT
+} else {
+    currentWidthPercent.coerceIn(20, CONTINUOUS_WRAP_PRESERVE_MAX_WIDTH_PCT)
+}
 
 fun computeContinuousMobileWrapPlacement(
     desiredLeftDp: Float,
@@ -1069,7 +1082,7 @@ fun computeContinuousMobileWrapPlacement(
     }
 
     fun computeHorizontalWrap(rawWidthPct: Int): ContinuousMobileWrapPlacement {
-        val effW = if (rawWidthPct > 65) 45 else rawWidthPct.coerceIn(20, 65)
+        val effW = resolveContinuousWrapEntryWidthPercent(rawWidthPct, isCurrentlyWrapped)
         val cardWidthDp = safeContainerW * (effW / 100f)
         val maxLeftDp = (safeContainerW - cardWidthDp).coerceAtLeast(0f)
         val clampedLeftDp = if (desiredLeftDp.isFinite()) desiredLeftDp.coerceIn(0f, maxLeftDp) else 0f
