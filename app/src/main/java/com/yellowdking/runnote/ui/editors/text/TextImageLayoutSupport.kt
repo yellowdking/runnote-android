@@ -14,12 +14,14 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,6 +61,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -67,6 +70,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,11 +118,15 @@ import com.yellowdking.runnote.data.computePinchLinearImageResizeFloat
 import com.yellowdking.runnote.data.encodeDocAttachmentJson
 import com.yellowdking.runnote.data.encodeVideoAttachmentJson
 import com.yellowdking.runnote.data.encodeVoiceNoteContent
+import com.yellowdking.runnote.data.formatImageAltMeta
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.markdownToHtml
+import com.yellowdking.runnote.data.parseGfmTableCells
 import com.yellowdking.runnote.data.parseGifMeta
+import com.yellowdking.runnote.data.parseImageAltMeta
 import com.yellowdking.runnote.data.parseLinkedDiagramEmbeds
 import com.yellowdking.runnote.data.resolveImageDragWrapMode
+import com.yellowdking.runnote.data.resolveImageDragWrapModeWithHysteresis
 import com.yellowdking.runnote.data.stripLegacyDiagramFooterMarkdown
 import com.yellowdking.runnote.data.utcNowIso
 import com.yellowdking.runnote.sync.ParcelCodec
@@ -143,7 +151,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
-internal const val INLINE_IMAGE_LONG_PRESS_MS: Long = 460L
+internal const val INLINE_IMAGE_LONG_PRESS_MS: Long = 500L
 
 internal data class NoteBodyContainerBounds(
     val leftInRootPx: Float = 0f,
@@ -151,6 +159,15 @@ internal data class NoteBodyContainerBounds(
 )
 
 internal val LocalNoteBodyContainerBounds = compositionLocalOf { NoteBodyContainerBounds() }
+
+internal class NoteEditorScrollBridge(
+    val scrollState: ScrollState,
+) {
+    var viewportTopInRootPx: Float by mutableFloatStateOf(0f)
+    var viewportBottomInRootPx: Float by mutableFloatStateOf(0f)
+}
+
+internal val LocalNoteEditorScrollBridge = compositionLocalOf<NoteEditorScrollBridge?> { null }
 
 internal fun imageWrapModeBadgeLabel(wrapMode: String): String = when (wrapMode) {
     "left" -> "左环绕"
@@ -248,12 +265,24 @@ internal fun rememberVaultAssetState(
 
 private fun Modifier.inlineImageSingleFingerGestures(
     key1: Any,
+    getCardOriginInRoot: () -> Offset,
+    anchorRootYRef: FloatArray,
+    dragUndoRecordedRef: BooleanArray,
     canTap: () -> Boolean,
     onTap: () -> Unit,
-    enableWrapDrag: () -> Boolean,
-    computeRelXFraction: (localX: Float) -> Float,
-    onWrapDragUpdate: (String?) -> Unit,
-    onWrapDragCommit: (String) -> Unit,
+    enablePositionDrag: () -> Boolean,
+    getCurrentWrapMode: () -> String,
+    canWrapDrag: () -> Boolean,
+    computeRelXFractionFromRootX: (fingerInRootX: Float) -> Float,
+    onDragVisualUpdate: (active: Boolean, visualOffsetPx: Offset, badgeWrapMode: String?) -> Unit,
+    onDragMutationStartOnce: () -> Unit,
+    onLiveWrapChange: (String) -> Unit,
+    canMoveUp: () -> Boolean,
+    onMoveUp: () -> Unit,
+    canMoveDown: () -> Boolean,
+    onMoveDown: () -> Unit,
+    onFingerRootYChanged: (Float) -> Unit,
+    onDragFinished: () -> Unit,
     enableLongPressOcr: () -> Boolean,
     onLongPressOcr: () -> Unit,
 ): Modifier = this.pointerInput(key1) {
@@ -263,125 +292,191 @@ private fun Modifier.inlineImageSingleFingerGestures(
             return@awaitEachGesture
         }
 
-        val startPos = firstDown.position
+        val startFingerRoot = getCardOriginInRoot() + firstDown.position
+        onFingerRootYChanged(startFingerRoot.y)
         val downAtMs = SystemClock.uptimeMillis()
-        val longPressSlopPx = 12.dp.toPx()
-        val dragSlopPx = viewConfiguration.touchSlop.coerceAtMost(longPressSlopPx)
+        val longPressStationarySlopPx = 10.dp.toPx()
+        val dragSlopPx = min(viewConfiguration.touchSlop * 0.72f, 8.dp.toPx()).coerceAtLeast(4.dp.toPx())
+        val verticalStepPx = 44.dp.toPx()
+        val maxVisualOffsetPx = 14.dp.toPx()
 
         var tapCandidate = true
         var longPressCandidate = enableLongPressOcr()
-        var wrapDragCandidate = enableWrapDrag()
+        var posDragCandidate = enablePositionDrag()
         var longPressFired = false
-        var horizDragActive = false
-        var activeDragWrapMode = "none"
+        var drag2DActive = false
         var cancelledByScrollOrMulti = false
+        var anchorRootX = startFingerRoot.x
+        anchorRootYRef[0] = startFingerRoot.y
+        dragUndoRecordedRef[0] = false
+        var liveWrapMode = getCurrentWrapMode().let { if (it == "left" || it == "right") it else "none" }
 
-        while (true) {
-            val event = if (
-                longPressCandidate &&
-                !longPressFired &&
-                !horizDragActive &&
-                !cancelledByScrollOrMulti
-            ) {
-                val elapsed = SystemClock.uptimeMillis() - downAtMs
-                if (elapsed >= INLINE_IMAGE_LONG_PRESS_MS) {
-                    longPressFired = true
-                    tapCandidate = false
-                    wrapDragCandidate = false
-                    onLongPressOcr()
-                    awaitPointerEvent()
-                } else {
-                    val waitMs = (INLINE_IMAGE_LONG_PRESS_MS - elapsed).coerceAtLeast(1L)
-                    val timed = withTimeoutOrNull(waitMs) { awaitPointerEvent() }
-                    if (timed == null) {
+        fun recordDragUndoOnce() {
+            if (!dragUndoRecordedRef[0]) {
+                dragUndoRecordedRef[0] = true
+                onDragMutationStartOnce()
+            }
+        }
+
+        try {
+            while (true) {
+                val event = if (
+                    longPressCandidate &&
+                    !longPressFired &&
+                    !drag2DActive &&
+                    !cancelledByScrollOrMulti
+                ) {
+                    val elapsed = SystemClock.uptimeMillis() - downAtMs
+                    if (elapsed >= INLINE_IMAGE_LONG_PRESS_MS) {
                         longPressFired = true
                         tapCandidate = false
-                        wrapDragCandidate = false
+                        posDragCandidate = false
                         onLongPressOcr()
-                        continue
+                        awaitPointerEvent()
+                    } else {
+                        val waitMs = (INLINE_IMAGE_LONG_PRESS_MS - elapsed).coerceAtLeast(1L)
+                        val timed = withTimeoutOrNull(waitMs) { awaitPointerEvent() }
+                        if (timed == null) {
+                            longPressFired = true
+                            tapCandidate = false
+                            posDragCandidate = false
+                            onLongPressOcr()
+                            continue
+                        }
+                        timed
                     }
-                    timed
+                } else {
+                    awaitPointerEvent()
                 }
-            } else {
-                awaitPointerEvent()
-            }
 
-            val pressed = event.changes.filter { it.pressed }
-            if (pressed.isEmpty()) {
-                if (horizDragActive) {
-                    event.changes.forEach { it.consume() }
-                    onWrapDragUpdate(null)
-                    onWrapDragCommit(activeDragWrapMode)
-                } else if (longPressFired) {
-                    event.changes.forEach { it.consume() }
-                } else if (tapCandidate && !cancelledByScrollOrMulti && canTap()) {
-                    val up = event.changes.firstOrNull { it.id == firstDown.id } ?: event.changes.firstOrNull()
-                    if (up != null && !up.isConsumed && (up.position - startPos).getDistance() < longPressSlopPx) {
-                        up.consume()
-                        onTap()
+                val pressed = event.changes.filter { it.pressed }
+                if (pressed.isEmpty()) {
+                    if (drag2DActive) {
+                        drag2DActive = false
+                        event.changes.forEach { it.consume() }
+                        onDragVisualUpdate(false, Offset.Zero, null)
+                        onDragFinished()
+                    } else if (longPressFired) {
+                        event.changes.forEach { it.consume() }
+                    } else if (tapCandidate && !cancelledByScrollOrMulti && canTap()) {
+                        val up = event.changes.firstOrNull { it.id == firstDown.id } ?: event.changes.firstOrNull()
+                        if (up != null && !up.isConsumed) {
+                            val upRoot = getCardOriginInRoot() + up.position
+                            if ((upRoot - startFingerRoot).getDistance() < longPressStationarySlopPx) {
+                                up.consume()
+                                onTap()
+                            }
+                        }
                     }
+                    break
                 }
-                break
-            }
 
-            if (pressed.size >= 2) {
-                cancelledByScrollOrMulti = true
-                tapCandidate = false
-                longPressCandidate = false
-                wrapDragCandidate = false
-                if (horizDragActive) {
-                    horizDragActive = false
-                    onWrapDragUpdate(null)
+                if (pressed.size >= 2) {
+                    cancelledByScrollOrMulti = true
+                    tapCandidate = false
+                    longPressCandidate = false
+                    posDragCandidate = false
+                    if (drag2DActive) {
+                        drag2DActive = false
+                        onDragVisualUpdate(false, Offset.Zero, null)
+                        onDragFinished()
+                    }
+                    continue
                 }
-                continue
-            }
 
-            if (cancelledByScrollOrMulti) {
-                continue
-            }
+                if (cancelledByScrollOrMulti) {
+                    continue
+                }
 
-            val primary = pressed.firstOrNull { it.id == firstDown.id } ?: pressed[0]
-            if (horizDragActive) {
-                activeDragWrapMode = resolveImageDragWrapMode(computeRelXFraction(primary.position.x))
-                onWrapDragUpdate(activeDragWrapMode)
-                primary.consume()
-                continue
-            }
+                val primary = pressed.firstOrNull { it.id == firstDown.id } ?: pressed[0]
+                val fingerInRoot = getCardOriginInRoot() + primary.position
+                onFingerRootYChanged(fingerInRoot.y)
 
-            if (longPressFired) {
-                primary.consume()
-                continue
-            }
+                if (drag2DActive) {
+                    if (canWrapDrag()) {
+                        val relX = computeRelXFractionFromRootX(fingerInRoot.x)
+                        val nextWrap = resolveImageDragWrapModeWithHysteresis(relX, liveWrapMode)
+                        if (nextWrap != liveWrapMode) {
+                            recordDragUndoOnce()
+                            liveWrapMode = nextWrap
+                            anchorRootX = fingerInRoot.x
+                            onLiveWrapChange(nextWrap)
+                        }
+                    }
 
-            if (primary.isConsumed) {
-                cancelledByScrollOrMulti = true
-                tapCandidate = false
-                longPressCandidate = false
-                wrapDragCandidate = false
-                continue
-            }
+                    val dy = fingerInRoot.y - anchorRootYRef[0]
+                    if (dy <= -verticalStepPx) {
+                        anchorRootYRef[0] = fingerInRoot.y
+                        if (canMoveUp()) {
+                            recordDragUndoOnce()
+                            onMoveUp()
+                        }
+                    } else if (dy >= verticalStepPx) {
+                        anchorRootYRef[0] = fingerInRoot.y
+                        if (canMoveDown()) {
+                            recordDragUndoOnce()
+                            onMoveDown()
+                        }
+                    }
 
-            val totalDx = primary.position.x - startPos.x
-            val totalDy = primary.position.y - startPos.y
-            val dist = hypot(totalDx, totalDy)
-            if (dist >= longPressSlopPx) {
-                longPressCandidate = false
-                tapCandidate = false
-            }
+                    val visDx = ((fingerInRoot.x - anchorRootX) * 0.25f).coerceIn(-maxVisualOffsetPx, maxVisualOffsetPx)
+                    val visDy = ((fingerInRoot.y - anchorRootYRef[0]) * 0.32f).coerceIn(-maxVisualOffsetPx, maxVisualOffsetPx)
+                    val badgeMode = if (canWrapDrag()) liveWrapMode else null
+                    onDragVisualUpdate(true, Offset(visDx, visDy), badgeMode)
+                    primary.consume()
+                    continue
+                }
 
-            if (wrapDragCandidate && abs(totalDx) > dragSlopPx && abs(totalDx) > abs(totalDy) * 1.25f) {
-                horizDragActive = true
-                longPressCandidate = false
-                tapCandidate = false
-                activeDragWrapMode = resolveImageDragWrapMode(computeRelXFraction(primary.position.x))
-                onWrapDragUpdate(activeDragWrapMode)
-                primary.consume()
-            } else if (abs(totalDy) > dragSlopPx && abs(totalDy) >= abs(totalDx)) {
-                // Leave vertical movement unconsumed so verticalScroll scrolls tall images/GIFs natively
-                cancelledByScrollOrMulti = true
-                tapCandidate = false
-                longPressCandidate = false
-                wrapDragCandidate = false
+                if (longPressFired) {
+                    primary.consume()
+                    continue
+                }
+
+                if (primary.isConsumed) {
+                    cancelledByScrollOrMulti = true
+                    tapCandidate = false
+                    longPressCandidate = false
+                    posDragCandidate = false
+                    continue
+                }
+
+                val totalDx = fingerInRoot.x - startFingerRoot.x
+                val totalDy = fingerInRoot.y - startFingerRoot.y
+                val dist = hypot(totalDx, totalDy)
+                if (dist >= longPressStationarySlopPx) {
+                    longPressCandidate = false
+                    tapCandidate = false
+                }
+
+                if (posDragCandidate && dist >= dragSlopPx) {
+                    drag2DActive = true
+                    longPressCandidate = false
+                    tapCandidate = false
+                    anchorRootX = fingerInRoot.x
+                    anchorRootYRef[0] = fingerInRoot.y
+                    liveWrapMode = getCurrentWrapMode().let { if (it == "left" || it == "right") it else "none" }
+                    if (canWrapDrag()) {
+                        val relX = computeRelXFractionFromRootX(fingerInRoot.x)
+                        val nextWrap = resolveImageDragWrapModeWithHysteresis(relX, liveWrapMode)
+                        if (nextWrap != liveWrapMode) {
+                            recordDragUndoOnce()
+                            liveWrapMode = nextWrap
+                            onLiveWrapChange(nextWrap)
+                        }
+                    }
+                    val badgeMode = if (canWrapDrag()) liveWrapMode else null
+                    onDragVisualUpdate(true, Offset.Zero, badgeMode)
+                    primary.consume()
+                } else if (!posDragCandidate && abs(totalDy) > dragSlopPx) {
+                    cancelledByScrollOrMulti = true
+                    tapCandidate = false
+                    longPressCandidate = false
+                }
+            }
+        } finally {
+            if (drag2DActive) {
+                onDragVisualUpdate(false, Offset.Zero, null)
+                onDragFinished()
             }
         }
     }
@@ -456,17 +551,24 @@ internal fun InlineAssetImageBlock(
     fillContainerWidth: Boolean = false,
     initialWidthPercent: Int = (widthFraction * 100f).roundToInt(),
     ocrBusy: Boolean = false,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false,
+    onDragStart: (() -> Unit)? = null,
     onResizeStart: (() -> Unit)? = null,
     onLivePctChange: ((Float, Boolean) -> Unit)? = null,
     onResizeChange: ((Int) -> Unit)? = null,
     onWrapChange: ((String) -> Unit)? = null,
+    onMoveUp: (() -> Unit)? = null,
+    onMoveDown: (() -> Unit)? = null,
     onLongPressOcr: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+    val liftedShadowPx = with(density) { 10.dp.toPx() }
     val containerBounds = LocalNoteBodyContainerBounds.current
+    val scrollBridge = LocalNoteEditorScrollBridge.current
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
     val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
@@ -477,17 +579,28 @@ internal fun InlineAssetImageBlock(
     }
 
     var pinchingResize by remember(assetId) { mutableStateOf(false) }
+    var isDragging2D by remember(assetId) { mutableStateOf(false) }
+    var dragVisualOffset by remember(assetId) { mutableStateOf(Offset.Zero) }
     var dragWrapPreview by remember(assetId) { mutableStateOf<String?>(null) }
     var livePctFloat by remember(assetId) { mutableFloatStateOf(targetPctFloat) }
     var lastGestureEndUptimeMs by remember(assetId) { mutableLongStateOf(0L) }
-    var cardLeftInRootPx by remember(assetId) { mutableFloatStateOf(0f) }
+    var cardOriginInRoot by remember(assetId) { mutableStateOf(Offset.Zero) }
     var cardWidthPx by remember(assetId) { mutableFloatStateOf(0f) }
+    var dragFingerRootY by remember(assetId) { mutableFloatStateOf(0f) }
+    val anchorRootYRef = remember(assetId) { floatArrayOf(0f) }
+    val dragUndoRecordedRef = remember(assetId) { booleanArrayOf(false) }
 
+    val latestCardOriginInRoot by rememberUpdatedState(cardOriginInRoot)
     val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnDragStart by rememberUpdatedState(onDragStart ?: onResizeStart)
     val latestOnResize by rememberUpdatedState(onResizeChange)
     val latestOnResizeStart by rememberUpdatedState(onResizeStart)
     val latestOnLivePct by rememberUpdatedState(onLivePctChange)
     val latestOnWrapChange by rememberUpdatedState(onWrapChange)
+    val latestCanMoveUp by rememberUpdatedState(canMoveUp)
+    val latestCanMoveDown by rememberUpdatedState(canMoveDown)
+    val latestOnMoveUp by rememberUpdatedState(onMoveUp)
+    val latestOnMoveDown by rememberUpdatedState(onMoveDown)
     val latestOnLongPressOcr by rememberUpdatedState(onLongPressOcr)
     val latestOcrBusy by rememberUpdatedState(ocrBusy)
     val latestWrapMode by rememberUpdatedState(wrapMode)
@@ -500,128 +613,236 @@ internal fun InlineAssetImageBlock(
         }
     }
 
-    val effFraction = if (fillContainerWidth) 1f else (livePctFloat.coerceIn(20f, 100f) / 100f)
-    val isInteracting = pinchingResize || dragWrapPreview != null
-
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgInset,
-        border = BorderStroke(
-            if (isInteracting) 1.5.dp else 1.dp,
-            if (isInteracting) colors.accent else colors.borderSubtle,
-        ),
-        modifier = Modifier
-            .fillMaxWidth(effFraction)
-            .heightIn(min = 56.dp)
-            .onGloballyPositioned { coords ->
-                cardLeftInRootPx = coords.positionInRoot().x
-                cardWidthPx = coords.size.width.toFloat()
+    LaunchedEffect(isDragging2D, scrollBridge) {
+        if (!isDragging2D || scrollBridge == null) return@LaunchedEffect
+        val edgeZonePx = with(density) { 56.dp.toPx() }
+        val maxScrollPerFramePx = with(density) { 14.dp.toPx() }
+        val moveStepPx = with(density) { 44.dp.toPx() }
+        while (isActive) {
+            withFrameMillis { }
+            val vpTop = scrollBridge.viewportTopInRootPx
+            val vpBottom = scrollBridge.viewportBottomInRootPx
+            if (vpBottom <= vpTop + edgeZonePx * 2f) continue
+            val fy = dragFingerRootY
+            val velocityPx = when {
+                fy < vpTop + edgeZonePx && scrollBridge.scrollState.canScrollBackward -> {
+                    val ratio = ((vpTop + edgeZonePx - fy) / edgeZonePx).coerceIn(0.15f, 1f)
+                    -maxScrollPerFramePx * ratio
+                }
+                fy > vpBottom - edgeZonePx && scrollBridge.scrollState.canScrollForward -> {
+                    val ratio = ((fy - (vpBottom - edgeZonePx)) / edgeZonePx).coerceIn(0.15f, 1f)
+                    maxScrollPerFramePx * ratio
+                }
+                else -> 0f
             }
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .inlineImageSingleFingerGestures(
-                key1 = assetId,
-                canTap = {
-                    !pinchingResize &&
-                        dragWrapPreview == null &&
-                        SystemClock.uptimeMillis() - lastGestureEndUptimeMs > 250L
-                },
-                onTap = { latestOnClick() },
-                enableWrapDrag = { latestOnWrapChange != null && !pinchingResize },
-                computeRelXFraction = { localX ->
-                    computeRelativeContainerXFraction(
-                        fingerInRootX = cardLeftInRootPx + localX,
-                        containerBounds = latestContainerBounds,
-                        fallbackLeftPx = 0f,
-                        fallbackWidthPx = max(cardWidthPx, screenWidthPx),
-                    )
-                },
-                onWrapDragUpdate = { previewMode ->
-                    dragWrapPreview = previewMode
-                },
-                onWrapDragCommit = { targetMode ->
-                    lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                    if (targetMode != latestWrapMode) {
+            if (abs(velocityPx) > 0.5f) {
+                val consumed = scrollBridge.scrollState.scrollBy(velocityPx)
+                if (abs(consumed) > 0.5f) {
+                    anchorRootYRef[0] -= consumed
+                    val dy = fy - anchorRootYRef[0]
+                    if (dy <= -moveStepPx && latestOnMoveUp != null && latestCanMoveUp) {
+                        anchorRootYRef[0] = fy
+                        if (!dragUndoRecordedRef[0]) {
+                            dragUndoRecordedRef[0] = true
+                            latestOnDragStart?.invoke()
+                        }
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        latestOnWrapChange?.invoke(targetMode)
+                        latestOnMoveUp?.invoke()
+                    } else if (dy >= moveStepPx && latestOnMoveDown != null && latestCanMoveDown) {
+                        anchorRootYRef[0] = fy
+                        if (!dragUndoRecordedRef[0]) {
+                            dragUndoRecordedRef[0] = true
+                            latestOnDragStart?.invoke()
+                        }
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnMoveDown?.invoke()
                     }
-                },
-                enableLongPressOcr = { latestOnLongPressOcr != null && !pinchingResize },
-                onLongPressOcr = {
-                    lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    if (!latestOcrBusy) {
-                        latestOnLongPressOcr?.invoke()
-                    }
-                },
-            )
-            .twoFingerLinearPinchResize(
-                enabled = onResizeChange != null,
-                key1 = assetId,
-                getWrapMode = { latestWrapMode },
-                getCurrentPctFloat = { latestLivePct },
-                onPinchStart = {
-                    dragWrapPreview = null
-                    pinchingResize = true
-                    latestOnResizeStart?.invoke()
-                    latestOnLivePct?.invoke(latestLivePct, true)
-                },
-                onPinchUpdate = { nextFloat ->
-                    livePctFloat = nextFloat
-                    latestOnLivePct?.invoke(nextFloat, true)
-                },
-                onPinchEnd = { finalFloat ->
-                    pinchingResize = false
-                    lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                    livePctFloat = finalFloat
-                    latestOnLivePct?.invoke(finalFloat, false)
-                    latestOnResize?.invoke(finalFloat.roundToInt())
-                },
-            ),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 56.dp),
-        ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = null,
-                    contentScale = ContentScale.FillWidth,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(110.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
                 }
             }
+        }
+    }
 
-            val badgeText = when {
-                dragWrapPreview != null -> imageWrapModeBadgeLabel(dragWrapPreview!!)
-                pinchingResize -> "${livePctFloat.roundToInt()}%"
-                ocrBusy -> "识别中"
-                else -> null
-            }
-            if (badgeText != null) {
-                Surface(
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    color = colors.bgSurface.copy(alpha = 0.92f),
-                    modifier = Modifier.align(Alignment.Center),
-                ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (dragWrapPreview != null || pinchingResize) colors.accent else colors.textPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+    val effFraction = if (fillContainerWidth) 1f else (livePctFloat.coerceIn(20f, 100f) / 100f)
+    val isInteracting = pinchingResize || isDragging2D || dragWrapPreview != null
+    val cardShape = RoundedCornerShape(RunNoteRadii.card)
+
+    val cardContent: @Composable () -> Unit = {
+        Surface(
+            shape = cardShape,
+            color = colors.bgInset,
+            border = BorderStroke(
+                if (isInteracting) 1.5.dp else 1.dp,
+                if (isInteracting) colors.accent else colors.borderSubtle,
+            ),
+            modifier = Modifier
+                .fillMaxWidth(effFraction)
+                .heightIn(min = 56.dp)
+                .onGloballyPositioned { coords ->
+                    cardOriginInRoot = coords.positionInRoot()
+                    cardWidthPx = coords.size.width.toFloat()
+                }
+                .inlineImageSingleFingerGestures(
+                    key1 = assetId,
+                    getCardOriginInRoot = { latestCardOriginInRoot },
+                    anchorRootYRef = anchorRootYRef,
+                    dragUndoRecordedRef = dragUndoRecordedRef,
+                    canTap = {
+                        !pinchingResize &&
+                            !isDragging2D &&
+                            dragWrapPreview == null &&
+                            SystemClock.uptimeMillis() - lastGestureEndUptimeMs > 250L
+                    },
+                    onTap = { latestOnClick() },
+                    enablePositionDrag = {
+                        !pinchingResize &&
+                            (latestOnWrapChange != null || latestOnMoveUp != null || latestOnMoveDown != null)
+                    },
+                    getCurrentWrapMode = { latestWrapMode },
+                    canWrapDrag = { latestOnWrapChange != null && !pinchingResize },
+                    computeRelXFractionFromRootX = { fingerRootX ->
+                        computeRelativeContainerXFraction(
+                            fingerInRootX = fingerRootX,
+                            containerBounds = latestContainerBounds,
+                            fallbackLeftPx = 0f,
+                            fallbackWidthPx = max(cardWidthPx, screenWidthPx),
+                        )
+                    },
+                    onDragVisualUpdate = { active, visOffset, badgeMode ->
+                        isDragging2D = active
+                        dragVisualOffset = visOffset
+                        dragWrapPreview = badgeMode
+                    },
+                    onDragMutationStartOnce = {
+                        latestOnDragStart?.invoke()
+                    },
+                    onLiveWrapChange = { nextWrap ->
+                        if (nextWrap != latestWrapMode) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnWrapChange?.invoke(nextWrap)
+                        }
+                    },
+                    canMoveUp = { latestOnMoveUp != null && latestCanMoveUp },
+                    onMoveUp = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnMoveUp?.invoke()
+                    },
+                    canMoveDown = { latestOnMoveDown != null && latestCanMoveDown },
+                    onMoveDown = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnMoveDown?.invoke()
+                    },
+                    onFingerRootYChanged = { dragFingerRootY = it },
+                    onDragFinished = {
+                        isDragging2D = false
+                        dragVisualOffset = Offset.Zero
+                        dragWrapPreview = null
+                        lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                    },
+                    enableLongPressOcr = { latestOnLongPressOcr != null && !pinchingResize },
+                    onLongPressOcr = {
+                        lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (!latestOcrBusy) {
+                            latestOnLongPressOcr?.invoke()
+                        }
+                    },
+                )
+                .twoFingerLinearPinchResize(
+                    enabled = onResizeChange != null,
+                    key1 = assetId,
+                    getWrapMode = { latestWrapMode },
+                    getCurrentPctFloat = { latestLivePct },
+                    onPinchStart = {
+                        isDragging2D = false
+                        dragVisualOffset = Offset.Zero
+                        dragWrapPreview = null
+                        pinchingResize = true
+                        latestOnResizeStart?.invoke()
+                        latestOnLivePct?.invoke(latestLivePct, true)
+                    },
+                    onPinchUpdate = { nextFloat ->
+                        livePctFloat = nextFloat
+                        latestOnLivePct?.invoke(nextFloat, true)
+                    },
+                    onPinchEnd = { finalFloat ->
+                        pinchingResize = false
+                        lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                        livePctFloat = finalFloat
+                        latestOnLivePct?.invoke(finalFloat, false)
+                        latestOnResize?.invoke(finalFloat.roundToInt())
+                    },
+                )
+                .graphicsLayer {
+                    scaleX = if (isDragging2D) 1.02f else 1f
+                    scaleY = if (isDragging2D) 1.02f else 1f
+                    translationX = if (isDragging2D) dragVisualOffset.x else 0f
+                    translationY = if (isDragging2D) dragVisualOffset.y else 0f
+                    shadowElevation = if (isDragging2D) liftedShadowPx else 0f
+                    shape = cardShape
+                    clip = false
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp),
+            ) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                    }
+                }
+
+                val badgeText = when {
+                    dragWrapPreview != null -> imageWrapModeBadgeLabel(dragWrapPreview!!)
+                    isDragging2D -> imageWrapModeBadgeLabel(wrapMode)
+                    pinchingResize -> "${livePctFloat.roundToInt()}%"
+                    ocrBusy -> "识别中"
+                    else -> null
+                }
+                if (badgeText != null) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.bgSurface.copy(alpha = 0.92f),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (dragWrapPreview != null || isDragging2D || pinchingResize) colors.accent else colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
+        }
+    }
+
+    if (fillContainerWidth) {
+        cardContent()
+    } else {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = when (wrapMode) {
+                "left" -> Alignment.CenterStart
+                "right" -> Alignment.CenterEnd
+                else -> Alignment.Center
+            },
+        ) {
+            cardContent()
         }
     }
 }
@@ -641,6 +862,7 @@ internal fun EditorInlineImageCard(
     onRecognizeTable: (() -> Unit)? = null,
     onRectify: () -> Unit = {},
     onRemove: () -> Unit,
+    onDragStart: (() -> Unit)? = null,
     onResizeStart: (() -> Unit)? = null,
     onLivePctChange: ((Float, Boolean) -> Unit)? = null,
     onResizeChange: ((Int) -> Unit)? = null,
@@ -652,22 +874,28 @@ internal fun EditorInlineImageCard(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+    val liftedShadowPx = with(density) { 10.dp.toPx() }
     val containerBounds = LocalNoteBodyContainerBounds.current
+    val scrollBridge = LocalNoteEditorScrollBridge.current
     val assetState = rememberVaultAssetState(assetId = assetId, vault = vault, maxDim = 2048)
     val bitmap = assetState.bitmap
     val maxPct = if (wrapMode == "left" || wrapMode == "right") 65f else 100f
     val clampedTarget = widthPercent.toFloat().coerceIn(20f, maxPct)
 
     var pinchingResize by remember(assetId) { mutableStateOf(false) }
+    var isDragging2D by remember(assetId) { mutableStateOf(false) }
+    var dragVisualOffset by remember(assetId) { mutableStateOf(Offset.Zero) }
     var dragWrapPreview by remember(assetId) { mutableStateOf<String?>(null) }
     var livePctFloat by remember(assetId) { mutableFloatStateOf(clampedTarget) }
     var lastGestureEndUptimeMs by remember(assetId) { mutableLongStateOf(0L) }
     var lastDispatchedPct by remember(assetId) { mutableIntStateOf(widthPercent) }
-    var cardLeftInRootPx by remember(assetId) { mutableFloatStateOf(0f) }
+    var cardOriginInRoot by remember(assetId) { mutableStateOf(Offset.Zero) }
     var cardWidthPx by remember(assetId) { mutableFloatStateOf(0f) }
-    var gripLeftInRootPx by remember(assetId) { mutableFloatStateOf(0f) }
-    var gripTopInRootPx by remember(assetId) { mutableFloatStateOf(0f) }
+    var dragFingerRootY by remember(assetId) { mutableFloatStateOf(0f) }
+    val anchorRootYRef = remember(assetId) { floatArrayOf(0f) }
+    val dragUndoRecordedRef = remember(assetId) { booleanArrayOf(false) }
 
+    val latestCardOriginInRoot by rememberUpdatedState(cardOriginInRoot)
     val latestWidthPct by rememberUpdatedState(widthPercent)
     val latestWrapMode by rememberUpdatedState(wrapMode)
     val latestOcrBusy by rememberUpdatedState(ocrBusy)
@@ -675,6 +903,7 @@ internal fun EditorInlineImageCard(
     val latestCanMoveDown by rememberUpdatedState(canMoveDown)
     val latestOnPreview by rememberUpdatedState(onPreview)
     val latestOnOcr by rememberUpdatedState(onOcr)
+    val latestOnDragStart by rememberUpdatedState(onDragStart ?: onResizeStart)
     val latestOnResize by rememberUpdatedState(onResizeChange)
     val latestOnResizeStart by rememberUpdatedState(onResizeStart)
     val latestOnLivePct by rememberUpdatedState(onLivePctChange)
@@ -691,240 +920,257 @@ internal fun EditorInlineImageCard(
         }
     }
 
-    val effFraction = if (fillContainerWidth) 1f else (livePctFloat.coerceIn(20f, 100f) / 100f)
-    val isInteracting = pinchingResize || dragWrapPreview != null
-    val hasGripActions = onWrapChange != null || onMoveUp != null || onMoveDown != null
-
-    Surface(
-        shape = RoundedCornerShape(RunNoteRadii.card),
-        color = colors.bgInset,
-        border = BorderStroke(
-            if (isInteracting) 1.5.dp else 1.dp,
-            if (isInteracting) colors.accent else colors.borderSubtle,
-        ),
-        modifier = Modifier
-            .fillMaxWidth(effFraction)
-            .onGloballyPositioned { coords ->
-                cardLeftInRootPx = coords.positionInRoot().x
-                cardWidthPx = coords.size.width.toFloat()
+    LaunchedEffect(isDragging2D, scrollBridge) {
+        if (!isDragging2D || scrollBridge == null) return@LaunchedEffect
+        val edgeZonePx = with(density) { 56.dp.toPx() }
+        val maxScrollPerFramePx = with(density) { 14.dp.toPx() }
+        val moveStepPx = with(density) { 44.dp.toPx() }
+        while (isActive) {
+            withFrameMillis { }
+            val vpTop = scrollBridge.viewportTopInRootPx
+            val vpBottom = scrollBridge.viewportBottomInRootPx
+            if (vpBottom <= vpTop + edgeZonePx * 2f) continue
+            val fy = dragFingerRootY
+            val velocityPx = when {
+                fy < vpTop + edgeZonePx && scrollBridge.scrollState.canScrollBackward -> {
+                    val ratio = ((vpTop + edgeZonePx - fy) / edgeZonePx).coerceIn(0.15f, 1f)
+                    -maxScrollPerFramePx * ratio
+                }
+                fy > vpBottom - edgeZonePx && scrollBridge.scrollState.canScrollForward -> {
+                    val ratio = ((fy - (vpBottom - edgeZonePx)) / edgeZonePx).coerceIn(0.15f, 1f)
+                    maxScrollPerFramePx * ratio
+                }
+                else -> 0f
             }
-            .clip(RoundedCornerShape(RunNoteRadii.card))
-            .inlineImageSingleFingerGestures(
-                key1 = assetId,
-                canTap = {
-                    !pinchingResize &&
-                        dragWrapPreview == null &&
-                        SystemClock.uptimeMillis() - lastGestureEndUptimeMs > 250L
-                },
-                onTap = { latestOnPreview() },
-                enableWrapDrag = { latestOnWrapChange != null && !pinchingResize },
-                computeRelXFraction = { localX ->
-                    computeRelativeContainerXFraction(
-                        fingerInRootX = cardLeftInRootPx + localX,
-                        containerBounds = latestContainerBounds,
-                        fallbackLeftPx = 0f,
-                        fallbackWidthPx = max(cardWidthPx, screenWidthPx),
-                    )
-                },
-                onWrapDragUpdate = { previewMode ->
-                    dragWrapPreview = previewMode
-                },
-                onWrapDragCommit = { targetMode ->
-                    lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                    if (targetMode != latestWrapMode) {
+            if (abs(velocityPx) > 0.5f) {
+                val consumed = scrollBridge.scrollState.scrollBy(velocityPx)
+                if (abs(consumed) > 0.5f) {
+                    anchorRootYRef[0] -= consumed
+                    val dy = fy - anchorRootYRef[0]
+                    if (dy <= -moveStepPx && latestOnMoveUp != null && latestCanMoveUp) {
+                        anchorRootYRef[0] = fy
+                        if (!dragUndoRecordedRef[0]) {
+                            dragUndoRecordedRef[0] = true
+                            latestOnDragStart?.invoke()
+                        }
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        latestOnWrapChange?.invoke(targetMode)
+                        latestOnMoveUp?.invoke()
+                    } else if (dy >= moveStepPx && latestOnMoveDown != null && latestCanMoveDown) {
+                        anchorRootYRef[0] = fy
+                        if (!dragUndoRecordedRef[0]) {
+                            dragUndoRecordedRef[0] = true
+                            latestOnDragStart?.invoke()
+                        }
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnMoveDown?.invoke()
                     }
-                },
-                enableLongPressOcr = { !pinchingResize },
-                onLongPressOcr = {
-                    lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    if (!latestOcrBusy) {
-                        latestOnOcr()
-                    }
-                },
-            )
-            .twoFingerLinearPinchResize(
-                enabled = onResizeChange != null,
-                key1 = assetId,
-                getWrapMode = { latestWrapMode },
-                getCurrentPctFloat = { latestLivePct },
-                onPinchStart = {
-                    dragWrapPreview = null
-                    pinchingResize = true
-                    lastDispatchedPct = latestWidthPct
-                    latestOnResizeStart?.invoke()
-                    latestOnLivePct?.invoke(latestLivePct, true)
-                },
-                onPinchUpdate = { nextFloat ->
-                    livePctFloat = nextFloat
-                    latestOnLivePct?.invoke(nextFloat, true)
-                },
-                onPinchEnd = { finalFloat ->
-                    pinchingResize = false
-                    lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                    livePctFloat = finalFloat
-                    latestOnLivePct?.invoke(finalFloat, false)
-                    val finalInt = finalFloat.roundToInt()
-                    lastDispatchedPct = finalInt
-                    latestOnResize?.invoke(finalInt)
-                },
-            ),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 56.dp),
-        ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = null,
-                    contentScale = ContentScale.FillWidth,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.Center),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(110.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
                 }
             }
+        }
+    }
 
-            if (hasGripActions) {
-                Box(
-                    contentAlignment = Alignment.Center,
+    val effFraction = if (fillContainerWidth) 1f else (livePctFloat.coerceIn(20f, 100f) / 100f)
+    val isInteracting = pinchingResize || isDragging2D || dragWrapPreview != null
+    val cardShape = RoundedCornerShape(RunNoteRadii.card)
+
+    val cardContent: @Composable () -> Unit = {
+        Surface(
+            shape = cardShape,
+            color = colors.bgInset,
+            border = BorderStroke(
+                if (isInteracting) 1.5.dp else 1.dp,
+                if (isInteracting) colors.accent else colors.borderSubtle,
+            ),
+            modifier = Modifier
+                .fillMaxWidth(effFraction)
+                .onGloballyPositioned { coords ->
+                    cardOriginInRoot = coords.positionInRoot()
+                    cardWidthPx = coords.size.width.toFloat()
+                }
+                .inlineImageSingleFingerGestures(
+                    key1 = assetId,
+                    getCardOriginInRoot = { latestCardOriginInRoot },
+                    anchorRootYRef = anchorRootYRef,
+                    dragUndoRecordedRef = dragUndoRecordedRef,
+                    canTap = {
+                        !pinchingResize &&
+                            !isDragging2D &&
+                            dragWrapPreview == null &&
+                            SystemClock.uptimeMillis() - lastGestureEndUptimeMs > 250L
+                    },
+                    onTap = { latestOnPreview() },
+                    enablePositionDrag = {
+                        !pinchingResize &&
+                            (latestOnWrapChange != null || latestOnMoveUp != null || latestOnMoveDown != null)
+                    },
+                    getCurrentWrapMode = { latestWrapMode },
+                    canWrapDrag = { latestOnWrapChange != null && !pinchingResize },
+                    computeRelXFractionFromRootX = { fingerRootX ->
+                        computeRelativeContainerXFraction(
+                            fingerInRootX = fingerRootX,
+                            containerBounds = latestContainerBounds,
+                            fallbackLeftPx = 0f,
+                            fallbackWidthPx = max(cardWidthPx, screenWidthPx),
+                        )
+                    },
+                    onDragVisualUpdate = { active, visOffset, badgeMode ->
+                        isDragging2D = active
+                        dragVisualOffset = visOffset
+                        dragWrapPreview = badgeMode
+                    },
+                    onDragMutationStartOnce = {
+                        latestOnDragStart?.invoke()
+                    },
+                    onLiveWrapChange = { nextWrap ->
+                        if (nextWrap != latestWrapMode) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnWrapChange?.invoke(nextWrap)
+                        }
+                    },
+                    canMoveUp = { latestOnMoveUp != null && latestCanMoveUp },
+                    onMoveUp = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnMoveUp?.invoke()
+                    },
+                    canMoveDown = { latestOnMoveDown != null && latestCanMoveDown },
+                    onMoveDown = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnMoveDown?.invoke()
+                    },
+                    onFingerRootYChanged = { dragFingerRootY = it },
+                    onDragFinished = {
+                        isDragging2D = false
+                        dragVisualOffset = Offset.Zero
+                        dragWrapPreview = null
+                        lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                    },
+                    enableLongPressOcr = { !pinchingResize },
+                    onLongPressOcr = {
+                        lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (!latestOcrBusy) {
+                            latestOnOcr()
+                        }
+                    },
+                )
+                .twoFingerLinearPinchResize(
+                    enabled = onResizeChange != null,
+                    key1 = assetId,
+                    getWrapMode = { latestWrapMode },
+                    getCurrentPctFloat = { latestLivePct },
+                    onPinchStart = {
+                        isDragging2D = false
+                        dragVisualOffset = Offset.Zero
+                        dragWrapPreview = null
+                        pinchingResize = true
+                        lastDispatchedPct = latestWidthPct
+                        latestOnResizeStart?.invoke()
+                        latestOnLivePct?.invoke(latestLivePct, true)
+                    },
+                    onPinchUpdate = { nextFloat ->
+                        livePctFloat = nextFloat
+                        latestOnLivePct?.invoke(nextFloat, true)
+                    },
+                    onPinchEnd = { finalFloat ->
+                        pinchingResize = false
+                        lastGestureEndUptimeMs = SystemClock.uptimeMillis()
+                        livePctFloat = finalFloat
+                        latestOnLivePct?.invoke(finalFloat, false)
+                        val finalInt = finalFloat.roundToInt()
+                        lastDispatchedPct = finalInt
+                        latestOnResize?.invoke(finalInt)
+                    },
+                )
+                .graphicsLayer {
+                    scaleX = if (isDragging2D) 1.02f else 1f
+                    scaleY = if (isDragging2D) 1.02f else 1f
+                    translationX = if (isDragging2D) dragVisualOffset.x else 0f
+                    translationY = if (isDragging2D) dragVisualOffset.y else 0f
+                    shadowElevation = if (isDragging2D) liftedShadowPx else 0f
+                    shape = cardShape
+                    clip = false
+                },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp),
+            ) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.Center),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("图片", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                    }
+                }
+
+                IconButton(
+                    onClick = onRemove,
                     modifier = Modifier
-                        .align(Alignment.TopStart)
+                        .align(Alignment.TopEnd)
                         .padding(6.dp)
                         .size(26.dp)
-                        .onGloballyPositioned { coords ->
-                            val pos = coords.positionInRoot()
-                            gripLeftInRootPx = pos.x
-                            gripTopInRootPx = pos.y
-                        }
                         .clip(CircleShape)
-                        .background(colors.bgSurface.copy(alpha = 0.88f))
-                        .pointerInput(assetId) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                down.consume()
-                                val stepPx = 56.dp.toPx()
-                                val slopPx = viewConfiguration.touchSlop
-                                val startRootX = gripLeftInRootPx + down.position.x
-                                val startRootY = gripTopInRootPx + down.position.y
-                                var anchorRootY = startRootY
-                                var dragging2D = false
-                                var chosenWrap: String? = null
-
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == down.id }
-                                        ?: event.changes.firstOrNull()
-                                        ?: break
-                                    if (!change.pressed) {
-                                        change.consume()
-                                        break
-                                    }
-                                    change.consume()
-
-                                    val fingerRootX = gripLeftInRootPx + change.position.x
-                                    val fingerRootY = gripTopInRootPx + change.position.y
-                                    if (!dragging2D && hypot(fingerRootX - startRootX, fingerRootY - startRootY) > slopPx) {
-                                        dragging2D = true
-                                    }
-                                    if (dragging2D) {
-                                        if (latestOnWrapChange != null) {
-                                            val relX = computeRelativeContainerXFraction(
-                                                fingerInRootX = fingerRootX,
-                                                containerBounds = latestContainerBounds,
-                                                fallbackLeftPx = 0f,
-                                                fallbackWidthPx = max(cardWidthPx, screenWidthPx),
-                                            )
-                                            val nextWrap = resolveImageDragWrapMode(relX)
-                                            chosenWrap = nextWrap
-                                            dragWrapPreview = nextWrap
-                                        }
-                                        val deltaY = fingerRootY - anchorRootY
-                                        if (deltaY <= -stepPx) {
-                                            anchorRootY -= stepPx
-                                            if (latestOnMoveUp != null && latestCanMoveUp) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                latestOnMoveUp?.invoke()
-                                            }
-                                        } else if (deltaY >= stepPx) {
-                                            anchorRootY += stepPx
-                                            if (latestOnMoveDown != null && latestCanMoveDown) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                latestOnMoveDown?.invoke()
-                                            }
-                                        }
-                                    }
-                                }
-
-                                dragWrapPreview = null
-                                lastGestureEndUptimeMs = SystemClock.uptimeMillis()
-                                val finalWrap = chosenWrap
-                                if (finalWrap != null && finalWrap != latestWrapMode) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    latestOnWrapChange?.invoke(finalWrap)
-                                }
-                            }
-                        },
+                        .background(colors.bgSurface.copy(alpha = 0.88f)),
                 ) {
-                    Text(
-                        text = "⋮⋮",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = colors.textPrimary,
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "移除图片",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
-            }
 
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(colors.bgSurface.copy(alpha = 0.88f)),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "移除图片",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-
-            val badgeText = when {
-                dragWrapPreview != null -> imageWrapModeBadgeLabel(dragWrapPreview!!)
-                pinchingResize -> "${livePctFloat.roundToInt()}%"
-                ocrBusy -> "识别中"
-                else -> null
-            }
-            if (badgeText != null) {
-                Surface(
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    color = colors.bgSurface.copy(alpha = 0.92f),
-                    modifier = Modifier.align(Alignment.Center),
-                ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (dragWrapPreview != null || pinchingResize) colors.accent else colors.textPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
+                val badgeText = when {
+                    dragWrapPreview != null -> imageWrapModeBadgeLabel(dragWrapPreview!!)
+                    isDragging2D -> imageWrapModeBadgeLabel(wrapMode)
+                    pinchingResize -> "${livePctFloat.roundToInt()}%"
+                    ocrBusy -> "识别中"
+                    else -> null
+                }
+                if (badgeText != null) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.bgSurface.copy(alpha = 0.92f),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (dragWrapPreview != null || isDragging2D || pinchingResize) colors.accent else colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
+        }
+    }
+
+    if (fillContainerWidth) {
+        cardContent()
+    } else {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = when (wrapMode) {
+                "left" -> Alignment.CenterStart
+                "right" -> Alignment.CenterEnd
+                else -> Alignment.Center
+            },
+        ) {
+            cardContent()
         }
     }
 }
@@ -932,7 +1178,7 @@ internal fun EditorInlineImageCard(
 @Composable
 internal fun WrappedImageAndTextSegmentRow(
     imgSeg: EditableNoteSegment.Image,
-    wrappedTextSeg: EditableNoteSegment.Text,
+    wrappedTextSeg: EditableNoteSegment.Text?,
     vault: VaultManager,
     ocrBusy: Boolean,
     canMoveUp: Boolean,
@@ -942,35 +1188,49 @@ internal fun WrappedImageAndTextSegmentRow(
     onRecognizeTable: (() -> Unit)? = null,
     onRectify: () -> Unit,
     onRemove: () -> Unit,
+    onDragStart: (() -> Unit)? = null,
     onResizeStart: (() -> Unit)? = null,
     onResizeChange: (Int) -> Unit,
     onWrapChange: (String) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
-    onTextChange: (TextFieldValue) -> Unit,
-    onTextFocused: () -> Unit,
+    onTextChange: ((TextFieldValue) -> Unit)? = null,
+    onTextFocused: (() -> Unit)? = null,
 ) {
     val colors = RunNoteTheme.colors
+    val density = LocalDensity.current
+    val isSideWrapped = (imgSeg.wrapMode == "left" || imgSeg.wrapMode == "right") && wrappedTextSeg != null
+    val maxPct = if (isSideWrapped) 65 else 100
     var livePinching by remember(imgSeg.uid) { mutableStateOf(false) }
-    var livePct by remember(imgSeg.uid) { mutableFloatStateOf(imgSeg.widthPercent.coerceIn(20, 65).toFloat()) }
-    LaunchedEffect(imgSeg.widthPercent, livePinching) {
+    var livePct by remember(imgSeg.uid) { mutableFloatStateOf(imgSeg.widthPercent.coerceIn(20, maxPct).toFloat()) }
+    var imgCardHeightPx by remember(imgSeg.uid) { mutableIntStateOf(0) }
+    val imgCardHeightDp = with(density) { imgCardHeightPx.toDp() }
+
+    LaunchedEffect(imgSeg.widthPercent, maxPct, livePinching) {
         if (!livePinching) {
-            livePct = imgSeg.widthPercent.coerceIn(20, 65).toFloat()
+            livePct = imgSeg.widthPercent.coerceIn(20, maxPct).toFloat()
         }
     }
     val imgWeight = (livePct.coerceIn(20f, 65f)) / 100f
     val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
 
     @Composable
-    fun WrappedImgBox(mod: Modifier) {
-        Column(modifier = mod) {
+    fun WrappedImgBox(mod: Modifier, fillCardWidth: Boolean) {
+        Column(
+            modifier = mod.onSizeChanged { imgCardHeightPx = it.height },
+            horizontalAlignment = when (imgSeg.wrapMode) {
+                "left" -> Alignment.Start
+                "right" -> Alignment.End
+                else -> Alignment.CenterHorizontally
+            },
+        ) {
             EditorInlineImageCard(
                 assetId = imgSeg.assetId,
                 vault = vault,
                 ocrBusy = ocrBusy,
                 widthPercent = imgSeg.widthPercent,
                 wrapMode = imgSeg.wrapMode,
-                fillContainerWidth = true,
+                fillContainerWidth = fillCardWidth,
                 canMoveUp = canMoveUp,
                 canMoveDown = canMoveDown,
                 onPreview = onPreview,
@@ -978,10 +1238,11 @@ internal fun WrappedImageAndTextSegmentRow(
                 onRecognizeTable = onRecognizeTable,
                 onRectify = onRectify,
                 onRemove = onRemove,
+                onDragStart = onDragStart,
                 onResizeStart = onResizeStart,
                 onLivePctChange = { pct, active ->
                     livePinching = active
-                    livePct = pct.coerceIn(20f, 65f)
+                    livePct = pct.coerceIn(20f, if (isSideWrapped) 65f else 100f)
                 },
                 onResizeChange = onResizeChange,
                 onWrapChange = onWrapChange,
@@ -992,40 +1253,45 @@ internal fun WrappedImageAndTextSegmentRow(
     }
 
     @Composable
-    fun WrappedTxtBox(mod: Modifier) {
+    fun WrappedTxtBox(mod: Modifier, textSeg: EditableNoteSegment.Text) {
         BasicTextField(
-            value = wrappedTextSeg.field,
-            onValueChange = onTextChange,
+            value = textSeg.field,
+            onValueChange = { nextVal -> onTextChange?.invoke(nextVal) },
             textStyle = MaterialTheme.typography.bodyLarge.copy(
                 color = colors.textPrimary,
                 lineHeight = 24.sp,
             ),
             cursorBrush = SolidColor(colors.accent),
             decorationBox = { inner ->
-                if (wrappedTextSeg.field.text.isEmpty()) {
+                if (textSeg.field.text.isEmpty()) {
                     Text("输入环绕文字…", style = MaterialTheme.typography.bodyLarge, color = colors.textMuted)
                 }
                 inner()
             },
             modifier = mod
-                .heightIn(min = 120.dp)
+                .heightIn(min = maxOf(56.dp, imgCardHeightDp))
                 .onFocusChanged { fs ->
-                    if (fs.isFocused) onTextFocused()
+                    if (fs.isFocused) onTextFocused?.invoke()
                 },
         )
     }
 
+    val pairedText = if (isSideWrapped) wrappedTextSeg else null
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = if (pairedText != null) Arrangement.spacedBy(12.dp) else Arrangement.Center,
         verticalAlignment = Alignment.Top,
     ) {
-        if (imgSeg.wrapMode == "left") {
-            WrappedImgBox(Modifier.weight(imgWeight))
-            WrappedTxtBox(Modifier.weight(txtWeight))
+        if (pairedText != null) {
+            if (imgSeg.wrapMode == "left") {
+                key("img") { WrappedImgBox(Modifier.weight(imgWeight), fillCardWidth = true) }
+                key("txt") { WrappedTxtBox(Modifier.weight(txtWeight), pairedText) }
+            } else {
+                key("txt") { WrappedTxtBox(Modifier.weight(txtWeight), pairedText) }
+                key("img") { WrappedImgBox(Modifier.weight(imgWeight), fillCardWidth = true) }
+            }
         } else {
-            WrappedTxtBox(Modifier.weight(txtWeight))
-            WrappedImgBox(Modifier.weight(imgWeight))
+            key("img") { WrappedImgBox(Modifier.fillMaxWidth(), fillCardWidth = false) }
         }
     }
 }
@@ -1358,6 +1624,222 @@ internal fun ensureSegmentTextSlotsAroundMedia(
     return out
 }
 
+private val STANDALONE_MARKDOWN_IMAGE_LINE_REGEX =
+    Regex("""^\s*!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)\s*$""")
+
+private fun computeMarkdownFenceMask(lines: List<String>): BooleanArray {
+    val mask = BooleanArray(lines.size)
+    var inCode = false
+    var inMath = false
+    for (i in lines.indices) {
+        val t = lines[i].trimStart()
+        val exact = t.trim()
+        if (t.startsWith("```")) {
+            mask[i] = true
+            inCode = !inCode
+        } else if (inCode) {
+            mask[i] = true
+        } else if (exact == "$$") {
+            mask[i] = true
+            inMath = !inMath
+        } else if (inMath) {
+            mask[i] = true
+        }
+    }
+    return mask
+}
+
+private fun resolveStandaloneImageLineIndex(
+    lines: List<String>,
+    fenceMask: BooleanArray,
+    hintLineIndex: Int,
+    assetId: String,
+): Int {
+    if (hintLineIndex in lines.indices && !fenceMask[hintLineIndex]) {
+        val m = STANDALONE_MARKDOWN_IMAGE_LINE_REGEX.matchEntire(lines[hintLineIndex])
+        if (m != null && (assetId.isBlank() || m.groupValues[2].equals(assetId, ignoreCase = true))) {
+            return hintLineIndex
+        }
+    }
+    if (assetId.isBlank()) return -1
+    var bestIdx = -1
+    var bestDist = Int.MAX_VALUE
+    for (i in lines.indices) {
+        if (fenceMask[i]) continue
+        val m = STANDALONE_MARKDOWN_IMAGE_LINE_REGEX.matchEntire(lines[i]) ?: continue
+        if (m.groupValues[2].equals(assetId, ignoreCase = true)) {
+            val d = abs(i - hintLineIndex)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+    }
+    return bestIdx
+}
+
+private fun computeMarkdownImageSwapTargetIndex(
+    lines: List<String>,
+    fenceMask: BooleanArray,
+    imgIdx: Int,
+    direction: Int,
+): Int {
+    if (imgIdx !in lines.indices || fenceMask[imgIdx]) return -1
+    if (direction < 0) {
+        var targetIdx = imgIdx - 1
+        while (targetIdx >= 0 && lines[targetIdx].trim().isEmpty()) {
+            targetIdx--
+        }
+        if (targetIdx < 0 || fenceMask[targetIdx]) return -1
+        // If landing on the bottom of a GFM table, step up to its header row so table stays intact
+        var probe = targetIdx
+        while (probe > 0 && !fenceMask[probe - 1] && lines[probe - 1].trim().isNotEmpty()) {
+            if (isGfmTableSeparator(lines[probe]) || (parseGfmTableCells(lines[probe].trim()) != null && isGfmTableSeparator(lines[probe - 1]))) {
+                probe--
+            } else if (parseGfmTableCells(lines[probe].trim()) != null && parseGfmTableCells(lines[probe - 1].trim()) != null) {
+                // Check if this contiguous block is a GFM table with a separator row
+                var sepCheck = probe - 1
+                var hasSep = false
+                while (sepCheck >= 0 && !fenceMask[sepCheck] && lines[sepCheck].trim().isNotEmpty()) {
+                    if (isGfmTableSeparator(lines[sepCheck])) {
+                        hasSep = true
+                        break
+                    }
+                    sepCheck--
+                }
+                if (hasSep) probe-- else break
+            } else {
+                break
+            }
+        }
+        return probe
+    } else if (direction > 0) {
+        var targetIdx = imgIdx + 1
+        while (targetIdx < lines.size && lines[targetIdx].trim().isEmpty()) {
+            targetIdx++
+        }
+        if (targetIdx >= lines.size || fenceMask[targetIdx]) return -1
+        // If landing on the header of a GFM table, step past the entire table so table stays intact
+        if (targetIdx + 1 < lines.size && !fenceMask[targetIdx + 1] && isGfmTableSeparator(lines[targetIdx + 1])) {
+            targetIdx++
+            while (
+                targetIdx + 1 < lines.size &&
+                !fenceMask[targetIdx + 1] &&
+                lines[targetIdx + 1].trim().isNotEmpty() &&
+                parseGfmTableCells(lines[targetIdx + 1].trim()) != null
+            ) {
+                targetIdx++
+            }
+        }
+        return targetIdx
+    }
+    return -1
+}
+
+internal fun canMoveMarkdownImageLine(
+    lines: List<String>,
+    lineIndex: Int,
+    assetId: String,
+    direction: Int,
+): Boolean {
+    val fenceMask = computeMarkdownFenceMask(lines)
+    val imgIdx = resolveStandaloneImageLineIndex(lines, fenceMask, lineIndex, assetId)
+    if (imgIdx < 0) return false
+    return computeMarkdownImageSwapTargetIndex(lines, fenceMask, imgIdx, direction) >= 0
+}
+
+internal fun moveMarkdownImageLine(
+    markdown: String,
+    lineIndex: Int,
+    assetId: String,
+    direction: Int,
+): String? {
+    val lines = markdown.split('\n').toMutableList()
+    val fenceMask = computeMarkdownFenceMask(lines)
+    val imgIdx = resolveStandaloneImageLineIndex(lines, fenceMask, lineIndex, assetId)
+    if (imgIdx < 0) return null
+    val targetIdx = computeMarkdownImageSwapTargetIndex(lines, fenceMask, imgIdx, direction)
+    if (targetIdx < 0) return null
+    val imgLine = lines.removeAt(imgIdx)
+    lines.add(targetIdx.coerceIn(0, lines.size), imgLine)
+    val next = lines.joinToString("\n")
+    return if (next == markdown) null else next
+}
+
+internal fun updateMarkdownImageWrapAtLine(
+    markdown: String,
+    lineIndex: Int,
+    assetId: String,
+    nextWrapMode: String,
+): String? {
+    val lines = markdown.split('\n').toMutableList()
+    val fenceMask = computeMarkdownFenceMask(lines)
+    var imgIdx = -1
+    if (lineIndex in lines.indices && !fenceMask[lineIndex] && lines[lineIndex].contains("asset://$assetId", ignoreCase = true)) {
+        imgIdx = lineIndex
+    } else {
+        var bestDist = Int.MAX_VALUE
+        for (i in lines.indices) {
+            if (!fenceMask[i] && lines[i].contains("asset://$assetId", ignoreCase = true)) {
+                val d = abs(i - lineIndex)
+                if (d < bestDist) {
+                    bestDist = d
+                    imgIdx = i
+                }
+            }
+        }
+    }
+    if (imgIdx < 0) return null
+    val oldLine = lines[imgIdx]
+    val match = MD_INLINE_IMAGE_REGEX.findAll(oldLine)
+        .firstOrNull { it.groupValues[2].equals(assetId, ignoreCase = true) }
+        ?: return null
+    val (baseAlt, curW, curWrap) = parseImageAltMeta(match.groupValues[1])
+    val cleanWrap = if (nextWrapMode == "left" || nextWrapMode == "right") nextWrapMode else "none"
+    val isSideWrap = cleanWrap == "left" || cleanWrap == "right"
+    val effPct = when {
+        isSideWrap && curW > 65 -> 45
+        isSideWrap -> curW.coerceIn(20, 65)
+        else -> curW.coerceIn(20, 100)
+    }
+    val formattedAlt = formatImageAltMeta(baseAlt, effPct, cleanWrap)
+    val replacement = "![$formattedAlt](asset://${match.groupValues[2]})"
+    val wasStandalone = STANDALONE_MARKDOWN_IMAGE_LINE_REGEX.matches(oldLine)
+    lines[imgIdx] = oldLine.substring(0, match.range.first) + replacement + oldLine.substring(match.range.last + 1)
+
+    if (wasStandalone && curWrap == "none" && isSideWrap) {
+        val hasTrailingContent = (imgIdx + 1 until lines.size).any { lines[it].trim().isNotEmpty() }
+        if (!hasTrailingContent) {
+            var prevIdx = imgIdx - 1
+            while (prevIdx >= 0 && lines[prevIdx].trim().isEmpty()) {
+                prevIdx--
+            }
+            if (prevIdx >= 0 && !fenceMask[prevIdx]) {
+                val pt = lines[prevIdx].trim()
+                val isPlainPrev = pt.isNotEmpty() &&
+                    !pt.startsWith("#") &&
+                    !pt.startsWith("> ") &&
+                    !pt.startsWith("- [ ] ") &&
+                    !pt.startsWith("- [x] ", ignoreCase = true) &&
+                    !Regex("""^(-{3,}|\*{3,}|_{3,})$""").matches(pt) &&
+                    !pt.contains("](asset://") &&
+                    !pt.contains("](voice://") &&
+                    !pt.contains("](doc://") &&
+                    !pt.contains("](video://") &&
+                    !isGfmTableSeparator(pt) &&
+                    !(prevIdx > 0 && isGfmTableSeparator(lines[prevIdx - 1]))
+                if (isPlainPrev) {
+                    val pulled = lines.removeAt(prevIdx)
+                    lines.add(imgIdx.coerceIn(0, lines.size), pulled)
+                }
+            }
+        }
+    }
+
+    val next = lines.joinToString("\n")
+    return if (next == markdown) null else next
+}
+
 internal fun applyImageLayoutUpdate(
     segments: List<EditableNoteSegment>,
     segIndex: Int,
@@ -1365,6 +1847,7 @@ internal fun applyImageLayoutUpdate(
     nextWrap: String? = null,
 ): List<EditableNoteSegment>? {
     val imgSeg = segments.getOrNull(segIndex) as? EditableNoteSegment.Image ?: return null
+    val curWrap = if (imgSeg.wrapMode == "left" || imgSeg.wrapMode == "right") imgSeg.wrapMode else "none"
     val rawWrap = nextWrap ?: imgSeg.wrapMode
     val resolvedWrap = if (rawWrap == "left" || rawWrap == "right") rawWrap else "none"
     val isWrapped = resolvedWrap == "left" || resolvedWrap == "right"
@@ -1389,6 +1872,29 @@ internal fun applyImageLayoutUpdate(
     if (mutable.getOrNull(targetIdx + 1) !is EditableNoteSegment.Text) {
         mutable.add(targetIdx + 1, EditableNoteSegment.Text(allocateSegmentUid(), TextFieldValue("")))
         structureAdjusted = true
+    }
+
+    // Word-style smart paragraph pairing: when switching from top/bottom ("none") to left/right wrap,
+    // if the trailing text slot is blank and the preceding text slot has paragraphs above the image,
+    // pull the last non-empty paragraph from idx - 1 into idx + 1 so it immediately wraps beside the image.
+    if (curWrap == "none" && isWrapped) {
+        val prevTextSeg = mutable.getOrNull(targetIdx - 1) as? EditableNoteSegment.Text
+        val nextTextSeg = mutable.getOrNull(targetIdx + 1) as? EditableNoteSegment.Text
+        if (prevTextSeg != null && nextTextSeg != null && nextTextSeg.field.text.isBlank() && prevTextSeg.field.text.isNotBlank()) {
+            val prevLines = prevTextSeg.field.text.split('\n')
+            val lastNonBlankIdx = prevLines.indexOfLast { it.isNotBlank() }
+            if (lastNonBlankIdx >= 0 && !prevLines[lastNonBlankIdx].trimStart().startsWith("```")) {
+                val pulledParagraph = prevLines[lastNonBlankIdx]
+                val remainPrev = prevLines.subList(0, lastNonBlankIdx).joinToString("\n").trimEnd('\n')
+                mutable[targetIdx - 1] = prevTextSeg.copy(
+                    field = TextFieldValue(remainPrev, TextRange(remainPrev.length)),
+                )
+                mutable[targetIdx + 1] = nextTextSeg.copy(
+                    field = TextFieldValue(pulledParagraph, TextRange(pulledParagraph.length)),
+                )
+                structureAdjusted = true
+            }
+        }
     }
 
     if (!structureAdjusted && resolvedWidth == imgSeg.widthPercent && resolvedWrap == imgSeg.wrapMode) {
