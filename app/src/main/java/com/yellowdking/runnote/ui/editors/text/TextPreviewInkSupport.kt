@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.ui.editors
 
+import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -10,11 +11,14 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,11 +57,13 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -67,17 +73,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.max
 import kotlin.math.roundToInt
+import com.yellowdking.runnote.data.ContinuousMobileWrapPlacement
 import com.yellowdking.runnote.data.DocAttachmentData
+import com.yellowdking.runnote.data.MobileWrapBoundaryAction
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VideoAttachmentData
 import com.yellowdking.runnote.data.VoiceClipData
 import com.yellowdking.runnote.data.VoiceConfig
+import com.yellowdking.runnote.data.computeContinuousMobileWrapPlacement
+import com.yellowdking.runnote.data.effectiveImageWrapLeftPct
 import com.yellowdking.runnote.data.isGfmTableSeparator
 import com.yellowdking.runnote.data.parseGfmTableCells
 import com.yellowdking.runnote.data.parseImageAltMeta
+import com.yellowdking.runnote.data.parseImageAltMetaFull
+import com.yellowdking.runnote.data.resolveImageWrapBadgeKey
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 
@@ -334,6 +347,7 @@ internal fun TextLockedPreviewSection(
     onResizeImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, wrapMode: String, nextWidthPercent: Int) -> Unit)? = null,
     onResizeUnreferencedAsset: ((assetId: String, nextWidthPercent: Int) -> Unit)? = null,
     onWrapImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, currentWidthPercent: Int, nextWrapMode: String) -> Unit)? = null,
+    onContinuousPlacementImageAtLine: ((lineIndex: Int, assetId: String, placement: ContinuousMobileWrapPlacement) -> Unit)? = null,
     onWrapUnreferencedAsset: ((assetId: String, nextWrapMode: String) -> Unit)? = null,
     onMoveImageAtLine: ((lineIndex: Int, assetId: String, direction: Int) -> Unit)? = null,
     onOcrAsset: ((assetId: String) -> Unit)? = null,
@@ -444,6 +458,7 @@ internal fun TextLockedPreviewSection(
                 onResizeImageStart = if (inkTool == "browse") onResizeImageStart else null,
                 onResizeImageAtLine = if (inkTool == "browse") onResizeImageAtLine else null,
                 onWrapImageAtLine = if (inkTool == "browse") onWrapImageAtLine else null,
+                onContinuousPlacementImageAtLine = if (inkTool == "browse") onContinuousPlacementImageAtLine else null,
                 onMoveImageAtLine = if (inkTool == "browse") onMoveImageAtLine else null,
                 onOcrAsset = if (inkTool == "browse") onOcrAsset else null,
                 modifier = Modifier.fillMaxWidth(),
@@ -529,6 +544,7 @@ internal fun MarkdownPreviewView(
     onResizeImageStart: (() -> Unit)? = null,
     onResizeImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, wrapMode: String, nextWidthPercent: Int) -> Unit)? = null,
     onWrapImageAtLine: ((lineIndex: Int, matchRange: IntRange, baseAlt: String, assetId: String, currentWidthPercent: Int, nextWrapMode: String) -> Unit)? = null,
+    onContinuousPlacementImageAtLine: ((lineIndex: Int, assetId: String, placement: ContinuousMobileWrapPlacement) -> Unit)? = null,
     onMoveImageAtLine: ((lineIndex: Int, assetId: String, direction: Int) -> Unit)? = null,
     onOcrAsset: ((assetId: String) -> Unit)? = null,
 ) {
@@ -857,18 +873,28 @@ internal fun MarkdownPreviewView(
                     videoMatches.isEmpty()
                 ) {
                     val onlyMatch = imgMatches[0]
-                    val (baseAlt, imgW, imgWrap) = parseImageAltMeta(onlyMatch.groupValues[1])
+                    val imgMeta = parseImageAltMetaFull(onlyMatch.groupValues[1])
+                    val baseAlt = imgMeta.alt
+                    val imgW = imgMeta.widthPercent
+                    val imgWrap = imgMeta.wrapMode
                     val onlyAid = onlyMatch.groupValues[2]
                     if (onlyAid.isNotBlank()) {
                         val aidKey = onlyAid.lowercase()
                         val occurrence = assetOccurrenceCounts.getOrDefault(aidKey, 0)
                         assetOccurrenceCounts[aidKey] = occurrence + 1
                         val previewSelectionKey = "prev:$aidKey#$occurrence"
+                        val candidateBelowParagraphs = collectConsecutiveWrappedPreviewParagraphLines(lines, idx)
                         val wrappedParagraphs = if (imgWrap == "left" || imgWrap == "right") {
-                            collectConsecutiveWrappedPreviewParagraphLines(lines, idx)
+                            candidateBelowParagraphs
                         } else {
                             null
                         }
+                        val hasPrevText = run {
+                            var p = idx - 1
+                            while (p >= 0 && lines[p].trim().isEmpty()) p--
+                            isPlainWrappablePreviewLine(lines, p)
+                        }
+                        val hasNextText = candidateBelowParagraphs != null
                         val canUp = !readOnly &&
                             onMoveImageAtLine != null &&
                             canMoveMarkdownImageLine(lines, lineIdx, onlyAid, -1)
@@ -882,7 +908,11 @@ internal fun MarkdownPreviewView(
                                 assetId = onlyAid,
                                 imgW = imgW,
                                 imgWrap = imgWrap,
+                                imgWrapXPct = imgMeta.wrapXPct,
+                                imgWrapYDp = imgMeta.wrapYDp,
                                 wrappedMarkdownText = wrappedParagraphs?.second,
+                                hasPrevPlainText = hasPrevText,
+                                hasNextPlainText = hasNextText,
                                 vault = vault,
                                 accent = colors.accent,
                                 codeBg = colors.bgInset,
@@ -913,6 +943,13 @@ internal fun MarkdownPreviewView(
                                 onWrapChange = if (!readOnly && onWrapImageAtLine != null) {
                                     { nextWrap ->
                                         onWrapImageAtLine(lineIdx, onlyMatch.range, baseAlt, onlyAid, imgW, nextWrap)
+                                    }
+                                } else {
+                                    null
+                                },
+                                onContinuousPlacementChange = if (!readOnly && onContinuousPlacementImageAtLine != null) {
+                                    { placement ->
+                                        onContinuousPlacementImageAtLine(lineIdx, onlyAid, placement)
                                     }
                                 } else {
                                     null
@@ -1064,7 +1101,11 @@ private fun PreviewImageWithSquareWrapBlock(
     assetId: String,
     imgW: Int,
     imgWrap: String,
+    imgWrapXPct: Float? = null,
+    imgWrapYDp: Int? = null,
     wrappedMarkdownText: String?,
+    hasPrevPlainText: Boolean = false,
+    hasNextPlainText: Boolean = !wrappedMarkdownText.isNullOrEmpty(),
     vault: VaultManager,
     accent: Color,
     codeBg: Color,
@@ -1083,32 +1124,36 @@ private fun PreviewImageWithSquareWrapBlock(
     onResizeStart: (() -> Unit)?,
     onResizeChange: ((Int) -> Unit)?,
     onWrapChange: ((String) -> Unit)?,
+    onContinuousPlacementChange: ((ContinuousMobileWrapPlacement) -> Unit)? = null,
     onMoveUp: (() -> Unit)?,
     onMoveDown: (() -> Unit)?,
     onLongPressOcr: (() -> Unit)?,
 ) {
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val isSideAligned = imgWrap == "left" || imgWrap == "right"
     val isWrappedWithText = isSideAligned && !wrappedMarkdownText.isNullOrEmpty()
     val maxPct = if (isSideAligned) 65 else 100
     val effW = imgW.coerceIn(20, maxPct)
+    @Suppress("UNUSED_VARIABLE")
+    val previewMeasurer = rememberTextMeasurer()
+    val bodyStyle = MaterialTheme.typography.bodyLarge
 
     var wrapPinching by remember(assetId) { mutableStateOf(false) }
     var livePct by remember(assetId) { mutableFloatStateOf(effW.toFloat()) }
+    var imgHeightPx by remember(assetId) { mutableIntStateOf(0) }
+    var actualTextBottomDp by remember(assetId) { mutableFloatStateOf(0f) }
+    var hostOriginInRootPx by remember(assetId) { mutableStateOf(Offset.Zero) }
+    var lastBoundaryJumpMs by remember(assetId) { mutableLongStateOf(0L) }
+    var lastBadgeKey by remember(assetId) {
+        mutableStateOf(resolveImageWrapBadgeKey(imgWrap, effW, imgWrapXPct))
+    }
+
     LaunchedEffect(effW, wrapPinching) {
         if (!wrapPinching) {
             livePct = effW.toFloat()
         }
     }
-
-    val imgWeight = (livePct.coerceIn(20f, 65f)) / 100f
-    val txtWeight = (1f - imgWeight).coerceAtLeast(0.35f)
-    val density = LocalDensity.current
-    val gapPx = with(density) { 12.dp.toPx() }
-    val overflowSlackPx = with(density) { 6.dp.toPx() }
-    var rowWidthPx by remember(assetId) { mutableIntStateOf(0) }
-    var imgHeightPx by remember(assetId) { mutableIntStateOf(0) }
-    val textMeasurer = rememberTextMeasurer()
-    val bodyStyle = MaterialTheme.typography.bodyLarge
 
     val fullAnnotated = remember(wrappedMarkdownText, accent, codeBg, highlightBg) {
         if (wrappedMarkdownText.isNullOrEmpty()) {
@@ -1118,154 +1163,192 @@ private fun PreviewImageWithSquareWrapBlock(
         }
     }
 
-    val sideWidthPx = if (isWrappedWithText && rowWidthPx > 0) {
-        ((rowWidthPx - gapPx).coerceAtLeast(1f) * (txtWeight / (imgWeight + txtWeight)))
-            .roundToInt()
-            .coerceAtLeast(1)
-    } else {
-        0
-    }
-
-    val (sideText, overflowBelowText) = remember(
-        fullAnnotated,
-        bodyStyle,
-        isWrappedWithText,
-        rowWidthPx,
-        imgHeightPx,
-        sideWidthPx,
-        overflowSlackPx,
-    ) {
-        if (!isWrappedWithText || rowWidthPx <= 0 || imgHeightPx <= 0 || sideWidthPx <= 40 || fullAnnotated.isEmpty()) {
-            fullAnnotated to null
-        } else {
-            val layoutResult = textMeasurer.measure(
-                text = fullAnnotated,
-                style = bodyStyle,
-                constraints = Constraints(maxWidth = sideWidthPx),
-            )
-            val thresholdY = imgHeightPx.toFloat() + overflowSlackPx
-            var splitLine = -1
-            for (line in 0 until layoutResult.lineCount) {
-                if (layoutResult.getLineBottom(line) > thresholdY) {
-                    splitLine = line
-                    break
-                }
-            }
-            if (splitLine in 1 until layoutResult.lineCount) {
-                val charSplit = layoutResult.getLineStart(splitLine).coerceIn(1, fullAnnotated.length)
-                if (charSplit < fullAnnotated.length) {
-                    var topEnd = charSplit
-                    while (topEnd > 0 && fullAnnotated.text[topEnd - 1] == '\n') {
-                        topEnd--
-                    }
-                    var botStart = charSplit
-                    if (botStart < fullAnnotated.length && fullAnnotated.text[botStart] == '\n') {
-                        botStart++
-                    }
-                    if (topEnd > 0 && botStart < fullAnnotated.length) {
-                        fullAnnotated.subSequence(0, topEnd) to fullAnnotated.subSequence(botStart, fullAnnotated.length)
-                    } else {
-                        fullAnnotated to null
-                    }
-                } else {
-                    fullAnnotated to null
-                }
-            } else {
-                fullAnnotated to null
-            }
+    val fallbackTextHeightDp = remember(wrappedMarkdownText) {
+        val raw = wrappedMarkdownText.orEmpty()
+        if (raw.isBlank()) 0f else {
+            val estLines = raw.split('\n').sumOf { ln -> max(1, (ln.length + 17) / 18) }
+            (estLines * 24f).coerceAtLeast(24f)
         }
     }
+    val effectiveTextHeightDp = if (actualTextBottomDp > 1f) actualTextBottomDp else fallbackTextHeightDp
 
-    Column(
+    val latestImgW by rememberUpdatedState(effW)
+    val latestImgWrap by rememberUpdatedState(imgWrap)
+    val latestImgWrapY by rememberUpdatedState(imgWrapYDp)
+    val latestIsWrappedWithText by rememberUpdatedState(isWrappedWithText)
+    val latestTextHeightDp by rememberUpdatedState(effectiveTextHeightDp)
+    val latestHasPrev by rememberUpdatedState(hasPrevPlainText)
+    val latestHasNext by rememberUpdatedState(hasNextPlainText)
+    val latestCanUp by rememberUpdatedState(canMoveUp)
+    val latestHostOrigin by rememberUpdatedState(hostOriginInRootPx)
+    val latestOnContinuous by rememberUpdatedState(onContinuousPlacementChange)
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .onSizeChanged { rowWidthPx = it.width },
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .onGloballyPositioned { coords ->
+                hostOriginInRootPx = coords.positionInRoot()
+            },
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = if (isWrappedWithText) Arrangement.spacedBy(12.dp) else Arrangement.Center,
-            verticalAlignment = Alignment.Top,
-        ) {
-            @Composable
-            fun ImgSlot(slotMod: Modifier, fillWidth: Boolean) {
-                Box(
-                    modifier = slotMod.onSizeChanged { imgHeightPx = it.height },
-                    contentAlignment = when (imgWrap) {
-                        "left" -> Alignment.CenterStart
-                        "right" -> Alignment.CenterEnd
-                        else -> Alignment.Center
-                    },
-                ) {
-                    InlineAssetImageBlock(
-                        assetId = assetId,
-                        vault = vault,
-                        onClick = onPreviewAsset,
-                        widthFraction = if (fillWidth) 1f else (effW / 100f),
-                        wrapMode = if (isSideAligned) imgWrap else "none",
-                        fillContainerWidth = fillWidth,
-                        initialWidthPercent = effW,
-                        ocrBusy = ocrBusy,
-                        isSelected = isSelected,
-                        onSelect = onSelect,
-                        readOnly = readOnly,
-                        canMoveUp = canMoveUp,
-                        canMoveDown = canMoveDown,
-                        onDragStart = onDragStart,
-                        onResizeStart = onResizeStart,
-                        onLivePctChange = { pct, active ->
-                            wrapPinching = active
-                            livePct = pct.coerceIn(20f, if (isSideAligned) 65f else 100f)
-                        },
-                        onResizeChange = onResizeChange,
-                        onWrapChange = onWrapChange,
-                        onMoveUp = onMoveUp,
-                        onMoveDown = onMoveDown,
-                        onLongPressOcr = onLongPressOcr,
-                    )
-                }
-            }
+        val containerMaxWidth = maxWidth
+        val containerWidthDp = containerMaxWidth.value.coerceAtLeast(120f)
+        val containerWidthPx = with(density) { containerMaxWidth.toPx() }.coerceAtLeast(120f)
+        val imgCardHeightDp = with(density) { imgHeightPx.toDp() }
+        val minImgSlotHeightDp = maxOf(56.dp, imgCardHeightDp)
 
-            if (isWrappedWithText) {
-                if (imgWrap == "left") {
-                    key("img") { ImgSlot(Modifier.weight(imgWeight), fillWidth = true) }
-                    key("side_txt") {
-                        WikiLinkAnnotatedText(
-                            text = sideText,
-                            style = bodyStyle,
-                            color = textColor,
-                            onOpenWikiLink = onOpenWikiLink,
-                            onFallbackClick = onFallbackTextClick,
-                            modifier = Modifier.weight(txtWeight),
-                        )
-                    }
-                } else {
-                    key("side_txt") {
-                        WikiLinkAnnotatedText(
-                            text = sideText,
-                            style = bodyStyle,
-                            color = textColor,
-                            onOpenWikiLink = onOpenWikiLink,
-                            onFallbackClick = onFallbackTextClick,
-                            modifier = Modifier.weight(txtWeight),
-                        )
-                    }
-                    key("img") { ImgSlot(Modifier.weight(imgWeight), fillWidth = true) }
-                }
+        val liveLeftPct = if (isWrappedWithText) {
+            if (wrapPinching && imgWrapXPct != null) {
+                val baseCenter = effectiveImageWrapLeftPct(effW, imgWrap, imgWrapXPct) + effW * 0.5f
+                (baseCenter - livePct * 0.5f).coerceIn(0f, (100f - livePct).coerceAtLeast(0f))
             } else {
-                key("img") { ImgSlot(Modifier.fillMaxWidth(), fillWidth = false) }
+                effectiveImageWrapLeftPct(livePct.roundToInt(), imgWrap, imgWrapXPct)
             }
+        } else {
+            ((100f - livePct) * 0.5f).coerceAtLeast(0f)
+        }
+        val liveYDp = if (isWrappedWithText) (imgWrapYDp ?: 0).coerceIn(0, 4000) else 0
+        val cardWidthFraction = (livePct / 100f).coerceIn(0.20f, if (isSideAligned) 0.65f else 1f)
+        val cardWidthDp = containerMaxWidth * cardWidthFraction
+        val xOffsetDp = (containerMaxWidth * (liveLeftPct / 100f))
+            .coerceIn(0.dp, (containerMaxWidth - cardWidthDp).coerceAtLeast(0.dp))
+        val yOffsetDp = liveYDp.dp
+        val minContainerHeightDp = maxOf(minImgSlotHeightDp, yOffsetDp + minImgSlotHeightDp)
+
+        val exclusionBox = if (isWrappedWithText) {
+            val imgWidthPx = containerWidthPx * cardWidthFraction
+            val imgLeftPx = (containerWidthPx * (liveLeftPct / 100f))
+                .coerceIn(0f, (containerWidthPx - imgWidthPx).coerceAtLeast(0f))
+            val imgTopPx = with(density) { yOffsetDp.toPx() }
+            val safeImgH = max(imgHeightPx.toFloat(), with(density) { 56.dp.toPx() })
+            computeFourSidedExclusionBox(
+                containerWidthPx = containerWidthPx,
+                imgLeftPx = imgLeftPx,
+                imgTopPx = imgTopPx,
+                imgWidthPx = imgWidthPx,
+                imgHeightPx = safeImgH,
+                gapXPx = with(density) { FOUR_SIDED_WRAP_GAP_X_DP.dp.toPx() },
+                gapYPx = with(density) { FOUR_SIDED_WRAP_GAP_Y_DP.dp.toPx() },
+                minSideColPx = with(density) { FOUR_SIDED_MIN_SIDE_COL_DP.dp.toPx() },
+            )
+        } else {
+            null
         }
 
-        if (isWrappedWithText && overflowBelowText != null && overflowBelowText.isNotEmpty()) {
-            WikiLinkAnnotatedText(
-                text = overflowBelowText,
-                style = bodyStyle,
-                color = textColor,
-                onOpenWikiLink = onOpenWikiLink,
-                onFallbackClick = onFallbackTextClick,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        val continuousDragCallback: ((Offset, Float, Float) -> String?)? = if (!readOnly && onContinuousPlacementChange != null) {
+            { fingerInRoot, grabRatioX, grabOffsetYPx ->
+                val effWForGrab = if (latestImgW > 65) 45 else latestImgW.coerceIn(20, 65)
+                val wrappedCardWidthPx = containerWidthPx * (effWForGrab / 100f)
+                val desiredLeftPx = fingerInRoot.x - latestHostOrigin.x - wrappedCardWidthPx * grabRatioX
+                val desiredTopPx = fingerInRoot.y - latestHostOrigin.y - grabOffsetYPx
+                val desiredLeftDp = with(density) { desiredLeftPx.toDp().value }
+                val desiredTopDp = with(density) { desiredTopPx.toDp().value }
+
+                val rawPlacement = computeContinuousMobileWrapPlacement(
+                    desiredLeftDp = desiredLeftDp,
+                    desiredTopDp = desiredTopDp,
+                    containerWidthDp = containerWidthDp,
+                    currentWidthPercent = latestImgW,
+                    currentWrapMode = latestImgWrap,
+                    hasPairedText = latestIsWrappedWithText,
+                    pairedTextHeightDp = latestTextHeightDp,
+                    hasPrevText = latestHasPrev,
+                    hasNextText = latestHasNext,
+                    canMoveUpSegment = latestCanUp,
+                    canMoveDownSegment = false,
+                )
+
+                val nowMs = SystemClock.uptimeMillis()
+                val placement = if (
+                    rawPlacement.boundaryAction != MobileWrapBoundaryAction.STAY &&
+                    nowMs - lastBoundaryJumpMs < 150L
+                ) {
+                    rawPlacement.copy(
+                        boundaryAction = MobileWrapBoundaryAction.STAY,
+                        wrapMode = if (latestImgWrap == "left" || latestImgWrap == "right") latestImgWrap else rawPlacement.wrapMode,
+                        wrapYDp = latestImgWrapY ?: 0,
+                    )
+                } else {
+                    if (rawPlacement.boundaryAction != MobileWrapBoundaryAction.STAY) {
+                        lastBoundaryJumpMs = nowMs
+                    }
+                    rawPlacement
+                }
+
+                if (placement.badgeKey != lastBadgeKey || placement.boundaryAction != MobileWrapBoundaryAction.STAY) {
+                    lastBadgeKey = placement.badgeKey
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                latestOnContinuous?.invoke(placement)
+                placement.badgeKey
+            }
+        } else {
+            null
+        }
+
+        if (isWrappedWithText) {
+            key("side_txt") {
+                FourSidedWrappedPreviewText(
+                    annotatedText = fullAnnotated,
+                    style = bodyStyle,
+                    textColor = textColor,
+                    containerWidthPx = containerWidthPx,
+                    exclusionBox = exclusionBox,
+                    minHeightDp = minContainerHeightDp,
+                    onOpenWikiLink = onOpenWikiLink,
+                    onFallbackClick = onFallbackTextClick,
+                    onTextBottomDpChanged = { actualTextBottomDp = it },
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = minImgSlotHeightDp),
+                contentAlignment = Alignment.Center,
+            ) {}
+        }
+
+        key("img") {
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(xOffsetDp.roundToPx(), yOffsetDp.roundToPx()) }
+                    .width(cardWidthDp)
+                    .onSizeChanged { imgHeightPx = it.height },
+                contentAlignment = when (imgWrap) {
+                    "left" -> Alignment.CenterStart
+                    "right" -> Alignment.CenterEnd
+                    else -> Alignment.Center
+                },
+            ) {
+                InlineAssetImageBlock(
+                    assetId = assetId,
+                    vault = vault,
+                    onClick = onPreviewAsset,
+                    widthFraction = 1f,
+                    wrapMode = if (isSideAligned) imgWrap else "none",
+                    wrapXPct = imgWrapXPct,
+                    fillContainerWidth = true,
+                    initialWidthPercent = effW,
+                    ocrBusy = ocrBusy,
+                    isSelected = isSelected,
+                    onSelect = onSelect,
+                    readOnly = readOnly,
+                    canMoveUp = canMoveUp,
+                    canMoveDown = canMoveDown,
+                    onDragStart = onDragStart,
+                    onResizeStart = onResizeStart,
+                    onLivePctChange = { pct, active ->
+                        wrapPinching = active
+                        livePct = pct.coerceIn(20f, if (isSideAligned) 65f else 100f)
+                    },
+                    onResizeChange = onResizeChange,
+                    onWrapChange = onWrapChange,
+                    onContinuousDragFingerInRoot = continuousDragCallback,
+                    onMoveUp = onMoveUp,
+                    onMoveDown = onMoveDown,
+                    onLongPressOcr = onLongPressOcr,
+                )
+            }
         }
     }
 }
