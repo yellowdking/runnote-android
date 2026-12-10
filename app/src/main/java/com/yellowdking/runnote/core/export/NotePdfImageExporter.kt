@@ -83,17 +83,17 @@ object NotePdfImageExporter {
     private const val A4_MARGIN_BOTTOM_PX: Int = 96
     private const val A4_SLICE_MAX_HEIGHT_PX: Int = A4_HEIGHT_PX - A4_MARGIN_TOP_PX - A4_MARGIN_BOTTOM_PX // 1570
 
-    private const val COLOR_PAPER_BG: Int = 0xFFF7FCFC.toInt()
-    private const val COLOR_CARD_BG: Int = 0xFFEBF5F5.toInt()
-    private const val COLOR_TABLE_HEAD_BG: Int = 0xFFE1EFEF.toInt()
-    private const val COLOR_BORDER: Int = 0xFFC9E0E1.toInt()
-    private const val COLOR_TEXT_PRIMARY: Int = 0xFF142A2E.toInt()
-    private const val COLOR_TEXT_SECONDARY: Int = 0xFF47666B.toInt()
-    private const val COLOR_TEXT_MUTED: Int = 0xFF7B999E.toInt()
+    private const val COLOR_PAPER_BG: Int = 0xFFE8EFEF.toInt()
+    private const val COLOR_CARD_BG: Int = 0xFFDFE9EA.toInt()
+    private const val COLOR_TABLE_HEAD_BG: Int = 0xFFD5E1E2.toInt()
+    private const val COLOR_BORDER: Int = 0xFFAABEC1.toInt()
+    private const val COLOR_TEXT_PRIMARY: Int = 0xFF162A2E.toInt()
+    private const val COLOR_TEXT_SECONDARY: Int = 0xFF415B60.toInt()
+    private const val COLOR_TEXT_MUTED: Int = 0xFF688287.toInt()
     private const val COLOR_ACCENT: Int = 0xFF2E8B8A.toInt()
-    private const val COLOR_ACCENT_SOFT: Int = 0xFFDCF2F1.toInt()
+    private const val COLOR_ACCENT_SOFT: Int = 0xFFCBE4E3.toInt()
     private const val COLOR_HIGHLIGHT_BG: Int = 0x47C4884E
-    private const val COLOR_CODE_BG: Int = 0xFFE3EFEF.toInt()
+    private const val COLOR_CODE_BG: Int = 0xFFD1DDDE.toInt()
     private const val COLOR_PDF_BADGE: Int = 0xFFC6585A.toInt()
     private const val COLOR_AMBER: Int = 0xFFC4884E.toInt()
     private const val COLOR_BLUE: Int = 0xFF387CA6.toInt()

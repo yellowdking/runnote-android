@@ -43,7 +43,7 @@ data class MorandiColor(
 }
 
 val MorandiPalette: List<MorandiColor> = listOf(
-    MorandiColor("ink", "墨", "#142A2E", "#E6F4F5", Color(0xFF142A2E), Color(0xFFE6F4F5)),
+    MorandiColor("ink", "墨", "#162A2E", "#E6F4F5", Color(0xFF162A2E), Color(0xFFE6F4F5)),
     MorandiColor("jade", "玉", "#2E8B8A", "#5CC6C4", Color(0xFF2E8B8A), Color(0xFF5CC6C4)),
     MorandiColor("blue", "蓝", "#387CA6", "#66B0DC", Color(0xFF387CA6), Color(0xFF66B0DC)),
     MorandiColor("amber", "琥", "#C4884E", "#E0A36A", Color(0xFFC4884E), Color(0xFFE0A36A)),
@@ -103,23 +103,23 @@ object RunNoteRadii {
 
 val LightRunNoteColors = RunNoteColors(
     isDark = false,
-    bgApp = Color(0xFFEDF5F5),
-    bgSidebar = Color(0xFFE3EFEF),
-    bgSurface = Color(0xFFF7FCFC),
-    bgSurfaceHover = Color(0xFFECF6F6),
-    bgInset = Color(0xFFE6F2F2),
-    textPrimary = Color(0xFF142A2E),
-    textSecondary = Color(0xFF47666B),
-    textMuted = Color(0xFF7B999E),
+    bgApp = Color(0xFFDCE5E6),
+    bgSidebar = Color(0xFFD1DDDE),
+    bgSurface = Color(0xFFE8EFEF),
+    bgSurfaceHover = Color(0xFFDFE9EA),
+    bgInset = Color(0xFFD5E1E2),
+    textPrimary = Color(0xFF162A2E),
+    textSecondary = Color(0xFF415B60),
+    textMuted = Color(0xFF688287),
     accent = Color(0xFF2E8B8A),
-    accentSoft = Color(0xFFDCF2F1),
-    onAccent = Color(0xFFF5FFFF),
+    accentSoft = Color(0xFFCBE4E3),
+    onAccent = Color(0xFFEFF7F7),
     amber = Color(0xFFC4884E),
     danger = Color(0xFFC6585A),
     info = Color(0xFF387CA6),
     success = Color(0xFF2E8E7A),
-    border = Color(0xFFC2DBDC),
-    borderSubtle = Color(0xFFD5E6E7),
+    border = Color(0xFFAABEC1),
+    borderSubtle = Color(0xFFC0D0D2),
 )
 
 val DarkRunNoteColors = RunNoteColors(

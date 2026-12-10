@@ -85,10 +85,10 @@ class V494MediaPreviewJadeThemeTest {
     fun previewGesturesNoCloseXDownloadAndJadeIceThemeAreWiredInV494() {
         val root = resolveProjectRoot()
 
-        assertEquals("4.9.4", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.5", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 45"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.4""""))
+        assertTrue(gradleSrc.contains("versionCode = 46"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.5""""))
 
         val imgSupportSrc = File(
             root,
@@ -124,14 +124,14 @@ class V494MediaPreviewJadeThemeTest {
         assertTrue(fgXml.contains("#F4FEFE"))
 
         val themeKt = File(root, "app/src/main/java/com/yellowdking/runnote/ui/theme/RunNoteTheme.kt").readText(Charsets.UTF_8)
-        assertTrue(themeKt.contains("0xFFEDF5F5") && themeKt.contains("0xFF2E8B8A"))
+        assertTrue(themeKt.contains("0xFFDCE5E6") && themeKt.contains("0xFFE8EFEF") && themeKt.contains("0xFF2E8B8A"))
         assertTrue(themeKt.contains("0xFF0F1A1D") && themeKt.contains("0xFF5CC6C4"))
 
         val lightThemeXml = File(root, "app/src/main/res/values/themes.xml").readText(Charsets.UTF_8)
         val darkThemeXml = File(root, "app/src/main/res/values-night/themes.xml").readText(Charsets.UTF_8)
         val lightColorsXml = File(root, "app/src/main/res/values/colors.xml").readText(Charsets.UTF_8)
         val darkColorsXml = File(root, "app/src/main/res/values-night/colors.xml").readText(Charsets.UTF_8)
-        assertTrue(lightThemeXml.contains("#EDF5F5"))
+        assertTrue(lightThemeXml.contains("#DCE5E6"))
         assertTrue(darkThemeXml.contains("#0F1A1D"))
         assertTrue(lightColorsXml.contains("#2E8B8A"))
         assertTrue(darkColorsXml.contains("#5CC6C4"))
