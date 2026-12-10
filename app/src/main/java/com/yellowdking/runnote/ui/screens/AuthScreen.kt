@@ -24,7 +24,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.RestorePage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -55,6 +54,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.data.VaultStatus
+import com.yellowdking.runnote.ui.components.RunNoteBrandMark
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 
@@ -136,19 +136,26 @@ fun AuthScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(RunNoteRadii.card),
-                    color = if (isCorrupt) colors.danger.copy(alpha = 0.14f) else colors.accentSoft,
-                    modifier = Modifier.size(56.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (isCorrupt) Icons.Rounded.WarningAmber else Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = if (isCorrupt) colors.danger else colors.accent,
-                            modifier = Modifier.size(26.dp),
-                        )
+                if (isCorrupt) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.card),
+                        color = colors.danger.copy(alpha = 0.14f),
+                        modifier = Modifier.size(56.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = colors.danger,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
                     }
+                } else {
+                    RunNoteBrandMark(
+                        onBadge = true,
+                        modifier = Modifier.size(58.dp),
+                    )
                 }
 
                 Text(

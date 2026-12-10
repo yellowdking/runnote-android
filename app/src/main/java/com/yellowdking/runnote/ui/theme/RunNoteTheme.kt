@@ -43,17 +43,17 @@ data class MorandiColor(
 }
 
 val MorandiPalette: List<MorandiColor> = listOf(
-    MorandiColor("ink", "墨", "#2B3530", "#E7EFEA", Color(0xFF2B3530), Color(0xFFE7EFEA)),
-    MorandiColor("jade", "青", "#4B8B78", "#6BB39B", Color(0xFF4B8B78), Color(0xFF6BB39B)),
-    MorandiColor("blue", "蓝", "#4E7FA8", "#6FA2CC", Color(0xFF4E7FA8), Color(0xFF6FA2CC)),
-    MorandiColor("amber", "琥", "#C88A52", "#DFA26A", Color(0xFFC88A52), Color(0xFFDFA26A)),
+    MorandiColor("ink", "墨", "#142A2E", "#E6F4F5", Color(0xFF142A2E), Color(0xFFE6F4F5)),
+    MorandiColor("jade", "玉", "#2E8B8A", "#5CC6C4", Color(0xFF2E8B8A), Color(0xFF5CC6C4)),
+    MorandiColor("blue", "蓝", "#387CA6", "#66B0DC", Color(0xFF387CA6), Color(0xFF66B0DC)),
+    MorandiColor("amber", "琥", "#C4884E", "#E0A36A", Color(0xFFC4884E), Color(0xFFE0A36A)),
     MorandiColor("rose", "绛", "#C4686D", "#DC8388", Color(0xFFC4686D), Color(0xFFDC8388)),
     MorandiColor("plum", "梅", "#8772A8", "#A893C7", Color(0xFF8772A8), Color(0xFFA893C7)),
-    MorandiColor("bamboo", "竹", "#6C9A5E", "#86B778", Color(0xFF6C9A5E), Color(0xFF86B778)),
-    MorandiColor("stone", "石", "#8F9994", "#9FAEA7", Color(0xFF8F9994), Color(0xFF9FAEA7)),
+    MorandiColor("bamboo", "竹", "#549674", "#7BC29E", Color(0xFF549674), Color(0xFF7BC29E)),
+    MorandiColor("stone", "石", "#7B999E", "#94B5BA", Color(0xFF7B999E), Color(0xFF94B5BA)),
 )
 
-fun parseHexColor(hex: String?, fallback: Color = Color(0xFF4B8B78)): Color {
+fun parseHexColor(hex: String?, fallback: Color = Color(0xFF2E8B8A)): Color {
     val clean = hex?.trim()?.removePrefix("#").orEmpty()
     if (clean.length != 6 && clean.length != 8) return fallback
     return try {
@@ -103,44 +103,44 @@ object RunNoteRadii {
 
 val LightRunNoteColors = RunNoteColors(
     isDark = false,
-    bgApp = Color(0xFFF4F2EC),
-    bgSidebar = Color(0xFFECEAE2),
-    bgSurface = Color(0xFFFCFBF8),
-    bgSurfaceHover = Color(0xFFF5F3ED),
-    bgInset = Color(0xFFF0EFE9),
-    textPrimary = Color(0xFF232B27),
-    textSecondary = Color(0xFF5B6862),
-    textMuted = Color(0xFF8B9791),
-    accent = Color(0xFF4B8B78),
-    accentSoft = Color(0xFFE5F1EC),
-    onAccent = Color(0xFFFFFFFF),
-    amber = Color(0xFFC88A52),
-    danger = Color(0xFFC75D57),
-    info = Color(0xFF4D7FA8),
-    success = Color(0xFF4F9473),
-    border = Color(0xFFE0DDD3),
-    borderSubtle = Color(0xFFEAE7DF),
+    bgApp = Color(0xFFEDF5F5),
+    bgSidebar = Color(0xFFE3EFEF),
+    bgSurface = Color(0xFFF7FCFC),
+    bgSurfaceHover = Color(0xFFECF6F6),
+    bgInset = Color(0xFFE6F2F2),
+    textPrimary = Color(0xFF142A2E),
+    textSecondary = Color(0xFF47666B),
+    textMuted = Color(0xFF7B999E),
+    accent = Color(0xFF2E8B8A),
+    accentSoft = Color(0xFFDCF2F1),
+    onAccent = Color(0xFFF5FFFF),
+    amber = Color(0xFFC4884E),
+    danger = Color(0xFFC6585A),
+    info = Color(0xFF387CA6),
+    success = Color(0xFF2E8E7A),
+    border = Color(0xFFC2DBDC),
+    borderSubtle = Color(0xFFD5E6E7),
 )
 
 val DarkRunNoteColors = RunNoteColors(
     isDark = true,
-    bgApp = Color(0xFF161B19),
-    bgSidebar = Color(0xFF1B221F),
-    bgSurface = Color(0xFF212A26),
-    bgSurfaceHover = Color(0xFF28332E),
-    bgInset = Color(0xFF181F1C),
-    textPrimary = Color(0xFFE7EFEA),
-    textSecondary = Color(0xFF9FB0A7),
-    textMuted = Color(0xFF6B7D74),
-    accent = Color(0xFF6BB39B),
-    accentSoft = Color(0xFF22362F),
-    onAccent = Color(0xFF0F1715),
-    amber = Color(0xFFDFA26A),
-    danger = Color(0xFFE07B75),
-    info = Color(0xFF6EA1CB),
-    success = Color(0xFF6BB39B),
-    border = Color(0xFF2D3833),
-    borderSubtle = Color(0xFF252F2B),
+    bgApp = Color(0xFF0F1A1D),
+    bgSidebar = Color(0xFF132125),
+    bgSurface = Color(0xFF18292E),
+    bgSurfaceHover = Color(0xFF1F343A),
+    bgInset = Color(0xFF122024),
+    textPrimary = Color(0xFFE6F4F5),
+    textSecondary = Color(0xFF94B5BA),
+    textMuted = Color(0xFF5F8086),
+    accent = Color(0xFF5CC6C4),
+    accentSoft = Color(0xFF193A3D),
+    onAccent = Color(0xFF0A1A1D),
+    amber = Color(0xFFE0A36A),
+    danger = Color(0xFFE0787B),
+    info = Color(0xFF66B0DC),
+    success = Color(0xFF58C4A8),
+    border = Color(0xFF29424A),
+    borderSubtle = Color(0xFF1E3238),
 )
 
 val LocalRunNoteColors = staticCompositionLocalOf { LightRunNoteColors }

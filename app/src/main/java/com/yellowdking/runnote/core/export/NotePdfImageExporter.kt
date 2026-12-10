@@ -83,20 +83,20 @@ object NotePdfImageExporter {
     private const val A4_MARGIN_BOTTOM_PX: Int = 96
     private const val A4_SLICE_MAX_HEIGHT_PX: Int = A4_HEIGHT_PX - A4_MARGIN_TOP_PX - A4_MARGIN_BOTTOM_PX // 1570
 
-    private const val COLOR_PAPER_BG: Int = 0xFFFCFBF8.toInt()
-    private const val COLOR_CARD_BG: Int = 0xFFF3F1EA.toInt()
-    private const val COLOR_TABLE_HEAD_BG: Int = 0xFFECE9DF.toInt()
-    private const val COLOR_BORDER: Int = 0xFFE0DDD3.toInt()
-    private const val COLOR_TEXT_PRIMARY: Int = 0xFF232B27.toInt()
-    private const val COLOR_TEXT_SECONDARY: Int = 0xFF5B6862.toInt()
-    private const val COLOR_TEXT_MUTED: Int = 0xFF8B9791.toInt()
-    private const val COLOR_ACCENT: Int = 0xFF4B8B78.toInt()
-    private const val COLOR_ACCENT_SOFT: Int = 0xFFE5F1EC.toInt()
-    private const val COLOR_HIGHLIGHT_BG: Int = 0x47C88A52
-    private const val COLOR_CODE_BG: Int = 0xFFEAE7DF.toInt()
-    private const val COLOR_PDF_BADGE: Int = 0xFFE05248.toInt()
-    private const val COLOR_AMBER: Int = 0xFFC88A52.toInt()
-    private const val COLOR_BLUE: Int = 0xFF3B7DD8.toInt()
+    private const val COLOR_PAPER_BG: Int = 0xFFF7FCFC.toInt()
+    private const val COLOR_CARD_BG: Int = 0xFFEBF5F5.toInt()
+    private const val COLOR_TABLE_HEAD_BG: Int = 0xFFE1EFEF.toInt()
+    private const val COLOR_BORDER: Int = 0xFFC9E0E1.toInt()
+    private const val COLOR_TEXT_PRIMARY: Int = 0xFF142A2E.toInt()
+    private const val COLOR_TEXT_SECONDARY: Int = 0xFF47666B.toInt()
+    private const val COLOR_TEXT_MUTED: Int = 0xFF7B999E.toInt()
+    private const val COLOR_ACCENT: Int = 0xFF2E8B8A.toInt()
+    private const val COLOR_ACCENT_SOFT: Int = 0xFFDCF2F1.toInt()
+    private const val COLOR_HIGHLIGHT_BG: Int = 0x47C4884E
+    private const val COLOR_CODE_BG: Int = 0xFFE3EFEF.toInt()
+    private const val COLOR_PDF_BADGE: Int = 0xFFC6585A.toInt()
+    private const val COLOR_AMBER: Int = 0xFFC4884E.toInt()
+    private const val COLOR_BLUE: Int = 0xFF387CA6.toInt()
 
     private val INLINE_IMG_RE = Regex("""!\[([^\]]*)\]\(asset://([A-Za-z0-9_-]+)\)""")
     private val INLINE_VOICE_RE = Regex("""!\[([^\]]*)\]\(voice://([A-Za-z0-9_-]+)\)""")

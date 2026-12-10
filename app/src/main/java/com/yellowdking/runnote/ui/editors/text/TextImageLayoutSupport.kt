@@ -19,8 +19,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -61,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -159,6 +158,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -1796,7 +1796,7 @@ internal fun FullscreenImagePreviewDialog(
             BackHandler { latestOnDismiss() }
             Surface(
                 modifier = Modifier.fillMaxSize(),
-                color = Color.Black.copy(alpha = 0.94f),
+                color = Color(0xFF081418).copy(alpha = 0.94f),
             ) {
                 FullscreenImagePreviewBody(
                     item = item,
@@ -1818,7 +1818,7 @@ internal fun FullscreenImagePreviewDialog(
             ConfigureEdgeToEdgeDialogWindow()
             Surface(
                 modifier = Modifier.fillMaxSize(),
-                color = Color.Black.copy(alpha = 0.94f),
+                color = Color(0xFF081418).copy(alpha = 0.94f),
             ) {
                 FullscreenImagePreviewBody(
                     item = item,
@@ -1827,6 +1827,192 @@ internal fun FullscreenImagePreviewDialog(
                     onRectify = onRectify,
                     onMessage = onMessage,
                 )
+            }
+        }
+    }
+}
+
+internal data class PreviewTransformState(
+    val scale: Float,
+    val offset: Offset,
+)
+
+internal fun clampPreviewOffsetForScale(
+    rawOffset: Offset,
+    targetScale: Float,
+    stageSize: IntSize,
+): Offset {
+    if (targetScale <= 1f || stageSize.width <= 0 || stageSize.height <= 0) {
+        return Offset.Zero
+    }
+    val maxX = stageSize.width * (targetScale - 1f) * 0.5f
+    val maxY = stageSize.height * (targetScale - 1f) * 0.5f
+    return Offset(
+        x = rawOffset.x.coerceIn(-maxX, maxX),
+        y = rawOffset.y.coerceIn(-maxY, maxY),
+    )
+}
+
+internal fun computePreviewPinchTransform(
+    currentScale: Float,
+    currentOffset: Offset,
+    centroid: Offset,
+    pan: Offset,
+    zoom: Float,
+    stageSize: IntSize,
+    minScale: Float = 1f,
+    maxScale: Float = 5f,
+): PreviewTransformState {
+    val safePrev = currentScale.coerceIn(minScale, maxScale)
+    val safeZoom = if (zoom.isFinite() && zoom > 0f) zoom else 1f
+    val nextScale = (safePrev * safeZoom).coerceIn(minScale, maxScale)
+    if (nextScale <= 1.01f || stageSize.width <= 0 || stageSize.height <= 0) {
+        return PreviewTransformState(scale = nextScale, offset = Offset.Zero)
+    }
+    val actualZoom = nextScale / safePrev
+    val center = Offset(stageSize.width * 0.5f, stageSize.height * 0.5f)
+    val relCentroid = centroid - center - currentOffset
+    val rawOffset = currentOffset + pan - relCentroid * (actualZoom - 1f)
+    return PreviewTransformState(
+        scale = nextScale,
+        offset = clampPreviewOffsetForScale(rawOffset, nextScale, stageSize),
+    )
+}
+
+internal fun sniffImageMimeAndExt(bytes: ByteArray, declaredMime: String): Pair<String, String> {
+    if (bytes.size >= 6) {
+        val h6 = String(bytes, 0, 6, Charsets.US_ASCII)
+        if (h6 == "GIF87a" || h6 == "GIF89a") {
+            return "image/gif" to "gif"
+        }
+    }
+    if (bytes.size >= 8 &&
+        bytes[0] == 0x89.toByte() &&
+        bytes[1] == 0x50.toByte() &&
+        bytes[2] == 0x4E.toByte() &&
+        bytes[3] == 0x47.toByte()
+    ) {
+        return "image/png" to "png"
+    }
+    if (bytes.size >= 3 &&
+        bytes[0] == 0xFF.toByte() &&
+        bytes[1] == 0xD8.toByte() &&
+        bytes[2] == 0xFF.toByte()
+    ) {
+        return "image/jpeg" to "jpg"
+    }
+    if (bytes.size >= 12 &&
+        bytes[0] == 'R'.code.toByte() &&
+        bytes[1] == 'I'.code.toByte() &&
+        bytes[2] == 'F'.code.toByte() &&
+        bytes[3] == 'F'.code.toByte() &&
+        bytes[8] == 'W'.code.toByte() &&
+        bytes[9] == 'E'.code.toByte() &&
+        bytes[10] == 'B'.code.toByte() &&
+        bytes[11] == 'P'.code.toByte()
+    ) {
+        return "image/webp" to "webp"
+    }
+    val clean = declaredMime.substringBefore(';').trim().lowercase()
+    return when {
+        clean.contains("gif") -> "image/gif" to "gif"
+        clean.contains("jpeg") || clean.contains("jpg") -> "image/jpeg" to "jpg"
+        clean.contains("webp") -> "image/webp" to "webp"
+        else -> "image/png" to "png"
+    }
+}
+
+private fun Modifier.fullscreenPreviewGestures(
+    key1: Any,
+    getScale: () -> Float,
+    onSingleTap: () -> Unit,
+    onDoubleTap: (Offset) -> Unit,
+    onTransform: (centroid: Offset, pan: Offset, zoom: Float) -> Unit,
+): Modifier = this.pointerInput(key1) {
+    val touchSlopPx = viewConfiguration.touchSlop
+    val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis
+    val doubleTapSlopPx = 48.dp.toPx()
+    var lastTapUpMs = 0L
+    var lastTapPos = Offset.Zero
+
+    awaitEachGesture {
+        val firstDown = awaitFirstDown(requireUnconsumed = false)
+        if (firstDown.isConsumed) return@awaitEachGesture
+
+        var hadMultiTouch = false
+        var didTransform = false
+        var pastTouchSlop = false
+        var prevCentroid = firstDown.position
+        var prevSpan = 0f
+        var prevSinglePos = firstDown.position
+        var lastUpPos = firstDown.position
+
+        while (true) {
+            val event = awaitPointerEvent()
+            val pressed = event.changes.filter { it.pressed }
+            if (pressed.isEmpty()) {
+                val up = event.changes.firstOrNull { it.id == firstDown.id } ?: event.changes.firstOrNull()
+                if (up != null) lastUpPos = up.position
+                if (!hadMultiTouch && !didTransform && !pastTouchSlop && up != null && !up.isConsumed) {
+                    up.consume()
+                    val now = SystemClock.uptimeMillis()
+                    val isSecondTap =
+                        lastTapUpMs > 0L &&
+                            (now - lastTapUpMs) <= doubleTapTimeoutMs &&
+                            (lastUpPos - lastTapPos).getDistance() <= doubleTapSlopPx
+                    if (isSecondTap) {
+                        lastTapUpMs = 0L
+                        onDoubleTap(lastUpPos)
+                    } else {
+                        lastTapUpMs = now
+                        lastTapPos = lastUpPos
+                        onSingleTap()
+                    }
+                }
+                break
+            }
+
+            if (pressed.size >= 2) {
+                hadMultiTouch = true
+                didTransform = true
+                var sumX = 0f
+                var sumY = 0f
+                for (p in pressed) {
+                    sumX += p.position.x
+                    sumY += p.position.y
+                }
+                val centroid = Offset(sumX / pressed.size, sumY / pressed.size)
+                var spanSum = 0f
+                for (p in pressed) {
+                    spanSum += (p.position - centroid).getDistance()
+                }
+                val curSpan = (spanSum / pressed.size) * 2f
+
+                if (prevSpan > 1f && curSpan > 1f) {
+                    val zoom = curSpan / prevSpan
+                    val pan = centroid - prevCentroid
+                    onTransform(centroid, pan, zoom)
+                }
+                prevCentroid = centroid
+                prevSpan = curSpan
+                pressed.forEach { it.consume() }
+            } else {
+                val single = pressed.firstOrNull { it.id == firstDown.id } ?: pressed[0]
+                if (!hadMultiTouch) {
+                    if (!pastTouchSlop && (single.position - firstDown.position).getDistance() >= touchSlopPx) {
+                        pastTouchSlop = true
+                    }
+                    if (pastTouchSlop) {
+                        didTransform = true
+                        if (getScale() > 1.02f) {
+                            val pan = single.position - prevSinglePos
+                            onTransform(single.position, pan, 1f)
+                            single.consume()
+                        }
+                    }
+                }
+                prevSinglePos = single.position
+                prevSpan = 0f
             }
         }
     }
@@ -1842,6 +2028,7 @@ private fun FullscreenImagePreviewBody(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val doubleTapWaitMs = androidx.compose.ui.platform.LocalViewConfiguration.current.doubleTapTimeoutMillis
     val assetState = rememberVaultAssetState(assetId = item.assetId, vault = vault, maxDim = 4096)
     val bitmap = assetState.bitmap
     val rawBytes = assetState.rawBytes
@@ -1849,17 +2036,13 @@ private fun FullscreenImagePreviewBody(
     var scale by remember(item.assetId) { mutableFloatStateOf(1f) }
     var offset by remember(item.assetId) { mutableStateOf(Offset.Zero) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
+    var pendingSingleTapJob by remember(item.assetId) { mutableStateOf<Job?>(null) }
 
-    fun clampOffsetForScale(rawOffset: Offset, targetScale: Float): Offset {
-        if (targetScale <= 1f || stageSize.width <= 0 || stageSize.height <= 0) {
-            return Offset.Zero
+    DisposableEffect(item.assetId) {
+        onDispose {
+            pendingSingleTapJob?.cancel()
+            pendingSingleTapJob = null
         }
-        val maxX = stageSize.width * (targetScale - 1f) * 0.5f
-        val maxY = stageSize.height * (targetScale - 1f) * 0.5f
-        return Offset(
-            x = rawOffset.x.coerceIn(-maxX, maxX),
-            y = rawOffset.y.coerceIn(-maxY, maxY),
-        )
     }
 
     Box(
@@ -1867,53 +2050,60 @@ private fun FullscreenImagePreviewBody(
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .onSizeChanged { stageSize = it }
-            .pointerInput(item.assetId) {
-                detectTapGestures(
-                    onDoubleTap = { tapPos ->
-                        val startScale = scale
-                        val startOffset = offset
-                        val targetScale = if (startScale > 1.08f) 1f else 2.4f
-                        val targetOffset = if (targetScale <= 1f || stageSize.width <= 0 || stageSize.height <= 0) {
-                            Offset.Zero
-                        } else {
-                            val cx = stageSize.width * 0.5f
-                            val cy = stageSize.height * 0.5f
-                            val focusShift = Offset(
-                                x = (cx - tapPos.x) * (targetScale - 1f),
-                                y = (cy - tapPos.y) * (targetScale - 1f),
-                            )
-                            clampOffsetForScale(focusShift, targetScale)
-                        }
-                        scope.launch {
-                            val anim = Animatable(0f)
-                            anim.animateTo(1f, animationSpec = tween(durationMillis = 190)) {
-                                val t = value
-                                scale = startScale + (targetScale - startScale) * t
-                                offset = Offset(
-                                    x = startOffset.x + (targetOffset.x - startOffset.x) * t,
-                                    y = startOffset.y + (targetOffset.y - startOffset.y) * t,
-                                )
-                            }
-                        }
-                    },
-                )
-            }
-            .pointerInput(item.assetId) {
-                detectTransformGestures { centroid, pan, zoom, _ ->
-                    val prevScale = scale
-                    val nextScale = (prevScale * zoom).coerceIn(1f, 4f)
-                    val actualZoom = if (prevScale > 0f) (nextScale / prevScale) else 1f
-                    scale = nextScale
-                    if (nextScale > 1f && stageSize.width > 0 && stageSize.height > 0) {
-                        val center = Offset(stageSize.width * 0.5f, stageSize.height * 0.5f)
-                        val relCentroid = centroid - center - offset
-                        val zoomedOffset = offset + pan - relCentroid * (actualZoom - 1f)
-                        offset = clampOffsetForScale(zoomedOffset, nextScale)
-                    } else {
-                        offset = Offset.Zero
+            .fullscreenPreviewGestures(
+                key1 = item.assetId,
+                getScale = { scale },
+                onSingleTap = {
+                    pendingSingleTapJob?.cancel()
+                    pendingSingleTapJob = scope.launch {
+                        delay(doubleTapWaitMs)
+                        onDismiss()
                     }
-                }
-            },
+                },
+                onDoubleTap = { tapPos ->
+                    pendingSingleTapJob?.cancel()
+                    pendingSingleTapJob = null
+                    val startScale = scale
+                    val startOffset = offset
+                    val targetScale = if (startScale > 1.08f) 1f else 2.4f
+                    val targetOffset = if (targetScale <= 1f || stageSize.width <= 0 || stageSize.height <= 0) {
+                        Offset.Zero
+                    } else {
+                        val cx = stageSize.width * 0.5f
+                        val cy = stageSize.height * 0.5f
+                        val focusShift = Offset(
+                            x = (cx - tapPos.x) * (targetScale - 1f),
+                            y = (cy - tapPos.y) * (targetScale - 1f),
+                        )
+                        clampPreviewOffsetForScale(focusShift, targetScale, stageSize)
+                    }
+                    scope.launch {
+                        val anim = Animatable(0f)
+                        anim.animateTo(1f, animationSpec = tween(durationMillis = 190)) {
+                            val t = value
+                            scale = startScale + (targetScale - startScale) * t
+                            offset = Offset(
+                                x = startOffset.x + (targetOffset.x - startOffset.x) * t,
+                                y = startOffset.y + (targetOffset.y - startOffset.y) * t,
+                            )
+                        }
+                    }
+                },
+                onTransform = { centroid, pan, zoom ->
+                    pendingSingleTapJob?.cancel()
+                    pendingSingleTapJob = null
+                    val next = computePreviewPinchTransform(
+                        currentScale = scale,
+                        currentOffset = offset,
+                        centroid = centroid,
+                        pan = pan,
+                        zoom = zoom,
+                        stageSize = stageSize,
+                    )
+                    scale = next.scale
+                    offset = next.offset
+                },
+            ),
     ) {
         if (bitmap != null) {
             Image(
@@ -1930,26 +2120,24 @@ private fun FullscreenImagePreviewBody(
                     ),
             )
         }
-        Row(
+        Surface(
             modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter)
+                .align(Alignment.TopEnd)
                 .padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            shape = RoundedCornerShape(RunNoteRadii.pill),
+            color = Color(0xFF10252A).copy(alpha = 0.74f),
+            border = BorderStroke(1.dp, Color(0xFF9EE4E4).copy(alpha = 0.24f)),
         ) {
-            IconButton(onClick = onDismiss) {
-                Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
-            }
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (onRectify != null && rawBytes != null && !assetState.isAnimatedGif) {
                     TextButton(
                         onClick = { onRectify(rawBytes, rawMime) },
                     ) {
-                        Text("区域矫正", color = Color.White)
+                        Text("区域矫正", color = Color(0xFFE6F4F5))
                     }
                 }
                 IconButton(onClick = {
@@ -1961,19 +2149,14 @@ private fun FullscreenImagePreviewBody(
                         onMessage(if (ok) "已保存到相册" else "保存失败")
                     }
                 }) {
-                    Icon(Icons.Rounded.Download, contentDescription = "保存", tint = Color.White)
+                    Icon(Icons.Rounded.Download, contentDescription = "保存", tint = Color(0xFFE6F4F5))
                 }
                 IconButton(onClick = {
                     val bytes = rawBytes ?: return@IconButton
-                    val ext = when {
-                        rawMime.contains("gif", ignoreCase = true) -> "gif"
-                        rawMime.contains("jpeg", ignoreCase = true) || rawMime.contains("jpg", ignoreCase = true) -> "jpg"
-                        rawMime.contains("webp", ignoreCase = true) -> "webp"
-                        else -> "png"
-                    }
-                    shareBytesAsFile(context, bytes, rawMime, "runnote_${item.assetId.take(8)}.$ext")
+                    val (resolvedMime, ext) = sniffImageMimeAndExt(bytes, rawMime)
+                    shareBytesAsFile(context, bytes, resolvedMime, "runnote_${item.assetId.take(8)}.$ext")
                 }) {
-                    Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
+                    Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color(0xFFE6F4F5))
                 }
             }
         }
@@ -1982,21 +2165,30 @@ private fun FullscreenImagePreviewBody(
 
 private fun saveImageToGallery(context: Context, bytes: ByteArray, mime: String, name: String): Boolean {
     return runCatching {
-        val ext = when {
-            mime.contains("gif", ignoreCase = true) -> "gif"
-            mime.contains("jpeg", ignoreCase = true) || mime.contains("jpg", ignoreCase = true) -> "jpg"
-            else -> "png"
-        }
+        val (resolvedMime, ext) = sniffImageMimeAndExt(bytes, mime)
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "$name.$ext")
-            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            put(MediaStore.Images.Media.MIME_TYPE, resolvedMime)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/RunNote")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return false
-        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+        val wrote = context.contentResolver.openOutputStream(uri)?.use {
+            it.write(bytes)
+            it.flush()
+            true
+        } ?: false
+        if (!wrote) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            context.contentResolver.update(uri, done, null, null)
+        }
         true
     }.getOrDefault(false)
 }

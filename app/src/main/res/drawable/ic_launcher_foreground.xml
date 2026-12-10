@@ -4,15 +4,27 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Warm rice-paper celadon jade seal emblem inside 34..74 safe zone -->
+    <!-- Subtle cool drop shadow beneath monogram -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FCFBF8"
-        android:strokeWidth="4.8"
+        android:strokeColor="#3A071E24"
+        android:strokeWidth="5.6"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M43,34h22a9,9 0 0,1 9,9v22a9,9 0 0,1 -9,9h-22a9,9 0 0,1 -9,-9v-22a9,9 0 0,1 9,-9z" />
+        android:pathData="M44.5,28.1 L44.5,83.1 M63.5,28.1 L63.5,83.1 M27.5,55.6 L80.5,55.6 M63.5,28.1 Q73.8,40.4 80.5,55.6 M27.5,55.6 Q34.2,70.8 44.5,83.1" />
+    <!-- Translucent ice-crystal wing facets -->
     <path
-        android:fillColor="#FCFBF8"
-        android:pathData="M54,47.5a6.5,6.5 0 1,0 0,13a6.5,6.5 0 1,0 0,-13z" />
+        android:fillColor="#4CE6FDFD"
+        android:pathData="M63.5,26.5 Q73.8,38.8 80.5,54.0 L63.5,54.0 Z" />
+    <path
+        android:fillColor="#3CD0F8FA"
+        android:pathData="M27.5,54.0 Q34.2,69.2 44.5,81.5 L44.5,54.0 Z" />
+    <!-- Luminous frosted-ice RunNote monogram strokes -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F4FEFE"
+        android:strokeWidth="5.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M44.5,26.5 L44.5,81.5 M63.5,26.5 L63.5,81.5 M27.5,54.0 L80.5,54.0 M63.5,26.5 Q73.8,38.8 80.5,54.0 M27.5,54.0 Q34.2,69.2 44.5,81.5" />
 </vector>

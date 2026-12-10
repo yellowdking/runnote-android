@@ -101,6 +101,7 @@ import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.SearchResult
 import com.yellowdking.runnote.ui.components.MorandiColorRow
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
+import com.yellowdking.runnote.ui.components.RunNoteBrandMark
 import com.yellowdking.runnote.ui.components.TagChip
 import com.yellowdking.runnote.ui.components.formatRelativeTime
 import com.yellowdking.runnote.ui.theme.MorandiPalette
@@ -181,13 +182,21 @@ fun NoteListScreen(
                     titleContentColor = colors.textPrimary,
                 ),
                 title = {
-                    Text(
-                        text = "润记",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RunNoteBrandMark(
+                            modifier = Modifier.size(24.dp),
+                        )
+                        Text(
+                            text = "润记",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 },
                 actions = {
                     IconButton(

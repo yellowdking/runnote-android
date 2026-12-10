@@ -2,6 +2,7 @@ package com.yellowdking.runnote.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,9 +38,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +82,67 @@ fun noteTypeIcon(type: String): ImageVector = when (type) {
     "topology" -> Icons.Rounded.Hub
     "voice" -> Icons.Rounded.GraphicEq
     else -> Icons.Rounded.Description
+}
+
+@Composable
+fun RunNoteBrandMark(
+    modifier: Modifier = Modifier,
+    tint: Color = RunNoteTheme.colors.accent,
+    onBadge: Boolean = false,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val sx = w / 108f
+        val sy = h / 108f
+        if (onBadge) {
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF7DD0CE), Color(0xFF2E8B8A), Color(0xFF154752)),
+                    start = Offset.Zero,
+                    end = Offset(w, h),
+                ),
+                cornerRadius = CornerRadius(24f * sx, 24f * sy),
+            )
+        }
+        val strokeCol = if (onBadge) Color(0xFFF4FEFE) else tint
+        val wingRight = Path().apply {
+            moveTo(63.5f * sx, 26.5f * sy)
+            quadraticTo(73.8f * sx, 38.8f * sy, 80.5f * sx, 54.0f * sy)
+            lineTo(63.5f * sx, 54.0f * sy)
+            close()
+        }
+        val wingLeft = Path().apply {
+            moveTo(27.5f * sx, 54.0f * sy)
+            quadraticTo(34.2f * sx, 69.2f * sy, 44.5f * sx, 81.5f * sy)
+            lineTo(44.5f * sx, 54.0f * sy)
+            close()
+        }
+        drawPath(wingRight, color = strokeCol.copy(alpha = if (onBadge) 0.28f else 0.22f))
+        drawPath(wingLeft, color = strokeCol.copy(alpha = if (onBadge) 0.22f else 0.16f))
+
+        val strokes = Path().apply {
+            moveTo(44.5f * sx, 26.5f * sy)
+            lineTo(44.5f * sx, 81.5f * sy)
+            moveTo(63.5f * sx, 26.5f * sy)
+            lineTo(63.5f * sx, 81.5f * sy)
+            moveTo(27.5f * sx, 54.0f * sy)
+            lineTo(80.5f * sx, 54.0f * sy)
+            moveTo(63.5f * sx, 26.5f * sy)
+            quadraticTo(73.8f * sx, 38.8f * sy, 80.5f * sx, 54.0f * sy)
+            moveTo(27.5f * sx, 54.0f * sy)
+            quadraticTo(34.2f * sx, 69.2f * sy, 44.5f * sx, 81.5f * sy)
+        }
+        drawPath(
+            path = strokes,
+            color = strokeCol,
+            style = Stroke(
+                width = (if (onBadge) 5.6f else 6.4f) * minOf(sx, sy),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            ),
+        )
+    }
 }
 
 @Composable
