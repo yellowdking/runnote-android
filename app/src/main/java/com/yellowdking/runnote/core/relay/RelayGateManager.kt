@@ -82,11 +82,11 @@ object RelayGateManager {
         defaultPort: Int = 0,
     ): String = when (normalizeMode(mode)) {
         MODE_OFFLINE -> "本地离线"
-        MODE_BUILTIN_CN -> "真·官方中继"
+        MODE_BUILTIN_CN -> "官方默认中继"
         MODE_CUSTOM -> {
             val cleanHost = customHost.trim()
             if (cleanHost.isEmpty()) {
-                "未配置自定义中继"
+                "未配置中继"
             } else if (cleanHost.startsWith("synctool://", ignoreCase = true)) {
                 "自定义中继"
             } else if ("://" in cleanHost) {
@@ -100,6 +100,6 @@ object RelayGateManager {
                 }
             }
         }
-        else -> "官方中继"
+        else -> "未配置中继"
     }
 }

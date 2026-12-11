@@ -2,6 +2,7 @@ package com.yellowdking.runnote
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
+import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.ui.editors.clampPreviewOffsetForScale
 import com.yellowdking.runnote.ui.editors.computePreviewPinchTransform
 import com.yellowdking.runnote.ui.editors.sniffImageMimeAndExt
@@ -85,10 +86,10 @@ class V494MediaPreviewJadeThemeTest {
     fun previewGesturesNoCloseXDownloadAndJadeIceThemeAreWiredInV494() {
         val root = resolveProjectRoot()
 
-        assertEquals("4.9.6", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.7", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 47"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.6""""))
+        assertTrue(gradleSrc.contains("versionCode = 48"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.7""""))
         assertTrue(gradleSrc.contains("enableV1Signing = true"))
         assertTrue(gradleSrc.contains("enableV2Signing = true"))
         assertTrue(gradleSrc.contains("enableV3Signing = true"))
@@ -147,5 +148,26 @@ class V494MediaPreviewJadeThemeTest {
         assertTrue(commonComponents.contains("fun RunNoteBrandMark("))
         assertTrue(authScreen.contains("RunNoteBrandMark("))
         assertTrue(noteListScreen.contains("RunNoteBrandMark("))
+
+        assertEquals("未配置中继", RelayGateManager.statusLabel("builtin"))
+        assertEquals("官方默认中继", RelayGateManager.statusLabel("builtin_cn"))
+
+        val relayCardSrc = File(root, "app/src/main/java/com/yellowdking/runnote/ui/components/RelayModeSelectorCard.kt").readText(Charsets.UTF_8)
+        val shareSheetSrc = File(root, "app/src/main/java/com/yellowdking/runnote/ui/sync/ShareSyncSheet.kt").readText(Charsets.UTF_8)
+        val settingsSrc = File(root, "app/src/main/java/com/yellowdking/runnote/ui/screens/SettingsScreen.kt").readText(Charsets.UTF_8)
+
+        assertTrue(relayCardSrc.contains("indication = null"))
+        for (tok in listOf("连接测试", "配置中继", "修改名称", "自建中继", "未配置中继", "官方默认中继")) {
+            assertTrue("Missing '$tok' in RelayModeSelectorCard.kt", relayCardSrc.contains(tok))
+        }
+        val cnPlain = byteArrayOf(0x31, 0x30, 0x30, 0x31, 0x78, 0x78, 0x62, 0x6f, 0x78).toString(Charsets.US_ASCII)
+        assertFalse(relayCardSrc.contains(cnPlain))
+        assertFalse(shareSheetSrc.contains(cnPlain))
+        assertFalse(settingsSrc.contains(cnPlain))
+
+        assertTrue(shareSheetSrc.contains("SyncRelayConfigCard("))
+        assertTrue(settingsSrc.contains("SyncRelayConfigCard("))
+        assertFalse(shareSheetSrc.contains("""options = listOf("builtin" to "官方默认""""))
+        assertFalse(settingsSrc.contains("RelayModeSelectorCard("))
     }
 }

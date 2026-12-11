@@ -71,7 +71,7 @@ class RelayAndParcelTest {
             val defSwitch = engine.useDefaultRelay("测试终端")
             assertTrue(defSwitch.ok)
             assertEquals(0L, defSwitch.latencyMs)
-            assertEquals("官方中继", defSwitch.statusText)
+            assertEquals("未配置中继", defSwitch.statusText)
             assertEquals("测试终端", engine.getRelayStatus().deviceLabel)
             assertFalse(engine.getRelayStatus().configured)
 

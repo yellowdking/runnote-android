@@ -59,7 +59,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.BuildConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
-import com.yellowdking.runnote.core.relay.RelayGateManager
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.LocalSnapshotInfo
 import com.yellowdking.runnote.data.RestoreResult
@@ -68,12 +67,10 @@ import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.data.VaultStatus
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
-import com.yellowdking.runnote.sync.RelayPingResult
 import com.yellowdking.runnote.sync.RelayStatus
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.PillToggleGroup
-import com.yellowdking.runnote.ui.components.RelayModeSelectorCard
-import com.yellowdking.runnote.ui.sync.RelayDeployGuideCard
+import com.yellowdking.runnote.ui.components.SyncRelayConfigCard
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
@@ -84,12 +81,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private fun relayModeKey(mode: RelayMode): String = when (mode) {
-    RelayMode.CUSTOM -> RelayGateManager.MODE_CUSTOM
-    RelayMode.BUILTIN_CN -> RelayGateManager.MODE_BUILTIN_CN
-    RelayMode.BUILTIN -> RelayGateManager.MODE_BUILTIN
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -130,7 +121,7 @@ fun SettingsScreen(
     var relayMode by remember { mutableStateOf(RelayMode.BUILTIN) }
     var customRelayUri by remember { mutableStateOf("") }
     var deviceLabel by remember { mutableStateOf(RelayConfig.DEFAULT_DEVICE_LABEL) }
-    var relayStatusText by remember { mutableStateOf("官方中继") }
+    var relayStatusText by remember { mutableStateOf("") }
     var relayPingOk by remember { mutableStateOf<Boolean?>(null) }
     var relayBusy by remember { mutableStateOf(false) }
 
@@ -149,12 +140,6 @@ fun SettingsScreen(
         relayStatus = st
         relayMode = st.mode
         deviceLabel = st.deviceLabel
-        relayStatusText = when {
-            st.mode == RelayMode.CUSTOM && st.customUriSet -> "自定义中继"
-            st.mode == RelayMode.CUSTOM -> "未配置自定义中继"
-            st.mode == RelayMode.BUILTIN_CN -> "真·官方中继"
-            else -> "官方中继"
-        }
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -443,109 +428,37 @@ fun SettingsScreen(
 
             // Multi-Device Sync
             SettingsSection("多端同步") {
-                RelayModeSelectorCard(
-                    mode = relayModeKey(relayMode),
-                    statusText = relayStatusText,
+                SyncRelayConfigCard(
+                    mode = relayMode,
+                    customUriSet = relayStatus.customUriSet,
+                    deviceLabel = deviceLabel,
+                    pingText = relayStatusText,
                     pingOk = relayPingOk,
                     busy = relayBusy,
-                    isCnUnlocked = relayStatus.mode == RelayMode.BUILTIN_CN,
-                    onSelectBuiltinTab = {
-                        if (relayStatus.mode == RelayMode.CUSTOM) {
-                            relayMode = RelayMode.BUILTIN
-                            opScope.launch {
-                                relayBusy = true
-                                relayPingOk = null
-                                syncEngine.useDefaultRelay(deviceLabel)
-                                relayStatus = syncEngine.getRelayStatus()
-                                relayMode = relayStatus.mode
-                                relayBusy = false
-                                relayPingOk = null
-                                relayStatusText = "官方中继"
-                                showToast("已切换为官方中继")
-                            }
-                        } else {
-                            val wasCustomTab = relayMode == RelayMode.CUSTOM
-                            relayMode = relayStatus.mode
-                            if (wasCustomTab && relayMode == RelayMode.BUILTIN) {
-                                relayPingOk = null
-                            }
-                            relayStatusText = if (relayStatus.mode == RelayMode.BUILTIN_CN) "真·官方中继" else "官方中继"
-                        }
-                    },
-                    onSelectCustomTab = {
-                        relayMode = RelayMode.CUSTOM
-                        relayPingOk = null
-                        relayStatusText = if (relayStatus.customUriSet) "自定义中继" else "未配置自定义中继"
-                    },
-                    onToggleCnMode = { verifiedPass ->
-                        if (verifiedPass == null) {
-                            opScope.launch {
-                                relayBusy = true
-                                relayPingOk = null
-                                syncEngine.useDefaultRelay(deviceLabel)
-                                relayStatus = syncEngine.getRelayStatus()
-                                relayMode = relayStatus.mode
-                                relayBusy = false
-                                relayPingOk = null
-                                relayStatusText = "官方中继"
-                                showToast("已切换为官方中继")
-                            }
-                        } else {
-                            opScope.launch {
-                                relayBusy = true
-                                val res = syncEngine.useCnBuiltinRelay(verifiedPass, deviceLabel)
-                                relayStatus = syncEngine.getRelayStatus()
-                                relayMode = relayStatus.mode
-                                relayBusy = false
-                                if (res.ok || relayStatus.mode == RelayMode.BUILTIN_CN) {
-                                    relayPingOk = res.ok
-                                    relayStatusText = if (res.ok) "真·官方中继 · 已连通 ${res.latencyMs}ms" else "真·官方中继"
-                                    showToast("已切换为真·官方中继")
-                                } else {
-                                    showToast(res.error.ifBlank { "口令错误" })
-                                }
-                            }
-                        }
-                    },
-                    onInvalidPasscode = { showToast("口令错误") },
-                    onTestClick = {
+                    customUriDraft = customRelayUri,
+                    onCustomUriDraftChange = { customRelayUri = it },
+                    onTestClick = { draftUri ->
                         opScope.launch {
                             relayBusy = true
                             relayPingOk = null
-                            relayStatusText = "测试中..."
-                            val res = when {
-                                relayMode == RelayMode.CUSTOM && customRelayUri.isNotBlank() -> {
-                                    syncEngine.pingRelayDraft(customRelayUri)
-                                }
-                                relayMode == RelayMode.CUSTOM && (relayStatus.mode != RelayMode.CUSTOM || !relayStatus.customUriSet) -> {
-                                    RelayPingResult(ok = false, error = "请先保存自定义中继")
-                                }
-                                else -> syncEngine.ping()
+                            relayStatusText = "测试中…"
+                            val res = if (!draftUri.isNullOrBlank()) {
+                                syncEngine.pingRelayDraft(draftUri)
+                            } else {
+                                syncEngine.ping()
                             }
                             relayBusy = false
                             relayPingOk = res.ok
-                            relayStatusText = if (res.ok) {
-                                val base = "已连通 ${res.latencyMs}ms"
-                                if (relayMode == RelayMode.BUILTIN_CN) "真·官方中继 · $base" else base
-                            } else {
-                                res.error.ifBlank { "连接失败" }
-                            }
+                            relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "连接失败" }
                         }
                     },
-                    customHost = customRelayUri,
-                    onCustomHostChange = { customRelayUri = it },
-                    customHostPlaceholder = if (relayStatus.customUriSet) {
-                        "已保存自定义中继，粘贴新链接可替换"
-                    } else {
-                        "粘贴中继链接"
-                    },
-                    saveButtonLabel = "保存中继",
-                    onSaveCustomClick = {
+                    onSaveCustomRelay = { rawUri ->
                         opScope.launch {
                             relayBusy = true
                             relayPingOk = null
-                            val res = syncEngine.configureCustomRelay(customRelayUri, deviceLabel)
+                            val res = syncEngine.configureCustomRelay(rawUri, deviceLabel)
                             relayStatus = syncEngine.getRelayStatus()
+                            relayMode = relayStatus.mode
                             relayBusy = false
                             relayPingOk = res.ok
                             relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else res.error.ifBlank { "配置失败" }
@@ -557,45 +470,50 @@ fun SettingsScreen(
                             }
                         }
                     },
-                    middleContent = {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = deviceLabel,
-                                onValueChange = { deviceLabel = it.take(64) },
-                                enabled = !relayBusy,
-                                label = { Text("本机名称") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(RunNoteRadii.sm),
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedButton(
-                                enabled = !relayBusy && deviceLabel.isNotBlank(),
-                                onClick = {
-                                    opScope.launch {
-                                        relayBusy = true
-                                        syncEngine.setDeviceLabel(deviceLabel)
-                                        relayStatus = syncEngine.getRelayStatus()
-                                        relayBusy = false
-                                        showToast("已保存")
-                                    }
-                                },
-                                shape = RoundedCornerShape(RunNoteRadii.pill),
-                            ) {
-                                Text("保存", color = colors.textPrimary)
+                    onClearRelay = {
+                        val wasCn = relayStatus.mode == RelayMode.BUILTIN_CN
+                        opScope.launch {
+                            relayBusy = true
+                            relayPingOk = null
+                            syncEngine.useDefaultRelay(deviceLabel)
+                            relayStatus = syncEngine.getRelayStatus()
+                            relayMode = relayStatus.mode
+                            relayBusy = false
+                            relayStatusText = ""
+                            showToast(if (wasCn) "已取消官方默认中继" else "已清除中继配置")
+                        }
+                    },
+                    onUnlockCnRelay = { verifiedPass ->
+                        opScope.launch {
+                            relayBusy = true
+                            val res = syncEngine.useCnBuiltinRelay(verifiedPass, deviceLabel)
+                            relayStatus = syncEngine.getRelayStatus()
+                            relayMode = relayStatus.mode
+                            relayBusy = false
+                            if (res.ok || relayStatus.mode == RelayMode.BUILTIN_CN) {
+                                relayPingOk = if (res.ok) true else null
+                                relayStatusText = if (res.ok) "已连通 ${res.latencyMs}ms" else ""
+                                showToast("已切换为官方默认中继")
+                            } else {
+                                showToast(res.error.ifBlank { "口令错误" })
                             }
                         }
                     },
-                    customExtraContent = {
-                        RelayDeployGuideCard(
-                            onCopy = {
-                                clipboard.setText(AnnotatedString(RelayConfig.RELAY_DEPLOY_CMD))
-                                showToast("已复制命令")
-                            },
-                        )
+                    onInvalidPasscode = { showToast("口令错误") },
+                    onSaveDeviceLabel = { newLabel ->
+                        deviceLabel = newLabel
+                        opScope.launch {
+                            relayBusy = true
+                            syncEngine.setDeviceLabel(newLabel)
+                            relayStatus = syncEngine.getRelayStatus()
+                            deviceLabel = relayStatus.deviceLabel
+                            relayBusy = false
+                            showToast("已保存")
+                        }
+                    },
+                    onCopyDeployCmd = {
+                        clipboard.setText(AnnotatedString(RelayConfig.RELAY_DEPLOY_CMD))
+                        showToast("已复制命令")
                     },
                 )
             }

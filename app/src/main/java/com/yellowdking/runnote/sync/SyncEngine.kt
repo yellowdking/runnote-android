@@ -257,7 +257,7 @@ class SyncEngine(
         RelayPingResult(
             ok = true,
             latencyMs = 0L,
-            statusText = "官方中继",
+            statusText = "未配置中继",
         )
     }
 

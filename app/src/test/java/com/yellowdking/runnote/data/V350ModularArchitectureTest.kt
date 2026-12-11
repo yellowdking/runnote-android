@@ -100,9 +100,9 @@ class V350ModularArchitectureTest {
         assertFalse(RelayGateManager.isOutboundBlocked("custom"))
 
         assertEquals("本地离线", RelayGateManager.statusLabel("offline", "", 0, 18620))
-        assertEquals("官方中继", RelayGateManager.statusLabel("builtin", "", 0, 18620))
-        assertEquals("真·官方中继", RelayGateManager.statusLabel("builtin_cn", "", 0, 18620))
-        assertEquals("未配置自定义中继", RelayGateManager.statusLabel("custom", "", 0, 18620))
+        assertEquals("未配置中继", RelayGateManager.statusLabel("builtin", "", 0, 18620))
+        assertEquals("官方默认中继", RelayGateManager.statusLabel("builtin_cn", "", 0, 18620))
+        assertEquals("未配置中继", RelayGateManager.statusLabel("custom", "", 0, 18620))
         assertEquals("ocr.example.internal:18620", RelayGateManager.statusLabel("custom", "ocr.example.internal", 0, 18620))
 
         val validCode = byteArrayOf(0x31, 0x30, 0x30, 0x31, 0x78, 0x78, 0x62, 0x6f, 0x78).toString(Charsets.US_ASCII)
