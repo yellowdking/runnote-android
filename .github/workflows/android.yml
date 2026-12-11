@@ -357,8 +357,9 @@ jobs:
               echo "::error::apksigner not found in Android SDK build-tools"
               exit 1
             fi
-            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs dist/RunNote-Android.apk)"
+            VERIFY_OUT="$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs dist/RunNote-Android.apk)"
             echo "$VERIFY_OUT"
+            python3 -c 'import zipfile; z=zipfile.ZipFile("dist/RunNote-Android.apk"); sigs=[n for n in z.namelist() if n.startswith("META-INF/") and (n.endswith((".RSA",".DSA",".EC",".SF")) or n=="META-INF/MANIFEST.MF")]; print("V1 signature entries:", sigs); assert any(n=="META-INF/MANIFEST.MF" for n in sigs) and any(n.endswith(".SF") for n in sigs) and any(n.endswith((".RSA",".DSA",".EC")) for n in sigs)'
             echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
             echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
             echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"

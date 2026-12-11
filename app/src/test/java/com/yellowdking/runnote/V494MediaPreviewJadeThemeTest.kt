@@ -93,7 +93,7 @@ class V494MediaPreviewJadeThemeTest {
         assertTrue(gradleSrc.contains("enableV2Signing = true"))
         assertTrue(gradleSrc.contains("enableV3Signing = true"))
         val workflowSrc = File(root, ".github/workflows/android.yml").readText(Charsets.UTF_8)
-        assertTrue(workflowSrc.contains("verify --verbose --print-certs"))
+        assertTrue(workflowSrc.contains("--min-sdk-version 21 --verbose --print-certs"))
 
         val imgSupportSrc = File(
             root,
