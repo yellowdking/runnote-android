@@ -9,8 +9,8 @@ val appVersionName: String = rootProject.file("VERSION")
     .takeIf { it.isFile }
     ?.readText()
     ?.trim()
-    ?.ifEmpty { "4.9.5" }
-    ?: "4.9.5"
+    ?.ifEmpty { "4.9.6" }
+    ?: "4.9.6"
 
 android {
     namespace = "com.yellowdking.runnote"
@@ -20,8 +20,8 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "4.9.5"
+        versionCode = 47
+        versionName = "4.9.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -55,6 +55,9 @@ android {
                 storePassword = signingStorePassword
                 keyAlias = signingKeyAlias
                 keyPassword = signingKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

@@ -352,6 +352,16 @@ jobs:
           mkdir -p dist
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp app/build/outputs/apk/release/app-release.apk dist/RunNote-Android.apk
+            APKSIGNER="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+            if [ -z "$APKSIGNER" ]; then
+              echo "::error::apksigner not found in Android SDK build-tools"
+              exit 1
+            fi
+            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs dist/RunNote-Android.apk)"
+            echo "$VERIFY_OUT"
+            echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
+            echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+            echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
           elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             echo "::error::Signed release APK (app-release.apk) is required for tag releases"
             exit 1
