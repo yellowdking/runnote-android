@@ -249,10 +249,10 @@ fun MorandiColorRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         MorandiPalette.forEach { item ->
-            val swatch = item.color(colors.isDark)
-            val hex = item.hex(colors.isDark)
-            val isSelected = selectedHex.equals(item.lightHex, ignoreCase = true) ||
-                selectedHex.equals(item.darkHex, ignoreCase = true) ||
+            val swatch = item.color
+            val hex = item.hex
+            val isSelected = selectedHex.equals(item.hex, ignoreCase = true) ||
+                selectedHex.equals(item.legacyDarkHex, ignoreCase = true) ||
                 selectedColor == swatch
             Box(
                 modifier = Modifier

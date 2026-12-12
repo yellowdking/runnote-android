@@ -226,7 +226,7 @@ fun SketchCanvasEditor(
 
     // Tools: pen | highlighter | eraser | line | arrow | rect | circle | text | pan
     var activeTool by remember { mutableStateOf("pen") }
-    var activeColorHex by remember { mutableStateOf(MorandiPalette[1].hex(colors.isDark)) }
+    var activeColorHex by remember { mutableStateOf(MorandiPalette[1].hex) }
     var activeWidth by remember { mutableStateOf(3.5) }
 
     var showClearConfirm by remember { mutableStateOf(false) }

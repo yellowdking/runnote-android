@@ -948,7 +948,6 @@ private fun RunNoteApp(
     }
 
     RunNoteTheme(
-        themeMode = config.theme,
         windowSecure = vaultStatus.hasPassword || activeEditorHasLock,
         onNotifyUserActivity = onUserActivity,
     ) {

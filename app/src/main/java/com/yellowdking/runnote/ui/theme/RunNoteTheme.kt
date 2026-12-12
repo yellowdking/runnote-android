@@ -4,12 +4,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -33,24 +31,20 @@ import androidx.core.view.WindowCompat
 data class MorandiColor(
     val id: String,
     val label: String,
-    val lightHex: String,
-    val darkHex: String,
-    val lightColor: Color,
-    val darkColor: Color,
-) {
-    fun color(isDark: Boolean): Color = if (isDark) darkColor else lightColor
-    fun hex(isDark: Boolean): String = if (isDark) darkHex else lightHex
-}
+    val hex: String,
+    val legacyDarkHex: String,
+    val color: Color,
+)
 
 val MorandiPalette: List<MorandiColor> = listOf(
-    MorandiColor("ink", "墨", "#162A2E", "#E6F4F5", Color(0xFF162A2E), Color(0xFFE6F4F5)),
-    MorandiColor("jade", "玉", "#2E8B8A", "#5CC6C4", Color(0xFF2E8B8A), Color(0xFF5CC6C4)),
-    MorandiColor("blue", "蓝", "#387CA6", "#66B0DC", Color(0xFF387CA6), Color(0xFF66B0DC)),
-    MorandiColor("amber", "琥", "#C4884E", "#E0A36A", Color(0xFFC4884E), Color(0xFFE0A36A)),
-    MorandiColor("rose", "绛", "#C4686D", "#DC8388", Color(0xFFC4686D), Color(0xFFDC8388)),
-    MorandiColor("plum", "梅", "#8772A8", "#A893C7", Color(0xFF8772A8), Color(0xFFA893C7)),
-    MorandiColor("bamboo", "竹", "#549674", "#7BC29E", Color(0xFF549674), Color(0xFF7BC29E)),
-    MorandiColor("stone", "石", "#7B999E", "#94B5BA", Color(0xFF7B999E), Color(0xFF94B5BA)),
+    MorandiColor("ink", "墨", "#162A2E", "#E6F4F5", Color(0xFF162A2E)),
+    MorandiColor("jade", "玉", "#2E8B8A", "#5CC6C4", Color(0xFF2E8B8A)),
+    MorandiColor("blue", "蓝", "#387CA6", "#66B0DC", Color(0xFF387CA6)),
+    MorandiColor("amber", "琥", "#C4884E", "#E0A36A", Color(0xFFC4884E)),
+    MorandiColor("rose", "绛", "#C4686D", "#DC8388", Color(0xFFC4686D)),
+    MorandiColor("plum", "梅", "#8772A8", "#A893C7", Color(0xFF8772A8)),
+    MorandiColor("bamboo", "竹", "#549674", "#7BC29E", Color(0xFF549674)),
+    MorandiColor("stone", "石", "#7B999E", "#94B5BA", Color(0xFF7B999E)),
 )
 
 fun parseHexColor(hex: String?, fallback: Color = Color(0xFF2E8B8A)): Color {
@@ -71,7 +65,6 @@ fun colorToHex(color: Color): String {
 
 @Immutable
 data class RunNoteColors(
-    val isDark: Boolean,
     val bgApp: Color,
     val bgSidebar: Color,
     val bgSurface: Color,
@@ -102,7 +95,6 @@ object RunNoteRadii {
 }
 
 val LightRunNoteColors = RunNoteColors(
-    isDark = false,
     bgApp = Color(0xFFDCE5E6),
     bgSidebar = Color(0xFFD1DDDE),
     bgSurface = Color(0xFFE8EFEF),
@@ -120,27 +112,6 @@ val LightRunNoteColors = RunNoteColors(
     success = Color(0xFF2E8E7A),
     border = Color(0xFFAABEC1),
     borderSubtle = Color(0xFFC0D0D2),
-)
-
-val DarkRunNoteColors = RunNoteColors(
-    isDark = true,
-    bgApp = Color(0xFF0F1A1D),
-    bgSidebar = Color(0xFF132125),
-    bgSurface = Color(0xFF18292E),
-    bgSurfaceHover = Color(0xFF1F343A),
-    bgInset = Color(0xFF122024),
-    textPrimary = Color(0xFFE6F4F5),
-    textSecondary = Color(0xFF94B5BA),
-    textMuted = Color(0xFF5F8086),
-    accent = Color(0xFF5CC6C4),
-    accentSoft = Color(0xFF193A3D),
-    onAccent = Color(0xFF0A1A1D),
-    amber = Color(0xFFE0A36A),
-    danger = Color(0xFFE0787B),
-    info = Color(0xFF66B0DC),
-    success = Color(0xFF58C4A8),
-    border = Color(0xFF29424A),
-    borderSubtle = Color(0xFF1E3238),
 )
 
 val LocalRunNoteColors = staticCompositionLocalOf { LightRunNoteColors }
@@ -220,55 +191,29 @@ private val RunNoteTypography = Typography(
 
 @Composable
 fun RunNoteTheme(
-    themeMode: String = "light",
     windowSecure: Boolean = LocalWindowSecure.current,
     onNotifyUserActivity: () -> Unit = LocalNotifyUserActivity.current,
     content: @Composable () -> Unit,
 ) {
-    val isDark = when (themeMode) {
-        "dark" -> true
-        "system" -> isSystemInDarkTheme()
-        else -> false
-    }
-    val colors = if (isDark) DarkRunNoteColors else LightRunNoteColors
+    val colors = LightRunNoteColors
 
-    val materialScheme = if (isDark) {
-        darkColorScheme(
-            primary = colors.accent,
-            onPrimary = colors.onAccent,
-            primaryContainer = colors.accentSoft,
-            onPrimaryContainer = colors.accent,
-            secondary = colors.info,
-            background = colors.bgApp,
-            onBackground = colors.textPrimary,
-            surface = colors.bgSurface,
-            onSurface = colors.textPrimary,
-            surfaceVariant = colors.bgInset,
-            onSurfaceVariant = colors.textSecondary,
-            outline = colors.border,
-            outlineVariant = colors.borderSubtle,
-            error = colors.danger,
-            onError = colors.onAccent,
-        )
-    } else {
-        lightColorScheme(
-            primary = colors.accent,
-            onPrimary = colors.onAccent,
-            primaryContainer = colors.accentSoft,
-            onPrimaryContainer = colors.accent,
-            secondary = colors.info,
-            background = colors.bgApp,
-            onBackground = colors.textPrimary,
-            surface = colors.bgSurface,
-            onSurface = colors.textPrimary,
-            surfaceVariant = colors.bgInset,
-            onSurfaceVariant = colors.textSecondary,
-            outline = colors.border,
-            outlineVariant = colors.borderSubtle,
-            error = colors.danger,
-            onError = colors.onAccent,
-        )
-    }
+    val materialScheme = lightColorScheme(
+        primary = colors.accent,
+        onPrimary = colors.onAccent,
+        primaryContainer = colors.accentSoft,
+        onPrimaryContainer = colors.accent,
+        secondary = colors.info,
+        background = colors.bgApp,
+        onBackground = colors.textPrimary,
+        surface = colors.bgSurface,
+        onSurface = colors.textPrimary,
+        surfaceVariant = colors.bgInset,
+        onSurfaceVariant = colors.textSecondary,
+        outline = colors.border,
+        outlineVariant = colors.borderSubtle,
+        error = colors.danger,
+        onError = colors.onAccent,
+    )
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -277,8 +222,8 @@ fun RunNoteTheme(
             if (window != null) {
                 window.decorView.setBackgroundColor(colors.bgApp.toArgb())
                 val controller = WindowCompat.getInsetsController(window, view)
-                controller.isAppearanceLightStatusBars = !isDark
-                controller.isAppearanceLightNavigationBars = !isDark
+                controller.isAppearanceLightStatusBars = true
+                controller.isAppearanceLightNavigationBars = true
             }
         }
     }

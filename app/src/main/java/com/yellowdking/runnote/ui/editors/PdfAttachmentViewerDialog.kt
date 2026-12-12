@@ -532,7 +532,7 @@ internal fun PdfAttachmentViewerDialog(
         }
     }
 
-    val coralRed = if (colors.isDark) Color(0xFFFF6B61) else Color(0xFFE05248)
+    val coralRed = Color(0xFFE05248)
 
     Dialog(
         onDismissRequest = { if (!exporting) closeViewer() },

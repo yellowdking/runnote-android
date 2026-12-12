@@ -541,7 +541,7 @@ internal fun MindMapOutlinePane(
             val isSelected = row.node.id == selectedNodeId
             val isMatched = row.node.id in matchedNodeIds
             val isActiveMatch = row.node.id == activeMatchId
-            val nodeColor = resolveMindMapColor(row.node.color, colors.isDark, colors.accent)
+            val nodeColor = resolveMindMapColor(row.node.color, colors.accent)
             val indentDp = (row.depth.coerceAtMost(5) * 16).dp
 
             Surface(
@@ -721,11 +721,15 @@ internal fun MindMapOutlinePane(
     }
 }
 
-internal fun resolveMindMapColor(raw: String?, isDark: Boolean, fallback: Color): Color {
+internal fun resolveMindMapColor(raw: String?, fallback: Color): Color {
     val clean = raw?.trim().orEmpty()
     if (clean.isEmpty()) return fallback
-    val named = MorandiPalette.firstOrNull { it.id.equals(clean, ignoreCase = true) }
-    if (named != null) return named.color(isDark)
+    val named = MorandiPalette.firstOrNull {
+        it.id.equals(clean, ignoreCase = true) ||
+            it.hex.equals(clean, ignoreCase = true) ||
+            it.legacyDarkHex.equals(clean, ignoreCase = true)
+    }
+    if (named != null) return named.color
     return parseHexColor(clean, fallback)
 }
 

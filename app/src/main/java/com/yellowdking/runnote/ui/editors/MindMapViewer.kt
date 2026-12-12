@@ -250,7 +250,7 @@ fun MindMapViewer(
         nodeLinksMap.mapValues { it.value.size }.filterValues { it > 0 }
     }
 
-    val layoutNodes = remember(nodesSnapshot, layoutMode, colors.isDark, density, mountedNodeCounts) {
+    val layoutNodes = remember(nodesSnapshot, layoutMode, density, mountedNodeCounts) {
         computeMindMapLayout(
             rootId = rootId,
             nodesMap = nodesSnapshot,
@@ -583,9 +583,9 @@ fun MindMapViewer(
     fun pickBranchColorHex(parent: MindMapNode, siblingIndex: Int): String {
         if (parent.id == rootId) {
             val paletteIdx = (siblingIndex % (MorandiPalette.size - 1)) + 1
-            return MorandiPalette[paletteIdx].hex(colors.isDark)
+            return MorandiPalette[paletteIdx].hex
         }
-        return parent.color.ifBlank { MorandiPalette[1].hex(colors.isDark) }
+        return parent.color.ifBlank { MorandiPalette[1].hex }
     }
 
     fun addChildNode(parentId: String, openEditor: Boolean = true) {

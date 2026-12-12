@@ -86,10 +86,10 @@ class V494MediaPreviewJadeThemeTest {
     fun previewGesturesNoCloseXDownloadAndJadeIceThemeAreWiredInV494() {
         val root = resolveProjectRoot()
 
-        assertEquals("4.9.8", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.9", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
         assertTrue(gradleSrc.contains("versionCode = 49"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.8""""))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.9""""))
         assertTrue(gradleSrc.contains("enableV1Signing = true"))
         assertTrue(gradleSrc.contains("enableV2Signing = true"))
         assertTrue(gradleSrc.contains("enableV3Signing = true"))
@@ -131,16 +131,14 @@ class V494MediaPreviewJadeThemeTest {
 
         val themeKt = File(root, "app/src/main/java/com/yellowdking/runnote/ui/theme/RunNoteTheme.kt").readText(Charsets.UTF_8)
         assertTrue(themeKt.contains("0xFFDCE5E6") && themeKt.contains("0xFFE8EFEF") && themeKt.contains("0xFF2E8B8A"))
-        assertTrue(themeKt.contains("0xFF0F1A1D") && themeKt.contains("0xFF5CC6C4"))
+        assertFalse(themeKt.contains("DarkRunNoteColors"))
+        assertFalse(themeKt.contains("darkColorScheme"))
 
         val lightThemeXml = File(root, "app/src/main/res/values/themes.xml").readText(Charsets.UTF_8)
-        val darkThemeXml = File(root, "app/src/main/res/values-night/themes.xml").readText(Charsets.UTF_8)
         val lightColorsXml = File(root, "app/src/main/res/values/colors.xml").readText(Charsets.UTF_8)
-        val darkColorsXml = File(root, "app/src/main/res/values-night/colors.xml").readText(Charsets.UTF_8)
         assertTrue(lightThemeXml.contains("#DCE5E6"))
-        assertTrue(darkThemeXml.contains("#0F1A1D"))
         assertTrue(lightColorsXml.contains("#2E8B8A"))
-        assertTrue(darkColorsXml.contains("#5CC6C4"))
+        assertFalse(File(root, "app/src/main/res/values-night").exists())
 
         val commonComponents = File(root, "app/src/main/java/com/yellowdking/runnote/ui/components/CommonComponents.kt").readText(Charsets.UTF_8)
         val authScreen = File(root, "app/src/main/java/com/yellowdking/runnote/ui/screens/AuthScreen.kt").readText(Charsets.UTF_8)
@@ -171,6 +169,7 @@ class V494MediaPreviewJadeThemeTest {
         assertFalse(settingsSrc.contains("RelayModeSelectorCard("))
 
         assertTrue(themeKt.contains("decorView.setBackgroundColor(colors.bgApp.toArgb())"))
-        assertTrue(settingsSrc.contains("onConfigUpdated(config.copy(theme = nextTheme))"))
+        assertFalse(settingsSrc.contains("""SettingsSection("外观")"""))
+        assertFalse(settingsSrc.contains("config.copy(theme ="))
     }
 }

@@ -100,7 +100,7 @@ private fun docKindLabel(kind: String): String = when (kind) {
 @Composable
 private fun DocKindBadge(kind: String) {
     val colors = RunNoteTheme.colors
-    val coralRed = if (colors.isDark) Color(0xFFFF6B61) else Color(0xFFE05248)
+    val coralRed = Color(0xFFE05248)
     val (bg, fg) = when (kind) {
         "sheet" -> colors.accent.copy(alpha = 0.16f) to colors.accent
         "ppt" -> colors.amber.copy(alpha = 0.18f) to colors.amber

@@ -61,26 +61,18 @@ class QuickCaptureActivity : ComponentActivity() {
 
         setContent {
             var vaultStatus by remember { mutableStateOf(VaultStatus(exists = false, unlocked = false)) }
-            var themeMode by remember { mutableStateOf("system") }
             var ready by remember { mutableStateOf(false) }
 
             LaunchedEffect(launchToken) {
-                val (st, resolvedTheme) = withContext(Dispatchers.IO) {
+                val st = withContext(Dispatchers.IO) {
                     val cur = vault.status()
-                    val nextStatus = when {
+                    when {
                         !cur.exists && !cur.corrupt -> runCatching { vault.initVault("local", "") }.getOrDefault(cur)
                         !cur.unlocked && cur.authMode == "local" -> runCatching { vault.unlock("") }.getOrDefault(cur)
                         else -> cur
                     }
-                    val th = if (nextStatus.unlocked) {
-                        runCatching { vault.getConfig().theme }.getOrDefault("system")
-                    } else {
-                        "system"
-                    }
-                    nextStatus to th
                 }
                 vaultStatus = st
-                themeMode = resolvedTheme
                 if (st.hasPassword) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
@@ -90,7 +82,6 @@ class QuickCaptureActivity : ComponentActivity() {
             }
 
             RunNoteTheme(
-                themeMode = themeMode,
                 windowSecure = vaultStatus.hasPassword,
             ) {
                 val dismissInteraction = remember { MutableInteractionSource() }

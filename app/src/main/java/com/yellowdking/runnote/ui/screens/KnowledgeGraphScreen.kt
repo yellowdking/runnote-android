@@ -558,7 +558,7 @@ fun KnowledgeGraphScreen(
                             val origin = Offset(size.width / 2f + panPx.x, size.height / 2f + panPx.y)
 
                             val dotStepPx = (26f * scale).coerceIn(14f, 68f)
-                            val dotColor = colors.borderSubtle.copy(alpha = if (colors.isDark) 0.5f else 0.75f)
+                            val dotColor = colors.borderSubtle.copy(alpha = 0.75f)
                             val startX = ((origin.x % dotStepPx) + dotStepPx) % dotStepPx
                             val startY = ((origin.y % dotStepPx) + dotStepPx) % dotStepPx
                             var gx = startX

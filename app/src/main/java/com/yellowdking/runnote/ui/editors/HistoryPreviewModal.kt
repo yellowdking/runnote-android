@@ -626,7 +626,7 @@ internal fun HistoryMindMapPreviewPane(note: Note) {
     var hasAutoFitted by remember(note.content) { mutableStateOf(false) }
 
     val nodesSnapshot = nodesMap.toMap()
-    val layoutNodes = remember(nodesSnapshot, layoutMode, colors.isDark, density) {
+    val layoutNodes = remember(nodesSnapshot, layoutMode, density) {
         computeMindMapLayout(
             rootId = rootId,
             nodesMap = nodesSnapshot,
@@ -1025,7 +1025,7 @@ internal fun MindMapCanvasPane(
                 val origin = Offset(size.width / 2f + panOffset.x, size.height / 2f + panOffset.y)
 
                 val dotStepPx = (24f * density * zoom).coerceIn(14f, 64f)
-                val dotColor = colors.borderSubtle.copy(alpha = if (colors.isDark) 0.55f else 0.85f)
+                val dotColor = colors.borderSubtle.copy(alpha = 0.85f)
                 val startX = ((origin.x % dotStepPx) + dotStepPx) % dotStepPx
                 val startY = ((origin.y % dotStepPx) + dotStepPx) % dotStepPx
                 var gx = startX
@@ -1046,7 +1046,7 @@ internal fun MindMapCanvasPane(
                         val parentId = child.node.parentId
                         val parent = if (parentId != null) layoutNodes[parentId] else null
                         if (parent != null) {
-                            val branchColor = resolveMindMapColor(child.node.color, colors.isDark, colors.accent)
+                            val branchColor = resolveMindMapColor(child.node.color, colors.accent)
                             val strokeW = (if (child.depth == 1) 2.4f else 1.8f) * density
                             val path = Path()
                             if (layoutMode == "down") {
@@ -1080,7 +1080,7 @@ internal fun MindMapCanvasPane(
                         val isSelected = item.node.id == selectedNodeId
                         val isMatched = item.node.id in matchedNodeIds
                         val isActiveMatch = item.node.id == activeMatchId
-                        val nodeColor = resolveMindMapColor(item.node.color, colors.isDark, colors.accent)
+                        val nodeColor = resolveMindMapColor(item.node.color, colors.accent)
                         val leftPx = item.rect.left * density
                         val topPx = item.rect.top * density
                         val widthPx = item.rect.width * density
@@ -1097,7 +1097,7 @@ internal fun MindMapCanvasPane(
                             val haloColor = if (isMatched) {
                                 colors.amber.copy(alpha = if (isActiveMatch) 0.35f else 0.22f)
                             } else {
-                                colors.accent.copy(alpha = if (colors.isDark) 0.28f else 0.18f)
+                                colors.accent.copy(alpha = 0.18f)
                             }
                             drawRoundRect(
                                 color = haloColor,

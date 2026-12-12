@@ -963,7 +963,7 @@ private fun NotebookManageSheet(
     val colors = RunNoteTheme.colors
     val scope = rememberCoroutineScope()
     var newName by remember { mutableStateOf("") }
-    var newColor by remember { mutableStateOf(MorandiPalette[1].hex(colors.isDark)) }
+    var newColor by remember { mutableStateOf(MorandiPalette[1].hex) }
     var editingNotebook by remember { mutableStateOf<Notebook?>(null) }
     var pendingDelete by remember { mutableStateOf<Notebook?>(null) }
     var busy by remember { mutableStateOf(false) }
