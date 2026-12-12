@@ -238,12 +238,18 @@ fun SettingsScreen(
                     options = listOf("light" to "浅色", "dark" to "深色", "system" to "跟随系统"),
                     selectedKey = config.theme,
                     onSelect = { nextTheme ->
+                        if (nextTheme == config.theme) return@PillToggleGroup
+                        val prevConfig = config
+                        onConfigUpdated(config.copy(theme = nextTheme))
                         opScope.launch {
                             val res = withContext(Dispatchers.IO) {
                                 runCatching { vault.saveConfig { it.copy(theme = nextTheme) } }
                             }
                             res.onSuccess { onConfigUpdated(it) }
-                                .onFailure { showToast(it.message ?: "保存失败") }
+                                .onFailure {
+                                    onConfigUpdated(prevConfig)
+                                    showToast(it.message ?: "保存失败")
+                                }
                         }
                     },
                 )

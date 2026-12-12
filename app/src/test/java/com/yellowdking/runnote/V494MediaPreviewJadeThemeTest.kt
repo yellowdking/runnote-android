@@ -86,10 +86,10 @@ class V494MediaPreviewJadeThemeTest {
     fun previewGesturesNoCloseXDownloadAndJadeIceThemeAreWiredInV494() {
         val root = resolveProjectRoot()
 
-        assertEquals("4.9.7", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.8", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 48"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.7""""))
+        assertTrue(gradleSrc.contains("versionCode = 49"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.8""""))
         assertTrue(gradleSrc.contains("enableV1Signing = true"))
         assertTrue(gradleSrc.contains("enableV2Signing = true"))
         assertTrue(gradleSrc.contains("enableV3Signing = true"))
@@ -169,5 +169,8 @@ class V494MediaPreviewJadeThemeTest {
         assertTrue(settingsSrc.contains("SyncRelayConfigCard("))
         assertFalse(shareSheetSrc.contains("""options = listOf("builtin" to "官方默认""""))
         assertFalse(settingsSrc.contains("RelayModeSelectorCard("))
+
+        assertTrue(themeKt.contains("decorView.setBackgroundColor(colors.bgApp.toArgb())"))
+        assertTrue(settingsSrc.contains("onConfigUpdated(config.copy(theme = nextTheme))"))
     }
 }

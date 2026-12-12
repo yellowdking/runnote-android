@@ -275,6 +275,7 @@ fun RunNoteTheme(
         SideEffect {
             val window = view.context.findActivity()?.window
             if (window != null) {
+                window.decorView.setBackgroundColor(colors.bgApp.toArgb())
                 val controller = WindowCompat.getInsetsController(window, view)
                 controller.isAppearanceLightStatusBars = !isDark
                 controller.isAppearanceLightNavigationBars = !isDark
