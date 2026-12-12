@@ -41,10 +41,10 @@ class V493RemoveTtsAuditTest {
     fun ttsEngineUiAndBundledModelsAreCompletelyPurgedInV493() {
         val root = resolveProjectRoot()
 
-        // 1. Version 4.9.3 (versionCode = 49) contract
+        // 1. Version 4.9.3 (versionCode = 50) contract
         assertEquals("4.9.9", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 49"))
+        assertTrue(gradleSrc.contains("versionCode = 50"))
         assertTrue(gradleSrc.contains("""versionName = "4.9.9""""))
         assertFalse("Unused Kokoro .fst noCompress entry must be removed", gradleSrc.contains(""""fst""""))
 

@@ -88,7 +88,7 @@ class V494MediaPreviewJadeThemeTest {
 
         assertEquals("4.9.9", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 49"))
+        assertTrue(gradleSrc.contains("versionCode = 50"))
         assertTrue(gradleSrc.contains("""versionName = "4.9.9""""))
         assertTrue(gradleSrc.contains("enableV1Signing = true"))
         assertTrue(gradleSrc.contains("enableV2Signing = true"))

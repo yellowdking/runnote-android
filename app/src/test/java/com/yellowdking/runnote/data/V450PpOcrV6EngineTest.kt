@@ -407,7 +407,7 @@ class V450PpOcrV6EngineTest {
         assertEquals("4.9.9", File(root, "VERSION").readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 49"))
+        assertTrue(gradleSrc.contains("versionCode = 50"))
         assertTrue(gradleSrc.contains("""versionName = "4.9.9""""))
 
         val gitignoreSrc = File(root, ".gitignore").readText(Charsets.UTF_8)
