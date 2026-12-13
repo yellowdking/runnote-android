@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,12 +38,18 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Circle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CropSquare
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FlipToFront
+import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.HorizontalRule
 import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.NearMe
 import androidx.compose.material.icons.rounded.NorthEast
 import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.TextFields
@@ -75,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -96,6 +104,7 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -181,11 +190,18 @@ fun SketchCanvasEditor(
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var hasDirtyChanges by remember(note.id) { mutableStateOf(false) }
     var hasViewportChanges by remember(note.id) { mutableStateOf(false) }
+    var contentTick by remember(note.id) { mutableIntStateOf(0) }
     var viewportTick by remember(note.id) { mutableIntStateOf(0) }
 
     var backgroundMode by remember(note.id) {
         val bg = note.content["background"]?.jsonPrimitive?.contentOrNull
-        mutableStateOf(if (bg == "grid" || bg == "plain") bg else "dot")
+        mutableStateOf(
+            when (bg) {
+                "grid" -> "grid"
+                "plain", "blank" -> "plain"
+                else -> "dot"
+            }
+        )
     }
 
     val initialViewport = remember(note.id) {
@@ -224,10 +240,17 @@ fun SketchCanvasEditor(
     var activeShapeStart by remember { mutableStateOf<Offset?>(null) }
     var activeShapeEnd by remember { mutableStateOf<Offset?>(null) }
 
-    // Tools: pen | highlighter | eraser | line | arrow | rect | circle | text | pan
+    // Tools: select | pen | highlighter | eraser | line | arrow | rect | circle | text | pan
     var activeTool by remember { mutableStateOf("pen") }
     var activeColorHex by remember { mutableStateOf(MorandiPalette[1].hex) }
     var activeWidth by remember { mutableStateOf(3.5) }
+
+    var selection by remember(note.id) { mutableStateOf<SketchSelection?>(null) }
+    var isDraggingSelection by remember { mutableStateOf(false) }
+    var dragPreviewStroke by remember { mutableStateOf<SketchStroke?>(null) }
+    var dragPreviewShape by remember { mutableStateOf<SketchShapeItem?>(null) }
+    var lastTapUpTimeMs by remember { mutableStateOf(0L) }
+    var lastTapElementId by remember { mutableStateOf<String?>(null) }
 
     var showClearConfirm by remember { mutableStateOf(false) }
     var pendingTextWorldPos by remember { mutableStateOf<Offset?>(null) }
@@ -235,6 +258,16 @@ fun SketchCanvasEditor(
     var textInputDraft by remember { mutableStateOf("") }
     var ocrBusy by remember(note.id) { mutableStateOf(false) }
     var ocrSession by remember { mutableStateOf<OcrSheetSession?>(null) }
+
+    fun selectTool(nextTool: String) {
+        activeTool = nextTool
+        if (nextTool != "select") {
+            selection = null
+            dragPreviewStroke = null
+            dragPreviewShape = null
+            isDraggingSelection = false
+        }
+    }
 
     fun fitToCanvas() {
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return
@@ -346,7 +379,7 @@ fun SketchCanvasEditor(
     // 600ms debounced auto-save (offloaded to Default dispatcher to avoid main-thread JSON serialization jank)
     val host = LocalEditorChromeHost.current
     val notifyUserActivity = LocalNotifyUserActivity.current
-    LaunchedEffect(title, strokes.size, shapes.size, backgroundMode, hasDirtyChanges, hasViewportChanges, viewportTick) {
+    LaunchedEffect(title, strokes.size, shapes.size, contentTick, backgroundMode, hasDirtyChanges, hasViewportChanges, viewportTick) {
         if (hasDirtyChanges || hasViewportChanges) {
             notifyUserActivity()
             if (hasDirtyChanges) {
@@ -414,6 +447,11 @@ fun SketchCanvasEditor(
         strokes.clear(); strokes.addAll(prev.strokes)
         shapes.clear(); shapes.addAll(prev.shapes)
         backgroundMode = prev.background
+        selection = null
+        dragPreviewStroke = null
+        dragPreviewShape = null
+        isDraggingSelection = false
+        contentTick++
         hasDirtyChanges = true
     }
 
@@ -424,7 +462,161 @@ fun SketchCanvasEditor(
         strokes.clear(); strokes.addAll(next.strokes)
         shapes.clear(); shapes.addAll(next.shapes)
         backgroundMode = next.background
+        selection = null
+        dragPreviewStroke = null
+        dragPreviewShape = null
+        isDraggingSelection = false
+        contentTick++
         hasDirtyChanges = true
+    }
+
+    fun currentSelectedColorHex(): String? {
+        val sel = selection ?: return null
+        return when (sel.kind) {
+            SketchElementKind.STROKE -> strokes.firstOrNull { it.id == sel.id }?.color
+            SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == sel.id }?.color
+        }
+    }
+
+    fun applyColorToSelection(hex: String) {
+        val sel = selection ?: return
+        when (sel.kind) {
+            SketchElementKind.STROKE -> {
+                val idx = strokes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0) {
+                    pushUndoSnapshot()
+                    strokes[idx] = strokes[idx].copy(color = hex)
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+            SketchElementKind.SHAPE -> {
+                val idx = shapes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0) {
+                    pushUndoSnapshot()
+                    val sh = shapes[idx]
+                    val nextFill = if (sh.fill.isNotBlank()) hex else sh.fill
+                    shapes[idx] = sh.copy(color = hex, fill = nextFill)
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+        }
+    }
+
+    fun applyWidthToSelection(w: Double) {
+        val sel = selection ?: return
+        when (sel.kind) {
+            SketchElementKind.STROKE -> {
+                val idx = strokes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0) {
+                    pushUndoSnapshot()
+                    val st = strokes[idx]
+                    strokes[idx] = st.copy(width = if (st.tool == "highlighter") w * 2.5 else w)
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+            SketchElementKind.SHAPE -> {
+                val idx = shapes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0 && shapes[idx].resolvedType != "text") {
+                    pushUndoSnapshot()
+                    shapes[idx] = shapes[idx].copy(strokeWidth = w, width = w)
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+        }
+    }
+
+    fun toggleSelectionFill() {
+        val sel = selection ?: return
+        if (sel.kind != SketchElementKind.SHAPE) return
+        val idx = shapes.indexOfFirst { it.id == sel.id }
+        if (idx < 0) return
+        val sh = shapes[idx]
+        val t = sh.resolvedType
+        if (t != "rect" && t != "circle" && t != "ellipse") return
+        pushUndoSnapshot()
+        shapes[idx] = sh.copy(fill = if (sh.fill.isNotBlank()) "" else sh.color.ifBlank { activeColorHex })
+        contentTick++
+        hasDirtyChanges = true
+    }
+
+    fun duplicateSelectedElement() {
+        val sel = selection ?: return
+        when (sel.kind) {
+            SketchElementKind.STROKE -> {
+                val st = strokes.firstOrNull { it.id == sel.id } ?: return
+                val dup = duplicateStroke(st)
+                pushUndoSnapshot()
+                strokes.add(dup)
+                selection = SketchSelection(SketchElementKind.STROKE, dup.id)
+                contentTick++
+                hasDirtyChanges = true
+            }
+            SketchElementKind.SHAPE -> {
+                val sh = shapes.firstOrNull { it.id == sel.id } ?: return
+                val dup = duplicateShape(sh)
+                pushUndoSnapshot()
+                shapes.add(dup)
+                selection = SketchSelection(SketchElementKind.SHAPE, dup.id)
+                contentTick++
+                hasDirtyChanges = true
+            }
+        }
+    }
+
+    fun bringSelectionToFront() {
+        val sel = selection ?: return
+        when (sel.kind) {
+            SketchElementKind.STROKE -> {
+                val idx = strokes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0 && idx < strokes.lastIndex) {
+                    pushUndoSnapshot()
+                    val st = strokes.removeAt(idx)
+                    strokes.add(st)
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+            SketchElementKind.SHAPE -> {
+                val idx = shapes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0 && idx < shapes.lastIndex) {
+                    pushUndoSnapshot()
+                    val sh = shapes.removeAt(idx)
+                    shapes.add(sh)
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+        }
+    }
+
+    fun deleteSelection() {
+        val sel = selection ?: return
+        when (sel.kind) {
+            SketchElementKind.STROKE -> {
+                val idx = strokes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0) {
+                    pushUndoSnapshot()
+                    strokes.removeAt(idx)
+                    selection = null
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+            SketchElementKind.SHAPE -> {
+                val idx = shapes.indexOfFirst { it.id == sel.id }
+                if (idx >= 0) {
+                    pushUndoSnapshot()
+                    shapes.removeAt(idx)
+                    selection = null
+                    contentTick++
+                    hasDirtyChanges = true
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -463,10 +655,18 @@ fun SketchCanvasEditor(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     MorandiColorRow(
-                        selectedHex = activeColorHex,
+                        selectedHex = if (activeTool == "select" && selection != null) {
+                            currentSelectedColorHex() ?: activeColorHex
+                        } else {
+                            activeColorHex
+                        },
                         onSelectHex = {
                             activeColorHex = it
-                            if (activeTool == "eraser" || activeTool == "pan") activeTool = "pen"
+                            if (activeTool == "select" && selection != null) {
+                                applyColorToSelection(it)
+                            } else if (activeTool == "eraser" || activeTool == "pan") {
+                                selectTool("pen")
+                            }
                         },
                         swatchSize = 24.dp,
                     )
@@ -479,15 +679,16 @@ fun SketchCanvasEditor(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ToolPill(activeTool == "pen", "画笔", Icons.Rounded.Brush) { activeTool = "pen" }
-                        ToolPill(activeTool == "highlighter", "荧光", Icons.Rounded.Draw) { activeTool = "highlighter" }
-                        ToolPill(activeTool == "eraser", "橡皮", Icons.Rounded.AutoFixHigh) { activeTool = "eraser" }
-                        ToolPill(activeTool == "line", "直线", Icons.Rounded.HorizontalRule) { activeTool = "line" }
-                        ToolPill(activeTool == "arrow", "箭头", Icons.Rounded.NorthEast) { activeTool = "arrow" }
-                        ToolPill(activeTool == "rect", "矩形", Icons.Rounded.CropSquare) { activeTool = "rect" }
-                        ToolPill(activeTool == "circle", "圆", Icons.Rounded.Circle) { activeTool = "circle" }
-                        ToolPill(activeTool == "text", "文字", Icons.Rounded.TextFields) { activeTool = "text" }
-                        ToolPill(activeTool == "pan", "平移", Icons.Rounded.OpenWith) { activeTool = "pan" }
+                        ToolPill(activeTool == "select", "选择", Icons.Rounded.NearMe) { selectTool("select") }
+                        ToolPill(activeTool == "pen", "画笔", Icons.Rounded.Brush) { selectTool("pen") }
+                        ToolPill(activeTool == "highlighter", "荧光", Icons.Rounded.Draw) { selectTool("highlighter") }
+                        ToolPill(activeTool == "eraser", "橡皮", Icons.Rounded.AutoFixHigh) { selectTool("eraser") }
+                        ToolPill(activeTool == "line", "直线", Icons.Rounded.HorizontalRule) { selectTool("line") }
+                        ToolPill(activeTool == "arrow", "箭头", Icons.Rounded.NorthEast) { selectTool("arrow") }
+                        ToolPill(activeTool == "rect", "矩形", Icons.Rounded.CropSquare) { selectTool("rect") }
+                        ToolPill(activeTool == "circle", "圆", Icons.Rounded.Circle) { selectTool("circle") }
+                        ToolPill(activeTool == "text", "文字", Icons.Rounded.TextFields) { selectTool("text") }
+                        ToolPill(activeTool == "pan", "平移", Icons.Rounded.OpenWith) { selectTool("pan") }
                         Box(
                             modifier = Modifier
                                 .padding(horizontal = 2.dp)
@@ -510,6 +711,7 @@ fun SketchCanvasEditor(
                                 pushUndoSnapshot()
                                 strokes.clear()
                                 strokes.addAll(snappedStrokes)
+                                contentTick++
                                 hasDirtyChanges = true
                                 scope.launch { snackbarHostState.showSnackbar("已规整 $snappedCount 处图形") }
                             } else {
@@ -675,7 +877,12 @@ fun SketchCanvasEditor(
                                     color = if (selected) colors.accentSoft else Color.Transparent,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(RunNoteRadii.pill))
-                                        .clickable { activeWidth = w },
+                                        .clickable {
+                                            activeWidth = w
+                                            if (activeTool == "select" && selection != null) {
+                                                applySelectionWidth(w)
+                                            }
+                                        },
                                 ) {
                                     Text(
                                         text = label,
@@ -702,6 +909,7 @@ fun SketchCanvasEditor(
                                             "grid" -> "plain"
                                             else -> "dot"
                                         }
+                                        contentTick++
                                         hasDirtyChanges = true
                                     },
                             ) {
@@ -777,271 +985,497 @@ fun SketchCanvasEditor(
                 val latestTool by rememberUpdatedState(activeTool)
                 val latestColor by rememberUpdatedState(activeColorHex)
                 val latestWidth by rememberUpdatedState(activeWidth)
+                val slopPx = 8f * density
 
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                        .onSizeChanged { canvasSize = it }
-                        .pointerInput(density) {
-                            awaitEachGesture {
-                                val firstDown = awaitFirstDown(requireUnconsumed = false)
-                                val tool = latestTool
-                                var isMultiTouch = false
-                                var eraseSnapshotTaken = false
-                                val startScreenPos = firstDown.position
-                                var maxDragDistPx = 0f
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .onSizeChanged { canvasSize = it }
+                            .pointerInput(note.id, density) {
+                                awaitEachGesture {
+                                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                    val tool = latestTool
+                                    var isMultiTouch = false
+                                    var eraseSnapshotTaken = false
+                                    val startScreenPos = firstDown.position
+                                    var maxDragDistPx = 0f
 
-                                fun toWorld(screen: Offset): Offset =
-                                    (screen - panOffset) / (density * zoom)
+                                    var activeResizeOrigShape: SketchShapeItem? = null
+                                    var activeResizeHandle: SketchHandle? = null
+                                    var activeMoveOrigStroke: SketchStroke? = null
+                                    var activeMoveOrigShape: SketchShapeItem? = null
+                                    var didPassMoveSlop = false
 
-                                val startWorldPos = toWorld(startScreenPos)
-                                if (tool == "pen" || tool == "highlighter") {
-                                    activeWorldPoints.clear()
-                                    activeWorldPoints.add(startWorldPos)
-                                    activePointTick++
-                                } else if (tool == "rect" || tool == "circle" || tool == "line" || tool == "arrow") {
-                                    activeShapeStart = startWorldPos
-                                    activeShapeEnd = startWorldPos
-                                }
+                                    fun toWorld(screen: Offset): Offset =
+                                        (screen - panOffset) / (density * zoom)
 
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.isEmpty()) break
+                                    val startWorldPos = toWorld(startScreenPos)
+                                    if (tool == "select") {
+                                        val curSel = selection
+                                        val curSelShape = if (curSel?.kind == SketchElementKind.SHAPE) {
+                                            shapes.firstOrNull { it.id == curSel.id }
+                                        } else null
+                                        val handleHit = curSelShape?.let {
+                                            hitTestHandle(it, startWorldPos, 24f / zoom.coerceAtLeast(0.1f))
+                                        }
+                                        if (handleHit != null && curSelShape != null) {
+                                            activeResizeOrigShape = curSelShape
+                                            activeResizeHandle = handleHit
+                                            dragPreviewShape = curSelShape
+                                            isDraggingSelection = true
+                                        } else {
+                                            val curSelBounds = when (curSel?.kind) {
+                                                SketchElementKind.STROKE -> strokes.firstOrNull { it.id == curSel.id }
+                                                    ?.let { getStrokeWorldBounds(it) }
+                                                SketchElementKind.SHAPE -> curSelShape?.let { getShapeWorldBounds(it) }
+                                                null -> null
+                                            }
+                                            val boxPad = 14f / zoom.coerceAtLeast(0.1f)
+                                            val insideCurSel = curSelBounds != null &&
+                                                startWorldPos.x in (curSelBounds.left - boxPad)..(curSelBounds.right + boxPad) &&
+                                                startWorldPos.y in (curSelBounds.top - boxPad)..(curSelBounds.bottom + boxPad)
+                                            val nextSel = if (insideCurSel) {
+                                                curSel
+                                            } else {
+                                                hitTestTopElement(strokes, shapes, startWorldPos, zoom)
+                                            }
+                                            selection = nextSel
+                                            when (nextSel?.kind) {
+                                                SketchElementKind.STROKE -> {
+                                                    activeMoveOrigStroke = strokes.firstOrNull { it.id == nextSel.id }
+                                                }
+                                                SketchElementKind.SHAPE -> {
+                                                    activeMoveOrigShape = shapes.firstOrNull { it.id == nextSel.id }
+                                                }
+                                                null -> {}
+                                            }
+                                        }
+                                    } else if (tool == "pen" || tool == "highlighter") {
+                                        activeWorldPoints.clear()
+                                        activeWorldPoints.add(startWorldPos)
+                                        activePointTick++
+                                    } else if (tool == "rect" || tool == "circle" || tool == "line" || tool == "arrow") {
+                                        activeShapeStart = startWorldPos
+                                        activeShapeEnd = startWorldPos
+                                    }
 
-                                    if (pressed.size >= 2) {
-                                        if (!isMultiTouch) {
-                                            isMultiTouch = true
-                                            activeWorldPoints.clear()
-                                            activePointTick++
-                                            activeShapeStart = null
-                                            activeShapeEnd = null
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.filter { it.pressed }
+                                        if (pressed.isEmpty()) break
+
+                                        if (pressed.size >= 2) {
+                                            if (!isMultiTouch) {
+                                                isMultiTouch = true
+                                                activeWorldPoints.clear()
+                                                activePointTick++
+                                                activeShapeStart = null
+                                                activeShapeEnd = null
+                                                activeResizeOrigShape = null
+                                                activeResizeHandle = null
+                                                activeMoveOrigStroke = null
+                                                activeMoveOrigShape = null
+                                                didPassMoveSlop = false
+                                                dragPreviewStroke = null
+                                                dragPreviewShape = null
+                                                isDraggingSelection = false
+                                            }
+                                        }
+
+                                        // Smoothly handle 2-finger zoom/pan AND 1-finger continuation after lifting a finger!
+                                        if (pressed.size >= 2 || tool == "pan" || isMultiTouch) {
+                                            val zoomChange = if (pressed.size >= 2) event.calculateZoom() else 1f
+                                            val panChange = event.calculatePan()
+                                            val centroid = event.calculateCentroid(useCurrent = false)
+                                            val prevZoom = zoom
+                                            val nextZoom = (prevZoom * zoomChange).coerceIn(0.3f, 3.0f)
+                                            if (pressed.size >= 2 && centroid != Offset.Unspecified && zoomChange != 1f) {
+                                                val scaleFactor = nextZoom / prevZoom
+                                                panOffset = centroid - (centroid - panOffset) * scaleFactor + panChange
+                                            } else {
+                                                panOffset += panChange
+                                            }
+                                            zoom = nextZoom
+                                            hasViewportChanges = true
+                                            viewportTick++
+                                            event.changes.forEach { it.consume() }
+                                        } else {
+                                            val ch = pressed.first()
+                                            maxDragDistPx = max(
+                                                maxDragDistPx,
+                                                hypot((ch.position.x - startScreenPos.x).toDouble(), (ch.position.y - startScreenPos.y).toDouble()).toFloat(),
+                                            )
+                                            ch.consume()
+                                            val worldPt = toWorld(ch.position)
+                                            when (tool) {
+                                                "select" -> {
+                                                    if (activeResizeOrigShape != null && activeResizeHandle != null) {
+                                                        dragPreviewShape = resizeShape(activeResizeOrigShape!!, activeResizeHandle!!, worldPt)
+                                                    } else if (activeMoveOrigStroke != null || activeMoveOrigShape != null) {
+                                                        if (!didPassMoveSlop && maxDragDistPx >= slopPx) {
+                                                            didPassMoveSlop = true
+                                                            isDraggingSelection = true
+                                                        }
+                                                        if (didPassMoveSlop) {
+                                                            val dx = worldPt.x - startWorldPos.x
+                                                            val dy = worldPt.y - startWorldPos.y
+                                                            activeMoveOrigStroke?.let {
+                                                                dragPreviewStroke = translateStroke(it, dx, dy)
+                                                            }
+                                                            activeMoveOrigShape?.let {
+                                                                dragPreviewShape = translateShape(it, dx, dy)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "pen", "highlighter" -> {
+                                                    activeWorldPoints.add(worldPt)
+                                                    activePointTick++
+                                                }
+                                                "rect", "circle", "line", "arrow" -> {
+                                                    activeShapeEnd = worldPt
+                                                }
+                                                "eraser" -> {
+                                                    val tol = 20f / zoom.coerceAtLeast(0.1f)
+                                                    val hitStrokeIdx = strokes.indexOfLast { st ->
+                                                        hitTestStroke(st, worldPt, tol)
+                                                    }
+                                                    val hitShapeIdx = if (hitStrokeIdx < 0) {
+                                                        shapes.indexOfLast { sh -> hitTestShape(sh, worldPt, tol) }
+                                                    } else -1
+                                                    if (hitStrokeIdx >= 0 || hitShapeIdx >= 0) {
+                                                        if (!eraseSnapshotTaken) {
+                                                            pushUndoSnapshot()
+                                                            eraseSnapshotTaken = true
+                                                        }
+                                                        if (hitStrokeIdx >= 0) {
+                                                            val rm = strokes.removeAt(hitStrokeIdx)
+                                                            if (selection?.id == rm.id) selection = null
+                                                        }
+                                                        if (hitShapeIdx >= 0) {
+                                                            val rm = shapes.removeAt(hitShapeIdx)
+                                                            if (selection?.id == rm.id) selection = null
+                                                        }
+                                                        contentTick++
+                                                        hasDirtyChanges = true
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
-                                    // Smoothly handle 2-finger zoom/pan AND 1-finger continuation after lifting a finger!
-                                    if (pressed.size >= 2 || tool == "pan" || isMultiTouch) {
-                                        val zoomChange = if (pressed.size >= 2) event.calculateZoom() else 1f
-                                        val panChange = event.calculatePan()
-                                        val centroid = event.calculateCentroid(useCurrent = false)
-                                        val prevZoom = zoom
-                                        val nextZoom = (prevZoom * zoomChange).coerceIn(0.3f, 3.0f)
-                                        if (pressed.size >= 2 && centroid != Offset.Unspecified && zoomChange != 1f) {
-                                            val scaleFactor = nextZoom / prevZoom
-                                            panOffset = centroid - (centroid - panOffset) * scaleFactor + panChange
-                                        } else {
-                                            panOffset += panChange
-                                        }
-                                        zoom = nextZoom
-                                        hasViewportChanges = true
-                                        viewportTick++
-                                        event.changes.forEach { it.consume() }
-                                    } else {
-                                        val ch = pressed.first()
-                                        maxDragDistPx = max(
-                                            maxDragDistPx,
-                                            hypot((ch.position.x - startScreenPos.x).toDouble(), (ch.position.y - startScreenPos.y).toDouble()).toFloat(),
-                                        )
-                                        ch.consume()
-                                        val worldPt = toWorld(ch.position)
-                                        when (tool) {
-                                            "pen", "highlighter" -> {
-                                                activeWorldPoints.add(worldPt)
-                                                activePointTick++
-                                            }
-                                            "rect", "circle", "line", "arrow" -> {
-                                                activeShapeEnd = worldPt
-                                            }
-                                            "eraser" -> {
-                                                val tol = 16f / zoom
-                                                val hitStrokeIdx = strokes.indexOfLast { st ->
-                                                    hitTestStroke(st, worldPt, tol)
-                                                }
-                                                val hitShapeIdx = if (hitStrokeIdx < 0) {
-                                                    shapes.indexOfLast { sh -> hitTestShape(sh, worldPt, tol) }
-                                                } else -1
-                                                if (hitStrokeIdx >= 0 || hitShapeIdx >= 0) {
-                                                    if (!eraseSnapshotTaken) {
-                                                        pushUndoSnapshot()
-                                                        eraseSnapshotTaken = true
-                                                    }
-                                                    if (hitStrokeIdx >= 0) strokes.removeAt(hitStrokeIdx)
-                                                    if (hitShapeIdx >= 0) shapes.removeAt(hitShapeIdx)
+                                    if (!isMultiTouch) {
+                                        if (tool == "select") {
+                                            if (activeResizeOrigShape != null && dragPreviewShape != null && maxDragDistPx >= 4f * density) {
+                                                val committed = dragPreviewShape!!
+                                                val idx = shapes.indexOfFirst { it.id == committed.id }
+                                                if (idx >= 0) {
+                                                    pushUndoSnapshot()
+                                                    shapes[idx] = committed
+                                                    contentTick++
                                                     hasDirtyChanges = true
                                                 }
+                                            } else if (didPassMoveSlop) {
+                                                dragPreviewStroke?.let { moved ->
+                                                    val idx = strokes.indexOfFirst { it.id == moved.id }
+                                                    if (idx >= 0) {
+                                                        pushUndoSnapshot()
+                                                        strokes[idx] = moved
+                                                        contentTick++
+                                                        hasDirtyChanges = true
+                                                    }
+                                                }
+                                                dragPreviewShape?.let { moved ->
+                                                    val idx = shapes.indexOfFirst { it.id == moved.id }
+                                                    if (idx >= 0) {
+                                                        pushUndoSnapshot()
+                                                        shapes[idx] = moved
+                                                        contentTick++
+                                                        hasDirtyChanges = true
+                                                    }
+                                                }
+                                            } else if (maxDragDistPx < slopPx) {
+                                                val nowMs = System.currentTimeMillis()
+                                                val curSel = selection
+                                                val isDoubleTap = curSel != null &&
+                                                    curSel.kind == SketchElementKind.SHAPE &&
+                                                    lastTapElementId == curSel.id &&
+                                                    (nowMs - lastTapUpTimeMs) in 30L..360L
+                                                if (isDoubleTap) {
+                                                    val idx = shapes.indexOfFirst { it.id == curSel!!.id }
+                                                    if (idx >= 0 && shapes[idx].resolvedType == "text") {
+                                                        editingTextShapeIdx = idx
+                                                        textInputDraft = shapes[idx].text
+                                                        pendingTextWorldPos = Offset(shapes[idx].x.toFloat(), shapes[idx].y.toFloat())
+                                                    }
+                                                    lastTapUpTimeMs = 0L
+                                                    lastTapElementId = null
+                                                } else {
+                                                    lastTapUpTimeMs = nowMs
+                                                    lastTapElementId = curSel?.id
+                                                }
                                             }
-                                        }
-                                    }
-                                }
-
-                                if (!isMultiTouch) {
-                                    if (tool == "text" && maxDragDistPx < 24f * density) {
-                                        val hitIdx = shapes.indexOfLast { sh ->
-                                            sh.resolvedType == "text" && hitTestShape(sh, startWorldPos, 20f / zoom)
-                                        }
-                                        if (hitIdx >= 0) {
-                                            editingTextShapeIdx = hitIdx
-                                            textInputDraft = shapes[hitIdx].text
-                                            pendingTextWorldPos = Offset(shapes[hitIdx].x.toFloat(), shapes[hitIdx].y.toFloat())
-                                        } else {
-                                            editingTextShapeIdx = -1
-                                            textInputDraft = ""
-                                            pendingTextWorldPos = startWorldPos
-                                        }
-                                    } else if ((tool == "pen" || tool == "highlighter") && activeWorldPoints.isNotEmpty()) {
-                                        pushUndoSnapshot()
-                                        val isHighlighter = tool == "highlighter"
-                                        strokes.add(
-                                            SketchStroke(
-                                                id = "st_${UUID.randomUUID().toString().take(8)}",
-                                                tool = tool,
-                                                color = latestColor,
-                                                width = if (isHighlighter) latestWidth * 2.5 else latestWidth,
-                                                opacity = if (isHighlighter) 0.35 else 1.0,
-                                                points = activeWorldPoints.map { listOf(it.x.toDouble(), it.y.toDouble()) },
-                                            )
-                                        )
-                                        hasDirtyChanges = true
-                                    } else if ((tool == "rect" || tool == "circle" || tool == "line" || tool == "arrow") &&
-                                        activeShapeStart != null && activeShapeEnd != null
-                                    ) {
-                                        val s = activeShapeStart!!
-                                        val e = activeShapeEnd!!
-                                        if (hypot((e.x - s.x).toDouble(), (e.y - s.y).toDouble()) > 6.0) {
-                                            pushUndoSnapshot()
-                                            val shape = if (tool == "line" || tool == "arrow") {
-                                                SketchShapeItem(
-                                                    id = "sh_${UUID.randomUUID().toString().take(8)}",
-                                                    type = tool,
-                                                    kind = tool,
-                                                    x = s.x.toDouble(),
-                                                    y = s.y.toDouble(),
-                                                    w = (e.x - s.x).toDouble(),
-                                                    h = (e.y - s.y).toDouble(),
-                                                    x1 = s.x.toDouble(),
-                                                    y1 = s.y.toDouble(),
-                                                    x2 = e.x.toDouble(),
-                                                    y2 = e.y.toDouble(),
-                                                    color = latestColor,
-                                                    strokeWidth = latestWidth,
-                                                )
+                                        } else if (tool == "text" && maxDragDistPx < 24f * density) {
+                                            val hitIdx = shapes.indexOfLast { sh ->
+                                                sh.resolvedType == "text" && hitTestShape(sh, startWorldPos, 20f / zoom)
+                                            }
+                                            if (hitIdx >= 0) {
+                                                editingTextShapeIdx = hitIdx
+                                                textInputDraft = shapes[hitIdx].text
+                                                pendingTextWorldPos = Offset(shapes[hitIdx].x.toFloat(), shapes[hitIdx].y.toFloat())
                                             } else {
-                                                SketchShapeItem(
-                                                    id = "sh_${UUID.randomUUID().toString().take(8)}",
-                                                    type = tool,
-                                                    kind = tool,
-                                                    x = min(s.x, e.x).toDouble(),
-                                                    y = min(s.y, e.y).toDouble(),
-                                                    w = abs(e.x - s.x).toDouble(),
-                                                    h = abs(e.y - s.y).toDouble(),
-                                                    color = latestColor,
-                                                    strokeWidth = latestWidth,
-                                                )
+                                                editingTextShapeIdx = -1
+                                                textInputDraft = ""
+                                                pendingTextWorldPos = startWorldPos
                                             }
-                                            shapes.add(shape)
+                                        } else if ((tool == "pen" || tool == "highlighter") && activeWorldPoints.isNotEmpty()) {
+                                            pushUndoSnapshot()
+                                            val isHighlighter = tool == "highlighter"
+                                            strokes.add(
+                                                SketchStroke(
+                                                    id = "st_${UUID.randomUUID().toString().take(8)}",
+                                                    tool = tool,
+                                                    color = latestColor,
+                                                    width = if (isHighlighter) latestWidth * 2.5 else latestWidth,
+                                                    opacity = if (isHighlighter) 0.35 else 1.0,
+                                                    points = activeWorldPoints.map { listOf(it.x.toDouble(), it.y.toDouble()) },
+                                                )
+                                            )
+                                            contentTick++
                                             hasDirtyChanges = true
+                                        } else if ((tool == "rect" || tool == "circle" || tool == "line" || tool == "arrow") &&
+                                            activeShapeStart != null && activeShapeEnd != null
+                                        ) {
+                                            val s = activeShapeStart!!
+                                            val e = activeShapeEnd!!
+                                            if (hypot((e.x - s.x).toDouble(), (e.y - s.y).toDouble()) > 6.0) {
+                                                pushUndoSnapshot()
+                                                val shape = if (tool == "line" || tool == "arrow") {
+                                                    SketchShapeItem(
+                                                        id = "sh_${UUID.randomUUID().toString().take(8)}",
+                                                        type = tool,
+                                                        kind = tool,
+                                                        x = s.x.toDouble(),
+                                                        y = s.y.toDouble(),
+                                                        w = (e.x - s.x).toDouble(),
+                                                        h = (e.y - s.y).toDouble(),
+                                                        x1 = s.x.toDouble(),
+                                                        y1 = s.y.toDouble(),
+                                                        x2 = e.x.toDouble(),
+                                                        y2 = e.y.toDouble(),
+                                                        color = latestColor,
+                                                        strokeWidth = latestWidth,
+                                                        width = latestWidth,
+                                                    )
+                                                } else {
+                                                    SketchShapeItem(
+                                                        id = "sh_${UUID.randomUUID().toString().take(8)}",
+                                                        type = tool,
+                                                        kind = tool,
+                                                        x = min(s.x, e.x).toDouble(),
+                                                        y = min(s.y, e.y).toDouble(),
+                                                        w = abs(e.x - s.x).toDouble(),
+                                                        h = abs(e.y - s.y).toDouble(),
+                                                        color = latestColor,
+                                                        strokeWidth = latestWidth,
+                                                        width = latestWidth,
+                                                    )
+                                                }
+                                                shapes.add(shape)
+                                                selection = SketchSelection(SketchElementKind.SHAPE, shape.id)
+                                                activeTool = "select"
+                                                contentTick++
+                                                hasDirtyChanges = true
+                                            }
                                         }
                                     }
+                                    dragPreviewStroke = null
+                                    dragPreviewShape = null
+                                    isDraggingSelection = false
+                                    activeWorldPoints.clear()
+                                    activePointTick++
+                                    activeShapeStart = null
+                                    activeShapeEnd = null
                                 }
-                                activeWorldPoints.clear()
-                                activePointTick++
-                                activeShapeStart = null
-                                activeShapeEnd = null
-                            }
-                        },
-                ) {
-                    val scale = density * zoom
-                    fun toScreen(world: Offset) = panOffset + world * scale
+                            },
+                    ) {
+                        val scale = density * zoom
+                        fun toScreen(world: Offset) = panOffset + world * scale
 
-                    // Background pattern
-                    if (backgroundMode != "plain") {
-                        val stepPx = 28f * scale
-                        if (stepPx >= 10f) {
-                            val startX = ((panOffset.x % stepPx) + stepPx) % stepPx
-                            val startY = ((panOffset.y % stepPx) + stepPx) % stepPx
-                            if (backgroundMode == "dot") {
-                                var x = startX
-                                while (x < size.width) {
+                        // Background pattern
+                        if (backgroundMode != "plain") {
+                            val stepPx = 28f * scale
+                            if (stepPx >= 10f) {
+                                val startX = ((panOffset.x % stepPx) + stepPx) % stepPx
+                                val startY = ((panOffset.y % stepPx) + stepPx) % stepPx
+                                if (backgroundMode == "dot") {
+                                    var x = startX
+                                    while (x < size.width) {
+                                        var y = startY
+                                        while (y < size.height) {
+                                            drawCircle(dotColor, radius = 1.4.dp.toPx(), center = Offset(x, y))
+                                            y += stepPx
+                                        }
+                                        x += stepPx
+                                    }
+                                } else {
+                                    var x = startX
+                                    while (x < size.width) {
+                                        drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+                                        x += stepPx
+                                    }
                                     var y = startY
                                     while (y < size.height) {
-                                        drawCircle(dotColor, radius = 1.4.dp.toPx(), center = Offset(x, y))
+                                        drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                                         y += stepPx
                                     }
-                                    x += stepPx
                                 }
+                            }
+                        }
+
+                        // Committed strokes drawn BEFORE shapes (matches desktop/iOS z-order)
+                        val previewSt = dragPreviewStroke
+                        strokes.forEach { rawStroke ->
+                            val stroke = if (previewSt != null && rawStroke.id == previewSt.id) previewSt else rawStroke
+                            if (stroke.tool != "eraser") {
+                                val pts = stroke.points.mapNotNull {
+                                    if (it.size >= 2) toScreen(Offset(it[0].toFloat(), it[1].toFloat())) else null
+                                }
+                                if (pts.isNotEmpty()) {
+                                    val drawColor = resolveSketchColor(stroke.color, colors.accent)
+                                        .copy(alpha = stroke.opacity.toFloat().coerceIn(0.1f, 1f))
+                                    drawStrokePath(pts, drawColor, stroke.width.toFloat() * scale)
+                                }
+                            }
+                        }
+
+                        // Committed shapes
+                        val previewSh = dragPreviewShape
+                        shapes.forEach { rawShape ->
+                            val shape = if (previewSh != null && rawShape.id == previewSh.id) previewSh else rawShape
+                            drawSketchShape(shape, ::toScreen, zoom, scale, colors.accent, colors.textPrimary, textMeasurer)
+                        }
+
+                        // Active preview stroke (read activePointTick to invalidate on O(1) mutable buffer append)
+                        @Suppress("UNUSED_VARIABLE")
+                        val pointTick = activePointTick
+                        if (activeWorldPoints.isNotEmpty()) {
+                            val drawColor = resolveSketchColor(activeColorHex, colors.accent)
+                                .copy(alpha = if (activeTool == "highlighter") 0.35f else 1f)
+                            val w = if (activeTool == "highlighter") activeWidth.toFloat() * 2.5f else activeWidth.toFloat()
+                            drawStrokePath(activeWorldPoints.map(::toScreen), drawColor, w * scale)
+                        }
+
+                        // Active preview shape
+                        if (activeShapeStart != null && activeShapeEnd != null) {
+                            val s = activeShapeStart!!
+                            val e = activeShapeEnd!!
+                            val preview = if (activeTool == "line" || activeTool == "arrow") {
+                                SketchShapeItem(
+                                    type = activeTool,
+                                    kind = activeTool,
+                                    x1 = s.x.toDouble(),
+                                    y1 = s.y.toDouble(),
+                                    x2 = e.x.toDouble(),
+                                    y2 = e.y.toDouble(),
+                                    color = activeColorHex,
+                                    strokeWidth = activeWidth,
+                                    width = activeWidth,
+                                )
                             } else {
-                                var x = startX
-                                while (x < size.width) {
-                                    drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
-                                    x += stepPx
+                                SketchShapeItem(
+                                    type = activeTool,
+                                    kind = activeTool,
+                                    x = min(s.x, e.x).toDouble(),
+                                    y = min(s.y, e.y).toDouble(),
+                                    w = abs(e.x - s.x).toDouble(),
+                                    h = abs(e.y - s.y).toDouble(),
+                                    color = activeColorHex,
+                                    strokeWidth = activeWidth,
+                                    width = activeWidth,
+                                )
+                            }
+                            drawSketchShape(preview, ::toScreen, zoom, scale, colors.accent, colors.textPrimary, textMeasurer)
+                        }
+
+                        // Active selection overlay
+                        val activeSel = selection
+                        if (activeTool == "select" && activeSel != null) {
+                            when (activeSel.kind) {
+                                SketchElementKind.STROKE -> {
+                                    val st = (previewSt?.takeIf { it.id == activeSel.id })
+                                        ?: strokes.firstOrNull { it.id == activeSel.id }
+                                    st?.let { getStrokeWorldBounds(it) }?.let { wb ->
+                                        drawSketchSelectionOverlay(wb, emptyList(), ::toScreen, colors.accent, colors.bgSurface)
+                                    }
                                 }
-                                var y = startY
-                                while (y < size.height) {
-                                    drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-                                    y += stepPx
+                                SketchElementKind.SHAPE -> {
+                                    val sh = (previewSh?.takeIf { it.id == activeSel.id })
+                                        ?: shapes.firstOrNull { it.id == activeSel.id }
+                                    sh?.let { item ->
+                                        val wb = getShapeWorldBounds(item)
+                                        val handles = getSelectionHandles(item)
+                                        drawSketchSelectionOverlay(wb, handles, ::toScreen, colors.accent, colors.bgSurface)
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Committed shapes
-                    shapes.forEach { shape ->
-                        drawSketchShape(shape, ::toScreen, zoom, scale, colors.accent, colors.textPrimary, textMeasurer)
-                    }
-
-                    // Committed strokes (skip legacy white eraser strokes cleanly)
-                    strokes.forEach { stroke ->
-                        if (stroke.tool != "eraser") {
-                            val pts = stroke.points.mapNotNull {
-                                if (it.size >= 2) toScreen(Offset(it[0].toFloat(), it[1].toFloat())) else null
-                            }
-                            if (pts.isNotEmpty()) {
-                                val drawColor = parseHexColor(stroke.color, colors.accent)
-                                    .copy(alpha = stroke.opacity.toFloat().coerceIn(0.1f, 1f))
-                                drawStrokePath(pts, drawColor, stroke.width.toFloat() * scale)
-                            }
+                    // Contextual Floating Selection Action Pill
+                    val curSel = selection
+                    if (activeTool == "select" && curSel != null && !isDraggingSelection && pendingTextWorldPos == null && canvasSize.width > 0) {
+                        val selBoundsWorld = when (curSel.kind) {
+                            SketchElementKind.STROKE -> strokes.firstOrNull { it.id == curSel.id }?.let { getStrokeWorldBounds(it) }
+                            SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == curSel.id }?.let { getShapeWorldBounds(it) }
                         }
-                    }
-
-                    // Active preview stroke (read activePointTick to invalidate on O(1) mutable buffer append)
-                    @Suppress("UNUSED_VARIABLE")
-                    val pointTick = activePointTick
-                    if (activeWorldPoints.isNotEmpty()) {
-                        val drawColor = parseHexColor(activeColorHex, colors.accent)
-                            .copy(alpha = if (activeTool == "highlighter") 0.35f else 1f)
-                        val w = if (activeTool == "highlighter") activeWidth.toFloat() * 2.5f else activeWidth.toFloat()
-                        drawStrokePath(activeWorldPoints.map(::toScreen), drawColor, w * scale)
-                    }
-
-                    // Active preview shape
-                    if (activeShapeStart != null && activeShapeEnd != null) {
-                        val s = activeShapeStart!!
-                        val e = activeShapeEnd!!
-                        val preview = if (activeTool == "line" || activeTool == "arrow") {
-                            SketchShapeItem(
-                                type = activeTool,
-                                kind = activeTool,
-                                x1 = s.x.toDouble(),
-                                y1 = s.y.toDouble(),
-                                x2 = e.x.toDouble(),
-                                y2 = e.y.toDouble(),
-                                color = activeColorHex,
-                                strokeWidth = activeWidth,
-                            )
-                        } else {
-                            SketchShapeItem(
-                                type = activeTool,
-                                kind = activeTool,
-                                x = min(s.x, e.x).toDouble(),
-                                y = min(s.y, e.y).toDouble(),
-                                w = abs(e.x - s.x).toDouble(),
-                                h = abs(e.y - s.y).toDouble(),
-                                color = activeColorHex,
-                                strokeWidth = activeWidth,
+                        val selShape = if (curSel.kind == SketchElementKind.SHAPE) {
+                            shapes.firstOrNull { it.id == curSel.id }
+                        } else null
+                        if (selBoundsWorld != null) {
+                            val scale = density * zoom
+                            val tlX = panOffset.x + selBoundsWorld.left * scale
+                            val tlY = panOffset.y + selBoundsWorld.top * scale
+                            val brX = panOffset.x + selBoundsWorld.right * scale
+                            val brY = panOffset.y + selBoundsWorld.bottom * scale
+                            val isText = selShape?.resolvedType == "text"
+                            val canFill = selShape?.resolvedType?.let {
+                                it == "rect" || it == "circle" || it == "ellipse"
+                            } == true
+                            val actionCount = 3 + (if (isText) 1 else 0) + (if (canFill) 1 else 0)
+                            val estPillW = (actionCount * 54f + 16f) * density
+                            val estPillH = 40f * density
+                            val padPx = 8f * density
+                            val centerX = (tlX + brX) * 0.5f - estPillW * 0.5f
+                            val pillX = centerX.coerceIn(padPx, max(padPx, canvasSize.width - estPillW - padPx))
+                            val aboveY = tlY - estPillH - 12f * density
+                            val belowY = brY + 12f * density
+                            val pillY = when {
+                                aboveY >= padPx -> aboveY
+                                belowY + estPillH <= canvasSize.height - padPx -> belowY
+                                else -> padPx
+                            }
+                            SketchSelectionActionPill(
+                                isText = isText,
+                                canFill = canFill,
+                                isFilled = !selShape?.fill.isNullOrBlank(),
+                                modifier = Modifier.offset { IntOffset(pillX.roundToInt(), pillY.roundToInt()) },
+                                onEditText = {
+                                    val idx = shapes.indexOfFirst { it.id == curSel.id }
+                                    if (idx >= 0) {
+                                        editingTextShapeIdx = idx
+                                        textInputDraft = shapes[idx].text
+                                        pendingTextWorldPos = Offset(shapes[idx].x.toFloat(), shapes[idx].y.toFloat())
+                                    }
+                                },
+                                onToggleFill = { toggleSelectionFill() },
+                                onDuplicate = { duplicateSelectedElement() },
+                                onBringToFront = { bringSelectionToFront() },
+                                onDelete = { deleteSelection() },
                             )
                         }
-                        drawSketchShape(preview, ::toScreen, zoom, scale, colors.accent, colors.textPrimary, textMeasurer)
                     }
                 }
             }
@@ -1073,6 +1507,8 @@ fun SketchCanvasEditor(
                         pushUndoSnapshot()
                         strokes.clear()
                         shapes.clear()
+                        selection = null
+                        contentTick++
                         hasDirtyChanges = true
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = colors.danger, contentColor = Color.White),
@@ -1122,7 +1558,9 @@ fun SketchCanvasEditor(
                         if (clean.isEmpty()) {
                             if (editIdx in shapes.indices) {
                                 pushUndoSnapshot()
-                                shapes.removeAt(editIdx)
+                                val rm = shapes.removeAt(editIdx)
+                                if (selection?.id == rm.id) selection = null
+                                contentTick++
                                 hasDirtyChanges = true
                             }
                             return@Button
@@ -1140,20 +1578,22 @@ fun SketchCanvasEditor(
                                 h = estH,
                             )
                         } else {
-                            shapes.add(
-                                SketchShapeItem(
-                                    id = "sh_${UUID.randomUUID().toString().take(8)}",
-                                    type = "text",
-                                    kind = "text",
-                                    x = targetPos.x.toDouble(),
-                                    y = targetPos.y.toDouble(),
-                                    w = estW,
-                                    h = estH,
-                                    color = activeColorHex,
-                                    text = clean,
-                                )
+                            val newTextShape = SketchShapeItem(
+                                id = "sh_${UUID.randomUUID().toString().take(8)}",
+                                type = "text",
+                                kind = "text",
+                                x = targetPos.x.toDouble(),
+                                y = targetPos.y.toDouble(),
+                                w = estW,
+                                h = estH,
+                                color = activeColorHex,
+                                text = clean,
                             )
+                            shapes.add(newTextShape)
+                            selection = SketchSelection(SketchElementKind.SHAPE, newTextShape.id)
+                            activeTool = "select"
                         }
+                        contentTick++
                         hasDirtyChanges = true
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
@@ -1257,5 +1697,82 @@ private fun ToolPill(
                 softWrap = false,
             )
         }
+    }
+}
+
+@Composable
+private fun SketchSelectionActionPill(
+    isText: Boolean,
+    canFill: Boolean,
+    isFilled: Boolean,
+    modifier: Modifier = Modifier,
+    onEditText: () -> Unit,
+    onToggleFill: () -> Unit,
+    onDuplicate: () -> Unit,
+    onBringToFront: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        modifier = modifier.shadow(6.dp, RoundedCornerShape(RunNoteRadii.pill)),
+        shape = RoundedCornerShape(RunNoteRadii.pill),
+        color = colors.bgSurface,
+        border = BorderStroke(1.dp, colors.border),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isText) {
+                SelectionPillBtn("编辑", Icons.Rounded.Edit, false, colors.textPrimary, onEditText)
+            }
+            if (canFill) {
+                SelectionPillBtn(
+                    label = "填充",
+                    icon = Icons.Rounded.FormatColorFill,
+                    active = isFilled,
+                    tint = if (isFilled) colors.accent else colors.textPrimary,
+                    onClick = onToggleFill,
+                )
+            }
+            SelectionPillBtn("复制", Icons.Rounded.ContentCopy, false, colors.textPrimary, onDuplicate)
+            SelectionPillBtn("置顶", Icons.Rounded.FlipToFront, false, colors.textPrimary, onBringToFront)
+            SelectionPillBtn("删除", Icons.Rounded.DeleteOutline, false, colors.danger, onDelete)
+        }
+    }
+}
+
+@Composable
+private fun SelectionPillBtn(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    active: Boolean,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(RunNoteRadii.pill))
+            .background(if (active) colors.accentSoft else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }

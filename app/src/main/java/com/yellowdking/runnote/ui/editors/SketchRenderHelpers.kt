@@ -4,19 +4,24 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Paint
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.yellowdking.runnote.data.SketchStroke
@@ -48,6 +53,8 @@ internal data class SketchShapeItem(
     val color: String = "#4B8B78",
     val strokeWidth: Double = 3.0,
     val width: Double? = null,
+    val radius: Double? = null,
+    val fontSize: Double? = null,
     val fill: String = "",
     val text: String = "",
 ) {
@@ -56,7 +63,8 @@ internal data class SketchShapeItem(
 
     fun normalizedForSave(): SketchShapeItem {
         val t = resolvedType
-        return copy(type = t, kind = t)
+        val effW = width ?: strokeWidth
+        return copy(type = t, kind = t, strokeWidth = effW, width = effW)
     }
 }
 
@@ -102,17 +110,42 @@ internal fun DrawScope.drawSketchShape(
     textColor: Color,
     textMeasurer: TextMeasurer,
 ) {
-    val color = parseHexColor(shape.color, fallbackColor)
+    val color = resolveSketchColor(shape.color, fallbackColor)
     val sw = ((shape.width ?: shape.strokeWidth).toFloat() * scale).coerceAtLeast(1.2f)
     when (shape.resolvedType) {
         "rect" -> {
-            val tl = toScreen(Offset(shape.x.toFloat(), shape.y.toFloat()))
-            val sz = Size(shape.w.toFloat() * scale, shape.h.toFloat() * scale)
-            drawRect(color = color, topLeft = tl, size = sz, style = Stroke(width = sw))
+            val l = min(shape.x, shape.x + shape.w).toFloat()
+            val t = min(shape.y, shape.y + shape.h).toFloat()
+            val rw = kotlin.math.abs(shape.w).toFloat()
+            val rh = kotlin.math.abs(shape.h).toFloat()
+            val tl = toScreen(Offset(l, t))
+            val sz = Size(rw * scale, rh * scale)
+            val radPx = ((shape.radius ?: 0.0).toFloat() * scale).coerceIn(0f, min(sz.width, sz.height) / 2f)
+            if (shape.fill.isNotBlank()) {
+                val fillCol = resolveSketchColor(shape.fill, color).copy(alpha = 0.14f)
+                if (radPx > 0.5f) {
+                    drawRoundRect(color = fillCol, topLeft = tl, size = sz, cornerRadius = CornerRadius(radPx, radPx), style = Fill)
+                } else {
+                    drawRect(color = fillCol, topLeft = tl, size = sz, style = Fill)
+                }
+            }
+            if (radPx > 0.5f) {
+                drawRoundRect(color = color, topLeft = tl, size = sz, cornerRadius = CornerRadius(radPx, radPx), style = Stroke(width = sw))
+            } else {
+                drawRect(color = color, topLeft = tl, size = sz, style = Stroke(width = sw))
+            }
         }
         "circle", "ellipse" -> {
-            val tl = toScreen(Offset(shape.x.toFloat(), shape.y.toFloat()))
-            val sz = Size(shape.w.toFloat() * scale, shape.h.toFloat() * scale)
+            val l = min(shape.x, shape.x + shape.w).toFloat()
+            val t = min(shape.y, shape.y + shape.h).toFloat()
+            val rw = kotlin.math.abs(shape.w).toFloat()
+            val rh = kotlin.math.abs(shape.h).toFloat()
+            val tl = toScreen(Offset(l, t))
+            val sz = Size(rw * scale, rh * scale)
+            if (shape.fill.isNotBlank()) {
+                val fillCol = resolveSketchColor(shape.fill, color).copy(alpha = 0.14f)
+                drawOval(color = fillCol, topLeft = tl, size = sz, style = Fill)
+            }
             drawOval(color = color, topLeft = tl, size = sz, style = Stroke(width = sw))
         }
         "line", "arrow" -> {
@@ -142,15 +175,52 @@ internal fun DrawScope.drawSketchShape(
         }
         "text" -> if (shape.text.isNotBlank()) {
             val tl = toScreen(Offset(shape.x.toFloat(), shape.y.toFloat()))
+            val maxW = if (shape.w > 24.0) (shape.w.toFloat() * scale).roundToInt().coerceAtLeast(32) else Constraints.Infinity
+            val baseFs = (shape.fontSize ?: 15.0).toFloat()
             val layout = textMeasurer.measure(
                 text = shape.text,
                 style = TextStyle(
-                    color = color.takeIf { shape.color.isNotBlank() } ?: textColor,
-                    fontSize = (15f * zoom).coerceIn(8f, 48f).sp,
+                    color = if (shape.color.isNotBlank()) resolveSketchColor(shape.color, textColor) else textColor,
+                    fontSize = (baseFs * zoom).coerceIn(8f, 48f).sp,
                 ),
+                constraints = Constraints(maxWidth = maxW),
             )
             drawText(layout, topLeft = tl)
         }
+    }
+}
+
+internal fun DrawScope.drawSketchSelectionOverlay(
+    bounds: Rect,
+    handles: List<SketchHandlePoint>,
+    toScreen: (Offset) -> Offset,
+    accentColor: Color,
+    surfaceColor: Color,
+) {
+    val tl = toScreen(Offset(bounds.left, bounds.top))
+    val br = toScreen(Offset(bounds.right, bounds.bottom))
+    val boxSize = Size(max(4f, br.x - tl.x), max(4f, br.y - tl.y))
+    drawRect(
+        color = accentColor.copy(alpha = 0.04f),
+        topLeft = tl,
+        size = boxSize,
+        style = Fill,
+    )
+    drawRect(
+        color = accentColor,
+        topLeft = tl,
+        size = boxSize,
+        style = Stroke(
+            width = 1.6.dp.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f),
+        ),
+    )
+    val handleR = 6.5.dp.toPx()
+    val strokeW = 2.dp.toPx()
+    for (hp in handles) {
+        val c = toScreen(hp.worldPos)
+        drawCircle(color = surfaceColor, radius = handleR, center = c)
+        drawCircle(color = accentColor, radius = handleR, center = c, style = Stroke(width = strokeW))
     }
 }
 
@@ -275,49 +345,13 @@ internal fun renderSketchBitmap(
     fun sx(wx: Float) = (wx - minX + pad) * effScale
     fun sy(wy: Float) = (wy - minY + pad) * effScale
 
-    for (sh in shapes) {
-        val rawC = parseHexColor(sh.color, Color(fallbackColor)).toArgb()
-        val c = if (highContrastForOcr) contrastInkForWhiteBg(rawC) else rawC
-        paint.color = c
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = ((sh.width ?: sh.strokeWidth).toFloat() * effScale).coerceAtLeast(2f)
-        when (sh.resolvedType) {
-            "rect" -> canvas.drawRect(sx(sh.x.toFloat()), sy(sh.y.toFloat()), sx((sh.x + sh.w).toFloat()), sy((sh.y + sh.h).toFloat()), paint)
-            "circle", "ellipse" -> canvas.drawOval(sx(sh.x.toFloat()), sy(sh.y.toFloat()), sx((sh.x + sh.w).toFloat()), sy((sh.y + sh.h).toFloat()), paint)
-            "line", "arrow" -> {
-                val x1 = sx((sh.x1 ?: sh.x).toFloat())
-                val y1 = sy((sh.y1 ?: sh.y).toFloat())
-                val x2 = sx((sh.x2 ?: (sh.x + sh.w)).toFloat())
-                val y2 = sy((sh.y2 ?: (sh.y + sh.h)).toFloat())
-                canvas.drawLine(x1, y1, x2, y2, paint)
-                if (sh.resolvedType == "arrow") {
-                    val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
-                    val headLen = (12f * effScale).coerceIn(10f, 40f)
-                    val a1 = angle - Math.PI / 6.0
-                    val a2 = angle + Math.PI / 6.0
-                    canvas.drawLine(x2, y2, (x2 - headLen * cos(a1)).toFloat(), (y2 - headLen * sin(a1)).toFloat(), paint)
-                    canvas.drawLine(x2, y2, (x2 - headLen * cos(a2)).toFloat(), (y2 - headLen * sin(a2)).toFloat(), paint)
-                }
-            }
-            "text" -> if (sh.text.isNotBlank()) {
-                paint.style = Paint.Style.FILL
-                paint.color = if (sh.color.isNotBlank()) c else textColor
-                paint.textSize = 15f * effScale
-                val baseY = sy(sh.y.toFloat()) - paint.fontMetrics.ascent
-                for ((lineIdx, lineStr) in sh.text.lines().withIndex()) {
-                    canvas.drawText(lineStr, sx(sh.x.toFloat()), baseY + lineIdx * (19f * effScale), paint)
-                }
-            }
-        }
-    }
-
     for (st in strokes) {
         if (st.tool == "eraser") continue
         val pts = st.points.mapNotNull {
             if (it.size >= 2) Offset(sx(it[0].toFloat()), sy(it[1].toFloat())) else null
         }
         if (pts.isEmpty()) continue
-        val rawArgb = parseHexColor(st.color, Color(fallbackColor))
+        val rawArgb = resolveSketchColor(st.color, Color(fallbackColor))
             .copy(alpha = if (highContrastForOcr) 1f else st.opacity.toFloat().coerceIn(0.1f, 1f))
             .toArgb()
         paint.color = if (highContrastForOcr) contrastInkForWhiteBg(rawArgb) else rawArgb
@@ -337,6 +371,75 @@ internal fun renderSketchBitmap(
                 lineTo(pts.last().x, pts.last().y)
             }
             canvas.drawPath(p, paint)
+        }
+    }
+
+    for (sh in shapes) {
+        val rawC = resolveSketchColor(sh.color, Color(fallbackColor)).toArgb()
+        val c = if (highContrastForOcr) contrastInkForWhiteBg(rawC) else rawC
+        val strokeW = ((sh.width ?: sh.strokeWidth).toFloat() * effScale).coerceAtLeast(2f)
+        when (sh.resolvedType) {
+            "rect" -> {
+                val l = sx(min(sh.x, sh.x + sh.w).toFloat())
+                val t = sy(min(sh.y, sh.y + sh.h).toFloat())
+                val r = sx(max(sh.x, sh.x + sh.w).toFloat())
+                val b = sy(max(sh.y, sh.y + sh.h).toFloat())
+                val rad = ((sh.radius ?: 0.0).toFloat() * effScale).coerceAtLeast(0f)
+                if (!highContrastForOcr && sh.fill.isNotBlank()) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = resolveSketchColor(sh.fill, Color(rawC)).copy(alpha = 0.14f).toArgb()
+                    if (rad > 0.5f) canvas.drawRoundRect(l, t, r, b, rad, rad, paint)
+                    else canvas.drawRect(l, t, r, b, paint)
+                }
+                paint.style = Paint.Style.STROKE
+                paint.color = c
+                paint.strokeWidth = strokeW
+                if (rad > 0.5f) canvas.drawRoundRect(l, t, r, b, rad, rad, paint)
+                else canvas.drawRect(l, t, r, b, paint)
+            }
+            "circle", "ellipse" -> {
+                val l = sx(min(sh.x, sh.x + sh.w).toFloat())
+                val t = sy(min(sh.y, sh.y + sh.h).toFloat())
+                val r = sx(max(sh.x, sh.x + sh.w).toFloat())
+                val b = sy(max(sh.y, sh.y + sh.h).toFloat())
+                if (!highContrastForOcr && sh.fill.isNotBlank()) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = resolveSketchColor(sh.fill, Color(rawC)).copy(alpha = 0.14f).toArgb()
+                    canvas.drawOval(l, t, r, b, paint)
+                }
+                paint.style = Paint.Style.STROKE
+                paint.color = c
+                paint.strokeWidth = strokeW
+                canvas.drawOval(l, t, r, b, paint)
+            }
+            "line", "arrow" -> {
+                paint.style = Paint.Style.STROKE
+                paint.color = c
+                paint.strokeWidth = strokeW
+                val x1 = sx((sh.x1 ?: sh.x).toFloat())
+                val y1 = sy((sh.y1 ?: sh.y).toFloat())
+                val x2 = sx((sh.x2 ?: (sh.x + sh.w)).toFloat())
+                val y2 = sy((sh.y2 ?: (sh.y + sh.h)).toFloat())
+                canvas.drawLine(x1, y1, x2, y2, paint)
+                if (sh.resolvedType == "arrow") {
+                    val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+                    val headLen = (12f * effScale).coerceIn(10f, 40f)
+                    val a1 = angle - Math.PI / 6.0
+                    val a2 = angle + Math.PI / 6.0
+                    canvas.drawLine(x2, y2, (x2 - headLen * cos(a1)).toFloat(), (y2 - headLen * sin(a1)).toFloat(), paint)
+                    canvas.drawLine(x2, y2, (x2 - headLen * cos(a2)).toFloat(), (y2 - headLen * sin(a2)).toFloat(), paint)
+                }
+            }
+            "text" -> if (sh.text.isNotBlank()) {
+                paint.style = Paint.Style.FILL
+                paint.color = if (sh.color.isNotBlank()) c else textColor
+                val fs = (sh.fontSize ?: 15.0).toFloat() * effScale
+                paint.textSize = fs
+                val baseY = sy(sh.y.toFloat()) - paint.fontMetrics.ascent
+                for ((lineIdx, lineStr) in sh.text.lines().withIndex()) {
+                    canvas.drawText(lineStr, sx(sh.x.toFloat()), baseY + lineIdx * (fs * 1.3f), paint)
+                }
+            }
         }
     }
     return bitmap
