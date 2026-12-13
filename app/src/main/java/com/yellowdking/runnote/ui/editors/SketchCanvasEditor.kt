@@ -880,7 +880,7 @@ fun SketchCanvasEditor(
                                         .clickable {
                                             activeWidth = w
                                             if (activeTool == "select" && selection != null) {
-                                                applySelectionWidth(w)
+                                                applyWidthToSelection(w)
                                             }
                                         },
                                 ) {
