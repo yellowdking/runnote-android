@@ -220,6 +220,7 @@ fun SketchCanvasEditor(
         mutableStateListOf<SketchStroke>().apply {
             val arr = note.content["strokes"] as? JsonArray
             arr?.mapNotNull { runCatching { RunNoteJson.decodeFromJsonElement<SketchStroke>(it) }.getOrNull() }
+                ?.map { if (it.id.isBlank()) it.copy(id = "st_${UUID.randomUUID().toString().take(8)}") else it }
                 ?.let { addAll(it) }
         }
     }
@@ -245,12 +246,15 @@ fun SketchCanvasEditor(
     var activeColorHex by remember { mutableStateOf(MorandiPalette[1].hex) }
     var activeWidth by remember { mutableStateOf(3.5) }
 
-    var selection by remember(note.id) { mutableStateOf<SketchSelection?>(null) }
+    var selectedItems by remember(note.id) { mutableStateOf<Set<SketchSelection>>(emptySet()) }
     var isDraggingSelection by remember { mutableStateOf(false) }
-    var dragPreviewStroke by remember { mutableStateOf<SketchStroke?>(null) }
+    var dragMoveDelta by remember { mutableStateOf(Offset.Zero) }
     var dragPreviewShape by remember { mutableStateOf<SketchShapeItem?>(null) }
+    var marqueeStartWorld by remember { mutableStateOf<Offset?>(null) }
+    var marqueeEndWorld by remember { mutableStateOf<Offset?>(null) }
     var lastTapUpTimeMs by remember { mutableStateOf(0L) }
     var lastTapElementId by remember { mutableStateOf<String?>(null) }
+    val toolRowScrollState = rememberScrollState()
 
     var showClearConfirm by remember { mutableStateOf(false) }
     var pendingTextWorldPos by remember { mutableStateOf<Offset?>(null) }
@@ -259,12 +263,16 @@ fun SketchCanvasEditor(
     var ocrBusy by remember(note.id) { mutableStateOf(false) }
     var ocrSession by remember { mutableStateOf<OcrSheetSession?>(null) }
 
+    fun singleSelected(): SketchSelection? = if (selectedItems.size == 1) selectedItems.first() else null
+
     fun selectTool(nextTool: String) {
         activeTool = nextTool
         if (nextTool != "select") {
-            selection = null
-            dragPreviewStroke = null
+            selectedItems = emptySet()
+            dragMoveDelta = Offset.Zero
             dragPreviewShape = null
+            marqueeStartWorld = null
+            marqueeEndWorld = null
             isDraggingSelection = false
         }
     }
@@ -447,9 +455,11 @@ fun SketchCanvasEditor(
         strokes.clear(); strokes.addAll(prev.strokes)
         shapes.clear(); shapes.addAll(prev.shapes)
         backgroundMode = prev.background
-        selection = null
-        dragPreviewStroke = null
+        selectedItems = emptySet()
+        dragMoveDelta = Offset.Zero
         dragPreviewShape = null
+        marqueeStartWorld = null
+        marqueeEndWorld = null
         isDraggingSelection = false
         contentTick++
         hasDirtyChanges = true
@@ -462,75 +472,76 @@ fun SketchCanvasEditor(
         strokes.clear(); strokes.addAll(next.strokes)
         shapes.clear(); shapes.addAll(next.shapes)
         backgroundMode = next.background
-        selection = null
-        dragPreviewStroke = null
+        selectedItems = emptySet()
+        dragMoveDelta = Offset.Zero
         dragPreviewShape = null
+        marqueeStartWorld = null
+        marqueeEndWorld = null
         isDraggingSelection = false
         contentTick++
         hasDirtyChanges = true
     }
 
     fun currentSelectedColorHex(): String? {
-        val sel = selection ?: return null
-        return when (sel.kind) {
-            SketchElementKind.STROKE -> strokes.firstOrNull { it.id == sel.id }?.color
-            SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == sel.id }?.color
+        for (sel in selectedItems) {
+            val c = when (sel.kind) {
+                SketchElementKind.STROKE -> strokes.firstOrNull { it.id == sel.id }?.color
+                SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == sel.id }?.color
+            }
+            if (!c.isNullOrBlank()) return c
         }
+        return null
     }
 
     fun applyColorToSelection(hex: String) {
-        val sel = selection ?: return
-        when (sel.kind) {
-            SketchElementKind.STROKE -> {
-                val idx = strokes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0) {
-                    pushUndoSnapshot()
-                    strokes[idx] = strokes[idx].copy(color = hex)
-                    contentTick++
-                    hasDirtyChanges = true
-                }
+        if (selectedItems.isEmpty()) return
+        val selIds = selectedItems.map { it.id }.toSet()
+        var changed = false
+        for (i in strokes.indices) {
+            if (strokes[i].id in selIds) {
+                if (!changed) { pushUndoSnapshot(); changed = true }
+                strokes[i] = strokes[i].copy(color = hex)
             }
-            SketchElementKind.SHAPE -> {
-                val idx = shapes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0) {
-                    pushUndoSnapshot()
-                    val sh = shapes[idx]
-                    val nextFill = if (sh.fill.isNotBlank()) hex else sh.fill
-                    shapes[idx] = sh.copy(color = hex, fill = nextFill)
-                    contentTick++
-                    hasDirtyChanges = true
-                }
+        }
+        for (i in shapes.indices) {
+            if (shapes[i].id in selIds) {
+                if (!changed) { pushUndoSnapshot(); changed = true }
+                val sh = shapes[i]
+                val nextFill = if (sh.fill.isNotBlank()) hex else sh.fill
+                shapes[i] = sh.copy(color = hex, fill = nextFill)
             }
+        }
+        if (changed) {
+            contentTick++
+            hasDirtyChanges = true
         }
     }
 
     fun applyWidthToSelection(w: Double) {
-        val sel = selection ?: return
-        when (sel.kind) {
-            SketchElementKind.STROKE -> {
-                val idx = strokes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0) {
-                    pushUndoSnapshot()
-                    val st = strokes[idx]
-                    strokes[idx] = st.copy(width = if (st.tool == "highlighter") w * 2.5 else w)
-                    contentTick++
-                    hasDirtyChanges = true
-                }
+        if (selectedItems.isEmpty()) return
+        val selIds = selectedItems.map { it.id }.toSet()
+        var changed = false
+        for (i in strokes.indices) {
+            if (strokes[i].id in selIds) {
+                if (!changed) { pushUndoSnapshot(); changed = true }
+                val st = strokes[i]
+                strokes[i] = st.copy(width = if (st.tool == "highlighter") w * 2.5 else w)
             }
-            SketchElementKind.SHAPE -> {
-                val idx = shapes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0 && shapes[idx].resolvedType != "text") {
-                    pushUndoSnapshot()
-                    shapes[idx] = shapes[idx].copy(strokeWidth = w, width = w)
-                    contentTick++
-                    hasDirtyChanges = true
-                }
+        }
+        for (i in shapes.indices) {
+            if (shapes[i].id in selIds && shapes[i].resolvedType != "text") {
+                if (!changed) { pushUndoSnapshot(); changed = true }
+                shapes[i] = shapes[i].copy(strokeWidth = w, width = w)
             }
+        }
+        if (changed) {
+            contentTick++
+            hasDirtyChanges = true
         }
     }
 
     fun toggleSelectionFill() {
-        val sel = selection ?: return
+        val sel = singleSelected() ?: return
         if (sel.kind != SketchElementKind.SHAPE) return
         val idx = shapes.indexOfFirst { it.id == sel.id }
         if (idx < 0) return
@@ -544,79 +555,62 @@ fun SketchCanvasEditor(
     }
 
     fun duplicateSelectedElement() {
-        val sel = selection ?: return
-        when (sel.kind) {
-            SketchElementKind.STROKE -> {
-                val st = strokes.firstOrNull { it.id == sel.id } ?: return
-                val dup = duplicateStroke(st)
-                pushUndoSnapshot()
-                strokes.add(dup)
-                selection = SketchSelection(SketchElementKind.STROKE, dup.id)
-                contentTick++
-                hasDirtyChanges = true
-            }
-            SketchElementKind.SHAPE -> {
-                val sh = shapes.firstOrNull { it.id == sel.id } ?: return
-                val dup = duplicateShape(sh)
-                pushUndoSnapshot()
-                shapes.add(dup)
-                selection = SketchSelection(SketchElementKind.SHAPE, dup.id)
-                contentTick++
-                hasDirtyChanges = true
+        if (selectedItems.isEmpty()) return
+        val nextSel = LinkedHashSet<SketchSelection>()
+        val newStrokes = ArrayList<SketchStroke>()
+        val newShapes = ArrayList<SketchShapeItem>()
+        for (sel in selectedItems) {
+            when (sel.kind) {
+                SketchElementKind.STROKE -> strokes.firstOrNull { it.id == sel.id }?.let { st ->
+                    val dup = duplicateStroke(st)
+                    newStrokes.add(dup)
+                    nextSel.add(SketchSelection(SketchElementKind.STROKE, dup.id))
+                }
+                SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == sel.id }?.let { sh ->
+                    val dup = duplicateShape(sh)
+                    newShapes.add(dup)
+                    nextSel.add(SketchSelection(SketchElementKind.SHAPE, dup.id))
+                }
             }
         }
+        if (nextSel.isEmpty()) return
+        pushUndoSnapshot()
+        strokes.addAll(newStrokes)
+        shapes.addAll(newShapes)
+        selectedItems = nextSel
+        contentTick++
+        hasDirtyChanges = true
     }
 
     fun bringSelectionToFront() {
-        val sel = selection ?: return
-        when (sel.kind) {
-            SketchElementKind.STROKE -> {
-                val idx = strokes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0 && idx < strokes.lastIndex) {
-                    pushUndoSnapshot()
-                    val st = strokes.removeAt(idx)
-                    strokes.add(st)
-                    contentTick++
-                    hasDirtyChanges = true
-                }
-            }
-            SketchElementKind.SHAPE -> {
-                val idx = shapes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0 && idx < shapes.lastIndex) {
-                    pushUndoSnapshot()
-                    val sh = shapes.removeAt(idx)
-                    shapes.add(sh)
-                    contentTick++
-                    hasDirtyChanges = true
-                }
-            }
-        }
+        if (selectedItems.isEmpty()) return
+        val selStrokeIds = selectedItems.filter { it.kind == SketchElementKind.STROKE }.map { it.id }.toSet()
+        val selShapeIds = selectedItems.filter { it.kind == SketchElementKind.SHAPE }.map { it.id }.toSet()
+        val keptStrokes = strokes.filter { it.id !in selStrokeIds }
+        val frontStrokes = strokes.filter { it.id in selStrokeIds }
+        val keptShapes = shapes.filter { it.id !in selShapeIds }
+        val frontShapes = shapes.filter { it.id in selShapeIds }
+        val changed =
+            frontStrokes.withIndex().any { (i, st) -> strokes.getOrNull(keptStrokes.size + i)?.id != st.id } ||
+                frontShapes.withIndex().any { (i, sh) -> shapes.getOrNull(keptShapes.size + i)?.id != sh.id }
+        if (!changed) return
+        pushUndoSnapshot()
+        strokes.clear(); strokes.addAll(keptStrokes); strokes.addAll(frontStrokes)
+        shapes.clear(); shapes.addAll(keptShapes); shapes.addAll(frontShapes)
+        contentTick++
+        hasDirtyChanges = true
     }
 
     fun deleteSelection() {
-        val sel = selection ?: return
-        when (sel.kind) {
-            SketchElementKind.STROKE -> {
-                val idx = strokes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0) {
-                    pushUndoSnapshot()
-                    strokes.removeAt(idx)
-                    selection = null
-                    contentTick++
-                    hasDirtyChanges = true
-                }
-            }
-            SketchElementKind.SHAPE -> {
-                val idx = shapes.indexOfFirst { it.id == sel.id }
-                if (idx >= 0) {
-                    pushUndoSnapshot()
-                    shapes.removeAt(idx)
-                    selection = null
-                    contentTick++
-                    hasDirtyChanges = true
-                }
-            }
-        }
+        if (selectedItems.isEmpty()) return
+        val selStrokeIds = selectedItems.filter { it.kind == SketchElementKind.STROKE }.map { it.id }.toSet()
+        val selShapeIds = selectedItems.filter { it.kind == SketchElementKind.SHAPE }.map { it.id }.toSet()
+        pushUndoSnapshot()
+        strokes.removeAll { it.id in selStrokeIds }
+        shapes.removeAll { it.id in selShapeIds }
+        selectedItems = emptySet()
+        contentTick++
+        hasDirtyChanges = true
     }
 
     Scaffold(
@@ -655,14 +649,14 @@ fun SketchCanvasEditor(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     MorandiColorRow(
-                        selectedHex = if (activeTool == "select" && selection != null) {
+                        selectedHex = if (activeTool == "select" && selectedItems.isNotEmpty()) {
                             currentSelectedColorHex() ?: activeColorHex
                         } else {
                             activeColorHex
                         },
                         onSelectHex = {
                             activeColorHex = it
-                            if (activeTool == "select" && selection != null) {
+                            if (activeTool == "select" && selectedItems.isNotEmpty()) {
                                 applyColorToSelection(it)
                             } else if (activeTool == "eraser" || activeTool == "pan") {
                                 selectTool("pen")
@@ -675,7 +669,7 @@ fun SketchCanvasEditor(
                         modifier = Modifier
                             .fillMaxWidth()
                             .systemGestureExclusion()
-                            .horizontalScroll(rememberScrollState()),
+                            .horizontalScroll(toolRowScrollState),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -879,7 +873,7 @@ fun SketchCanvasEditor(
                                         .clip(RoundedCornerShape(RunNoteRadii.pill))
                                         .clickable {
                                             activeWidth = w
-                                            if (activeTool == "select" && selection != null) {
+                                            if (activeTool == "select" && selectedItems.isNotEmpty()) {
                                                 applyWidthToSelection(w)
                                             }
                                         },
@@ -982,10 +976,6 @@ fun SketchCanvasEditor(
             ) {
                 val dotColor = colors.textMuted.copy(alpha = 0.28f)
                 val gridColor = colors.borderSubtle.copy(alpha = 0.7f)
-                val latestTool by rememberUpdatedState(activeTool)
-                val latestColor by rememberUpdatedState(activeColorHex)
-                val latestWidth by rememberUpdatedState(activeWidth)
-                val slopPx = 8f * density
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     Canvas(
@@ -996,7 +986,9 @@ fun SketchCanvasEditor(
                             .pointerInput(note.id, density) {
                                 awaitEachGesture {
                                     val firstDown = awaitFirstDown(requireUnconsumed = false)
-                                    val tool = latestTool
+                                    val tool = activeTool
+                                    val drawColorHex = activeColorHex
+                                    val drawWidth = activeWidth
                                     var isMultiTouch = false
                                     var eraseSnapshotTaken = false
                                     val startScreenPos = firstDown.position
@@ -1004,8 +996,8 @@ fun SketchCanvasEditor(
 
                                     var activeResizeOrigShape: SketchShapeItem? = null
                                     var activeResizeHandle: SketchHandle? = null
-                                    var activeMoveOrigStroke: SketchStroke? = null
-                                    var activeMoveOrigShape: SketchShapeItem? = null
+                                    var isGroupMoveEligible = false
+                                    var activeSlopPx = 6f * density
                                     var didPassMoveSlop = false
 
                                     fun toWorld(screen: Offset): Offset =
@@ -1013,43 +1005,42 @@ fun SketchCanvasEditor(
 
                                     val startWorldPos = toWorld(startScreenPos)
                                     if (tool == "select") {
-                                        val curSel = selection
-                                        val curSelShape = if (curSel?.kind == SketchElementKind.SHAPE) {
-                                            shapes.firstOrNull { it.id == curSel.id }
-                                        } else null
-                                        val handleHit = curSelShape?.let {
+                                        val single = singleSelected()
+                                        val singleShape = single
+                                            ?.takeIf { it.kind == SketchElementKind.SHAPE }
+                                            ?.let { s -> shapes.firstOrNull { it.id == s.id } }
+                                        val handleHit = singleShape?.let {
                                             hitTestHandle(it, startWorldPos, 24f / zoom.coerceAtLeast(0.1f))
                                         }
-                                        if (handleHit != null && curSelShape != null) {
-                                            activeResizeOrigShape = curSelShape
+                                        if (handleHit != null && singleShape != null) {
+                                            activeResizeOrigShape = singleShape
                                             activeResizeHandle = handleHit
-                                            dragPreviewShape = curSelShape
+                                            dragPreviewShape = singleShape
                                             isDraggingSelection = true
                                         } else {
-                                            val curSelBounds = when (curSel?.kind) {
-                                                SketchElementKind.STROKE -> strokes.firstOrNull { it.id == curSel.id }
-                                                    ?.let { getStrokeWorldBounds(it) }
-                                                SketchElementKind.SHAPE -> curSelShape?.let { getShapeWorldBounds(it) }
-                                                null -> null
-                                            }
+                                            val curBounds = getSelectionWorldBounds(selectedItems, strokes, shapes)
                                             val boxPad = 14f / zoom.coerceAtLeast(0.1f)
-                                            val insideCurSel = curSelBounds != null &&
-                                                startWorldPos.x in (curSelBounds.left - boxPad)..(curSelBounds.right + boxPad) &&
-                                                startWorldPos.y in (curSelBounds.top - boxPad)..(curSelBounds.bottom + boxPad)
-                                            val nextSel = if (insideCurSel) {
-                                                curSel
-                                            } else {
+                                            val insideCurSel = curBounds != null &&
+                                                startWorldPos.x in (curBounds.left - boxPad)..(curBounds.right + boxPad) &&
+                                                startWorldPos.y in (curBounds.top - boxPad)..(curBounds.bottom + boxPad)
+                                            val topHit = if (!insideCurSel) {
                                                 hitTestTopElement(strokes, shapes, startWorldPos, zoom)
-                                            }
-                                            selection = nextSel
-                                            when (nextSel?.kind) {
-                                                SketchElementKind.STROKE -> {
-                                                    activeMoveOrigStroke = strokes.firstOrNull { it.id == nextSel.id }
+                                            } else null
+                                            if (insideCurSel) {
+                                                isGroupMoveEligible = true
+                                                activeSlopPx = 4f * density
+                                            } else if (topHit != null) {
+                                                val wasAlreadySelected = selectedItems.contains(topHit)
+                                                if (!wasAlreadySelected) {
+                                                    selectedItems = setOf(topHit)
                                                 }
-                                                SketchElementKind.SHAPE -> {
-                                                    activeMoveOrigShape = shapes.firstOrNull { it.id == nextSel.id }
-                                                }
-                                                null -> {}
+                                                isGroupMoveEligible = true
+                                                activeSlopPx = if (wasAlreadySelected) 4f * density else 6f * density
+                                            } else {
+                                                selectedItems = emptySet()
+                                                marqueeStartWorld = startWorldPos
+                                                marqueeEndWorld = startWorldPos
+                                                isDraggingSelection = true
                                             }
                                         }
                                     } else if (tool == "pen" || tool == "highlighter") {
@@ -1075,11 +1066,12 @@ fun SketchCanvasEditor(
                                                 activeShapeEnd = null
                                                 activeResizeOrigShape = null
                                                 activeResizeHandle = null
-                                                activeMoveOrigStroke = null
-                                                activeMoveOrigShape = null
+                                                isGroupMoveEligible = false
                                                 didPassMoveSlop = false
-                                                dragPreviewStroke = null
+                                                dragMoveDelta = Offset.Zero
                                                 dragPreviewShape = null
+                                                marqueeStartWorld = null
+                                                marqueeEndWorld = null
                                                 isDraggingSelection = false
                                             }
                                         }
@@ -1113,21 +1105,16 @@ fun SketchCanvasEditor(
                                                 "select" -> {
                                                     if (activeResizeOrigShape != null && activeResizeHandle != null) {
                                                         dragPreviewShape = resizeShape(activeResizeOrigShape!!, activeResizeHandle!!, worldPt)
-                                                    } else if (activeMoveOrigStroke != null || activeMoveOrigShape != null) {
-                                                        if (!didPassMoveSlop && maxDragDistPx >= slopPx) {
+                                                    } else if (isGroupMoveEligible) {
+                                                        if (!didPassMoveSlop && maxDragDistPx >= activeSlopPx) {
                                                             didPassMoveSlop = true
                                                             isDraggingSelection = true
                                                         }
                                                         if (didPassMoveSlop) {
-                                                            val dx = worldPt.x - startWorldPos.x
-                                                            val dy = worldPt.y - startWorldPos.y
-                                                            activeMoveOrigStroke?.let {
-                                                                dragPreviewStroke = translateStroke(it, dx, dy)
-                                                            }
-                                                            activeMoveOrigShape?.let {
-                                                                dragPreviewShape = translateShape(it, dx, dy)
-                                                            }
+                                                            dragMoveDelta = worldPt - startWorldPos
                                                         }
+                                                    } else if (marqueeStartWorld != null) {
+                                                        marqueeEndWorld = worldPt
                                                     }
                                                 }
                                                 "pen", "highlighter" -> {
@@ -1152,11 +1139,15 @@ fun SketchCanvasEditor(
                                                         }
                                                         if (hitStrokeIdx >= 0) {
                                                             val rm = strokes.removeAt(hitStrokeIdx)
-                                                            if (selection?.id == rm.id) selection = null
+                                                            selectedItems = selectedItems.filterNot {
+                                                                it.kind == SketchElementKind.STROKE && it.id == rm.id
+                                                            }.toSet()
                                                         }
                                                         if (hitShapeIdx >= 0) {
                                                             val rm = shapes.removeAt(hitShapeIdx)
-                                                            if (selection?.id == rm.id) selection = null
+                                                            selectedItems = selectedItems.filterNot {
+                                                                it.kind == SketchElementKind.SHAPE && it.id == rm.id
+                                                            }.toSet()
                                                         }
                                                         contentTick++
                                                         hasDirtyChanges = true
@@ -1177,28 +1168,32 @@ fun SketchCanvasEditor(
                                                     contentTick++
                                                     hasDirtyChanges = true
                                                 }
-                                            } else if (didPassMoveSlop) {
-                                                dragPreviewStroke?.let { moved ->
-                                                    val idx = strokes.indexOfFirst { it.id == moved.id }
-                                                    if (idx >= 0) {
-                                                        pushUndoSnapshot()
-                                                        strokes[idx] = moved
-                                                        contentTick++
-                                                        hasDirtyChanges = true
+                                            } else if (didPassMoveSlop && dragMoveDelta != Offset.Zero) {
+                                                val selStrokeIds = selectedItems.filter { it.kind == SketchElementKind.STROKE }.map { it.id }.toSet()
+                                                val selShapeIds = selectedItems.filter { it.kind == SketchElementKind.SHAPE }.map { it.id }.toSet()
+                                                if (selStrokeIds.isNotEmpty() || selShapeIds.isNotEmpty()) {
+                                                    pushUndoSnapshot()
+                                                    for (i in strokes.indices) {
+                                                        if (strokes[i].id in selStrokeIds) {
+                                                            strokes[i] = translateStroke(strokes[i], dragMoveDelta.x, dragMoveDelta.y)
+                                                        }
                                                     }
-                                                }
-                                                dragPreviewShape?.let { moved ->
-                                                    val idx = shapes.indexOfFirst { it.id == moved.id }
-                                                    if (idx >= 0) {
-                                                        pushUndoSnapshot()
-                                                        shapes[idx] = moved
-                                                        contentTick++
-                                                        hasDirtyChanges = true
+                                                    for (i in shapes.indices) {
+                                                        if (shapes[i].id in selShapeIds) {
+                                                            shapes[i] = translateShape(shapes[i], dragMoveDelta.x, dragMoveDelta.y)
+                                                        }
                                                     }
+                                                    contentTick++
+                                                    hasDirtyChanges = true
                                                 }
-                                            } else if (maxDragDistPx < slopPx) {
+                                            } else if (marqueeStartWorld != null && marqueeEndWorld != null) {
+                                                val ms = marqueeStartWorld!!
+                                                val me = marqueeEndWorld!!
+                                                val mRect = Rect(min(ms.x, me.x), min(ms.y, me.y), max(ms.x, me.x), max(ms.y, me.y))
+                                                selectedItems = hitTestElementsInMarquee(mRect, strokes, shapes)
+                                            } else if (maxDragDistPx < activeSlopPx) {
                                                 val nowMs = System.currentTimeMillis()
-                                                val curSel = selection
+                                                val curSel = singleSelected()
                                                 val isDoubleTap = curSel != null &&
                                                     curSel.kind == SketchElementKind.SHAPE &&
                                                     lastTapElementId == curSel.id &&
@@ -1237,8 +1232,8 @@ fun SketchCanvasEditor(
                                                 SketchStroke(
                                                     id = "st_${UUID.randomUUID().toString().take(8)}",
                                                     tool = tool,
-                                                    color = latestColor,
-                                                    width = if (isHighlighter) latestWidth * 2.5 else latestWidth,
+                                                    color = drawColorHex,
+                                                    width = if (isHighlighter) drawWidth * 2.5 else drawWidth,
                                                     opacity = if (isHighlighter) 0.35 else 1.0,
                                                     points = activeWorldPoints.map { listOf(it.x.toDouble(), it.y.toDouble()) },
                                                 )
@@ -1265,9 +1260,9 @@ fun SketchCanvasEditor(
                                                         y1 = s.y.toDouble(),
                                                         x2 = e.x.toDouble(),
                                                         y2 = e.y.toDouble(),
-                                                        color = latestColor,
-                                                        strokeWidth = latestWidth,
-                                                        width = latestWidth,
+                                                        color = drawColorHex,
+                                                        strokeWidth = drawWidth,
+                                                        width = drawWidth,
                                                     )
                                                 } else {
                                                     SketchShapeItem(
@@ -1278,21 +1273,24 @@ fun SketchCanvasEditor(
                                                         y = min(s.y, e.y).toDouble(),
                                                         w = abs(e.x - s.x).toDouble(),
                                                         h = abs(e.y - s.y).toDouble(),
-                                                        color = latestColor,
-                                                        strokeWidth = latestWidth,
-                                                        width = latestWidth,
+                                                        color = drawColorHex,
+                                                        strokeWidth = drawWidth,
+                                                        width = drawWidth,
                                                     )
                                                 }
                                                 shapes.add(shape)
-                                                selection = SketchSelection(SketchElementKind.SHAPE, shape.id)
+                                                selectedItems = setOf(SketchSelection(SketchElementKind.SHAPE, shape.id))
                                                 activeTool = "select"
+                                                scope.launch { toolRowScrollState.animateScrollTo(0) }
                                                 contentTick++
                                                 hasDirtyChanges = true
                                             }
                                         }
                                     }
-                                    dragPreviewStroke = null
+                                    dragMoveDelta = Offset.Zero
                                     dragPreviewShape = null
+                                    marqueeStartWorld = null
+                                    marqueeEndWorld = null
                                     isDraggingSelection = false
                                     activeWorldPoints.clear()
                                     activePointTick++
@@ -1336,9 +1334,14 @@ fun SketchCanvasEditor(
                         }
 
                         // Committed strokes drawn BEFORE shapes (matches desktop/iOS z-order)
-                        val previewSt = dragPreviewStroke
+                        val moveDelta = dragMoveDelta
+                        val selStrokeIds = if (moveDelta != Offset.Zero) {
+                            selectedItems.filter { it.kind == SketchElementKind.STROKE }.map { it.id }.toSet()
+                        } else emptySet()
                         strokes.forEach { rawStroke ->
-                            val stroke = if (previewSt != null && rawStroke.id == previewSt.id) previewSt else rawStroke
+                            val stroke = if (rawStroke.id in selStrokeIds) {
+                                translateStroke(rawStroke, moveDelta.x, moveDelta.y)
+                            } else rawStroke
                             if (stroke.tool != "eraser") {
                                 val pts = stroke.points.mapNotNull {
                                     if (it.size >= 2) toScreen(Offset(it[0].toFloat(), it[1].toFloat())) else null
@@ -1353,8 +1356,15 @@ fun SketchCanvasEditor(
 
                         // Committed shapes
                         val previewSh = dragPreviewShape
+                        val selShapeIds = if (moveDelta != Offset.Zero) {
+                            selectedItems.filter { it.kind == SketchElementKind.SHAPE }.map { it.id }.toSet()
+                        } else emptySet()
                         shapes.forEach { rawShape ->
-                            val shape = if (previewSh != null && rawShape.id == previewSh.id) previewSh else rawShape
+                            val shape = when {
+                                previewSh != null && rawShape.id == previewSh.id -> previewSh
+                                rawShape.id in selShapeIds -> translateShape(rawShape, moveDelta.x, moveDelta.y)
+                                else -> rawShape
+                            }
                             drawSketchShape(shape, ::toScreen, zoom, scale, colors.accent, colors.textPrimary, textMeasurer)
                         }
 
@@ -1400,40 +1410,48 @@ fun SketchCanvasEditor(
                             drawSketchShape(preview, ::toScreen, zoom, scale, colors.accent, colors.textPrimary, textMeasurer)
                         }
 
+                        // Marquee drag box overlay
+                        val ms = marqueeStartWorld
+                        val me = marqueeEndWorld
+                        if (ms != null && me != null) {
+                            drawSketchMarqueeOverlay(Rect(ms.x, ms.y, me.x, me.y), ::toScreen, colors.accent)
+                        }
+
                         // Active selection overlay
-                        val activeSel = selection
-                        if (activeTool == "select" && activeSel != null) {
-                            when (activeSel.kind) {
-                                SketchElementKind.STROKE -> {
-                                    val st = (previewSt?.takeIf { it.id == activeSel.id })
-                                        ?: strokes.firstOrNull { it.id == activeSel.id }
-                                    st?.let { getStrokeWorldBounds(it) }?.let { wb ->
-                                        drawSketchSelectionOverlay(wb, emptyList(), ::toScreen, colors.accent, colors.bgSurface)
+                        if (activeTool == "select" && selectedItems.isNotEmpty()) {
+                            val single = singleSelected()
+                            val singlePreviewShape = single
+                                ?.takeIf { it.kind == SketchElementKind.SHAPE }
+                                ?.let { sel ->
+                                    when {
+                                        previewSh != null && previewSh.id == sel.id -> previewSh
+                                        sel.id in selShapeIds -> shapes.firstOrNull { it.id == sel.id }?.let {
+                                            translateShape(it, moveDelta.x, moveDelta.y)
+                                        }
+                                        else -> shapes.firstOrNull { it.id == sel.id }
                                     }
                                 }
-                                SketchElementKind.SHAPE -> {
-                                    val sh = (previewSh?.takeIf { it.id == activeSel.id })
-                                        ?: shapes.firstOrNull { it.id == activeSel.id }
-                                    sh?.let { item ->
-                                        val wb = getShapeWorldBounds(item)
-                                        val handles = getSelectionHandles(item)
-                                        drawSketchSelectionOverlay(wb, handles, ::toScreen, colors.accent, colors.bgSurface)
-                                    }
+                            val overlayBounds = if (singlePreviewShape != null) {
+                                getShapeWorldBounds(singlePreviewShape)
+                            } else {
+                                getSelectionWorldBounds(selectedItems, strokes, shapes)?.let { b ->
+                                    if (moveDelta != Offset.Zero) b.translate(moveDelta) else b
                                 }
+                            }
+                            val handles = if (singlePreviewShape != null) getSelectionHandles(singlePreviewShape) else emptyList()
+                            if (overlayBounds != null) {
+                                drawSketchSelectionOverlay(overlayBounds, handles, ::toScreen, colors.accent, colors.bgSurface)
                             }
                         }
                     }
 
                     // Contextual Floating Selection Action Pill
-                    val curSel = selection
-                    if (activeTool == "select" && curSel != null && !isDraggingSelection && pendingTextWorldPos == null && canvasSize.width > 0) {
-                        val selBoundsWorld = when (curSel.kind) {
-                            SketchElementKind.STROKE -> strokes.firstOrNull { it.id == curSel.id }?.let { getStrokeWorldBounds(it) }
-                            SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == curSel.id }?.let { getShapeWorldBounds(it) }
+                    if (activeTool == "select" && selectedItems.isNotEmpty() && !isDraggingSelection && pendingTextWorldPos == null && canvasSize.width > 0) {
+                        val selBoundsWorld = getSelectionWorldBounds(selectedItems, strokes, shapes)
+                        val single = singleSelected()
+                        val selShape = single?.takeIf { it.kind == SketchElementKind.SHAPE }?.let { sel ->
+                            shapes.firstOrNull { it.id == sel.id }
                         }
-                        val selShape = if (curSel.kind == SketchElementKind.SHAPE) {
-                            shapes.firstOrNull { it.id == curSel.id }
-                        } else null
                         if (selBoundsWorld != null) {
                             val scale = density * zoom
                             val tlX = panOffset.x + selBoundsWorld.left * scale
@@ -1463,7 +1481,8 @@ fun SketchCanvasEditor(
                                 isFilled = !selShape?.fill.isNullOrBlank(),
                                 modifier = Modifier.offset { IntOffset(pillX.roundToInt(), pillY.roundToInt()) },
                                 onEditText = {
-                                    val idx = shapes.indexOfFirst { it.id == curSel.id }
+                                    val sid = selShape?.id
+                                    val idx = if (sid != null) shapes.indexOfFirst { it.id == sid } else -1
                                     if (idx >= 0) {
                                         editingTextShapeIdx = idx
                                         textInputDraft = shapes[idx].text
@@ -1507,7 +1526,7 @@ fun SketchCanvasEditor(
                         pushUndoSnapshot()
                         strokes.clear()
                         shapes.clear()
-                        selection = null
+                        selectedItems = emptySet()
                         contentTick++
                         hasDirtyChanges = true
                     },
@@ -1559,7 +1578,9 @@ fun SketchCanvasEditor(
                             if (editIdx in shapes.indices) {
                                 pushUndoSnapshot()
                                 val rm = shapes.removeAt(editIdx)
-                                if (selection?.id == rm.id) selection = null
+                                selectedItems = selectedItems.filterNot {
+                                    it.kind == SketchElementKind.SHAPE && it.id == rm.id
+                                }.toSet()
                                 contentTick++
                                 hasDirtyChanges = true
                             }
@@ -1590,8 +1611,9 @@ fun SketchCanvasEditor(
                                 text = clean,
                             )
                             shapes.add(newTextShape)
-                            selection = SketchSelection(SketchElementKind.SHAPE, newTextShape.id)
+                            selectedItems = setOf(SketchSelection(SketchElementKind.SHAPE, newTextShape.id))
                             activeTool = "select"
+                            scope.launch { toolRowScrollState.animateScrollTo(0) }
                         }
                         contentTick++
                         hasDirtyChanges = true

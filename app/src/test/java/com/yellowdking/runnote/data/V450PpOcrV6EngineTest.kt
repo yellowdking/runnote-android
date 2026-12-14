@@ -404,11 +404,11 @@ class V450PpOcrV6EngineTest {
     @Test
     fun v450VersionCode37GitignoreAndCiWorkflowOfflineOcrProvisioningInvariants() {
         val root = resolveProjectRoot()
-        assertEquals("4.9.10", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.11", File(root, "VERSION").readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 51"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.10""""))
+        assertTrue(gradleSrc.contains("versionCode = 52"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.11""""))
 
         val gitignoreSrc = File(root, ".gitignore").readText(Charsets.UTF_8)
         for (pattern in listOf(

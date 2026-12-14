@@ -29,6 +29,7 @@ import com.yellowdking.runnote.ui.theme.parseHexColor
 import kotlinx.serialization.Serializable
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -62,9 +63,10 @@ internal data class SketchShapeItem(
         get() = type.ifBlank { kind }.ifBlank { "rect" }
 
     fun normalizedForSave(): SketchShapeItem {
+        val safeId = id.ifBlank { "sh_${UUID.randomUUID().toString().take(8)}" }
         val t = resolvedType
         val effW = width ?: strokeWidth
-        return copy(type = t, kind = t, strokeWidth = effW, width = effW)
+        return copy(id = safeId, type = t, kind = t, strokeWidth = effW, width = effW)
     }
 }
 
@@ -222,6 +224,22 @@ internal fun DrawScope.drawSketchSelectionOverlay(
         drawCircle(color = surfaceColor, radius = handleR, center = c)
         drawCircle(color = accentColor, radius = handleR, center = c, style = Stroke(width = strokeW))
     }
+}
+
+internal fun DrawScope.drawSketchMarqueeOverlay(
+    marqueeWorld: Rect,
+    toScreen: (Offset) -> Offset,
+    accentColor: Color,
+) {
+    val l = min(marqueeWorld.left, marqueeWorld.right)
+    val t = min(marqueeWorld.top, marqueeWorld.bottom)
+    val r = max(marqueeWorld.left, marqueeWorld.right)
+    val b = max(marqueeWorld.top, marqueeWorld.bottom)
+    val tl = toScreen(Offset(l, t))
+    val br = toScreen(Offset(r, b))
+    val sz = Size(max(2f, br.x - tl.x), max(2f, br.y - tl.y))
+    drawRect(color = accentColor.copy(alpha = 0.12f), topLeft = tl, size = sz, style = Fill)
+    drawRect(color = accentColor, topLeft = tl, size = sz, style = Stroke(width = 1.4.dp.toPx()))
 }
 
 internal fun DrawScope.drawStrokePath(

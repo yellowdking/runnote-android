@@ -127,8 +127,45 @@ internal fun hitTestHandle(
     worldPt: Offset,
     handleTol: Float,
 ): SketchHandle? {
+    val t = shape.resolvedType
+    if (t == "line" || t == "arrow") {
+        val ax = (shape.x1 ?: shape.x).toFloat()
+        val ay = (shape.y1 ?: shape.y).toFloat()
+        val bx = (shape.x2 ?: (shape.x + shape.w)).toFloat()
+        val by = (shape.y2 ?: (shape.y + shape.h)).toFloat()
+        val len = hypot((bx - ax).toDouble(), (by - ay).toDouble()).toFloat()
+        val midX = (ax + bx) * 0.5f
+        val midY = (ay + by) * 0.5f
+        val distMid = hypot((worldPt.x - midX).toDouble(), (worldPt.y - midY).toDouble()).toFloat()
+        val effTol = if (distMid < max(12f, len * 0.25f)) min(handleTol, len * 0.32f) else handleTol
+        var bestHandle: SketchHandle? = null
+        var bestDist = effTol
+        for (hp in getSelectionHandles(shape)) {
+            val d = hypot((worldPt.x - hp.worldPos.x).toDouble(), (worldPt.y - hp.worldPos.y).toDouble()).toFloat()
+            if (d <= bestDist) {
+                bestDist = d
+                bestHandle = hp.handle
+            }
+        }
+        return bestHandle
+    }
+
+    val b = getShapeWorldBounds(shape)
+    val coreInsetX = min(b.width * 0.25f, handleTol * 0.65f)
+    val coreInsetY = min(b.height * 0.25f, handleTol * 0.65f)
+    if (
+        worldPt.x > b.left + coreInsetX &&
+        worldPt.x < b.right - coreInsetX &&
+        worldPt.y > b.top + coreInsetY &&
+        worldPt.y < b.bottom - coreInsetY
+    ) {
+        return null
+    }
+    val insideBox = worldPt.x in b.left..b.right && worldPt.y in b.top..b.bottom
+    val effTol = if (insideBox) min(handleTol, max(8f, min(b.width, b.height) * 0.26f)) else handleTol
+
     var bestHandle: SketchHandle? = null
-    var bestDist = handleTol
+    var bestDist = effTol
     for (hp in getSelectionHandles(shape)) {
         val d = hypot((worldPt.x - hp.worldPos.x).toDouble(), (worldPt.y - hp.worldPos.y).toDouble()).toFloat()
         if (d <= bestDist) {
@@ -137,6 +174,36 @@ internal fun hitTestHandle(
         }
     }
     return bestHandle
+}
+
+internal fun isClosedStroke(stroke: SketchStroke): Boolean {
+    if (stroke.tool == "eraser" || stroke.points.size < 4) return false
+    val b = getStrokeWorldBounds(stroke) ?: return false
+    if (b.width < 16f || b.height < 16f) return false
+    val first = stroke.points.firstOrNull { it.size >= 2 } ?: return false
+    val last = stroke.points.lastOrNull { it.size >= 2 } ?: return false
+    val closeDist = hypot(first[0] - last[0], first[1] - last[1]).toFloat()
+    return closeDist <= max(28f, max(b.width, b.height) * 0.38f)
+}
+
+internal fun pointInStrokePolygon(pt: Offset, stroke: SketchStroke): Boolean {
+    val pts = stroke.points.filter { it.size >= 2 }
+    if (pts.size < 3) return false
+    val wx = pt.x.toDouble()
+    val wy = pt.y.toDouble()
+    var inside = false
+    var j = pts.lastIndex
+    for (i in pts.indices) {
+        val xi = pts[i][0]
+        val yi = pts[i][1]
+        val xj = pts[j][0]
+        val yj = pts[j][1]
+        val denom = if (abs(yj - yi) < 1e-9) 1e-9 else (yj - yi)
+        val intersects = ((yi > wy) != (yj > wy)) && (wx < (xj - xi) * (wy - yi) / denom + xi)
+        if (intersects) inside = !inside
+        j = i
+    }
+    return inside
 }
 
 internal fun hitTestShapeBorder(
@@ -237,8 +304,8 @@ internal fun hitTestTopElement(
         }
     }
 
-    // 4. Interior fallback for unfilled shapes — smallest area wins so nested shapes stay reachable
-    var bestShape: SketchShapeItem? = null
+    // 4. Interior fallback for unfilled shapes OR closed hand-drawn strokes — smallest area wins
+    var bestSel: SketchSelection? = null
     var bestArea = Float.POSITIVE_INFINITY
     for (sh in shapes.asReversed()) {
         if (sh.id.isBlank()) continue
@@ -247,11 +314,76 @@ internal fun hitTestTopElement(
             val area = max(1f, b.width) * max(1f, b.height)
             if (area < bestArea) {
                 bestArea = area
-                bestShape = sh
+                bestSel = SketchSelection(SketchElementKind.SHAPE, sh.id)
             }
         }
     }
-    return bestShape?.let { SketchSelection(SketchElementKind.SHAPE, it.id) }
+    for (st in strokes.asReversed()) {
+        if (st.id.isBlank() || !isClosedStroke(st)) continue
+        val b = getStrokeWorldBounds(st) ?: continue
+        if (pointInStrokePolygon(worldPt, st)) {
+            val area = max(1f, b.width) * max(1f, b.height)
+            if (area < bestArea) {
+                bestArea = area
+                bestSel = SketchSelection(SketchElementKind.STROKE, st.id)
+            }
+        }
+    }
+    return bestSel
+}
+
+internal fun getSelectionWorldBounds(
+    selection: Set<SketchSelection>,
+    strokes: List<SketchStroke>,
+    shapes: List<SketchShapeItem>,
+): Rect? {
+    if (selection.isEmpty()) return null
+    var minX = Float.POSITIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    for (sel in selection) {
+        val b = when (sel.kind) {
+            SketchElementKind.STROKE -> strokes.firstOrNull { it.id == sel.id }?.let { getStrokeWorldBounds(it) }
+            SketchElementKind.SHAPE -> shapes.firstOrNull { it.id == sel.id }?.let { getShapeWorldBounds(it) }
+        } ?: continue
+        minX = min(minX, b.left)
+        minY = min(minY, b.top)
+        maxX = max(maxX, b.right)
+        maxY = max(maxY, b.bottom)
+    }
+    if (!minX.isFinite() || !minY.isFinite()) return null
+    return Rect(minX, minY, max(minX + 1f, maxX), max(minY + 1f, maxY))
+}
+
+internal fun hitTestElementsInMarquee(
+    marqueeWorld: Rect,
+    strokes: List<SketchStroke>,
+    shapes: List<SketchShapeItem>,
+): Set<SketchSelection> {
+    val norm = Rect(
+        min(marqueeWorld.left, marqueeWorld.right),
+        min(marqueeWorld.top, marqueeWorld.bottom),
+        max(marqueeWorld.left, marqueeWorld.right),
+        max(marqueeWorld.top, marqueeWorld.bottom),
+    )
+    if (norm.width < 4f && norm.height < 4f) return emptySet()
+    val hits = LinkedHashSet<SketchSelection>()
+    for (st in strokes) {
+        if (st.id.isBlank() || st.tool == "eraser") continue
+        val b = getStrokeWorldBounds(st) ?: continue
+        if (b.overlaps(norm)) {
+            hits.add(SketchSelection(SketchElementKind.STROKE, st.id))
+        }
+    }
+    for (sh in shapes) {
+        if (sh.id.isBlank()) continue
+        val b = getShapeWorldBounds(sh)
+        if (b.overlaps(norm)) {
+            hits.add(SketchSelection(SketchElementKind.SHAPE, sh.id))
+        }
+    }
+    return hits
 }
 
 internal fun translateStroke(stroke: SketchStroke, dx: Float, dy: Float): SketchStroke {
