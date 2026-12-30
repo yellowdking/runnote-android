@@ -1177,4 +1177,142 @@ class RelayAndParcelTest {
             eng.close()
         }
     }
+
+    @Test
+    fun twoVaultEndToEndLockedPeerPullAttachmentsStateTransitionsAndUnpair() = runBlocking {
+        val devA = "a".repeat(32)
+        val dirA = File(tempDir, "e2e_vault_a").apply { mkdirs() }
+        val dirB = File(tempDir, "e2e_vault_b").apply { mkdirs() }
+        val vaultA = VaultManager(dirA, kdfIterations = 2_000).apply { initVault("password", "PassA123!") }
+        val vaultB = VaultManager(dirB, kdfIterations = 2_000).apply { initVault("password", "PassB456!") }
+
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 10, 20, 30, 40, 50)
+        val (aid, _) = vaultA.saveAsset(pngBytes, "image/png")
+        val openNote = vaultA.createNote(
+            type = "text",
+            title = "双库端到端笔记",
+            content = kotlinx.serialization.json.buildJsonObject {
+                put("markdown", kotlinx.serialization.json.JsonPrimitive("初始正文\n\n![img](asset://$aid)"))
+            },
+        )
+        val secretNote = vaultA.createNote(type = "text", title = "绝密笔记")
+        vaultA.setNoteLock(secretNote.id, "Lock999!")
+        val trashNote = vaultA.createNote(type = "text", title = "回收站笔记")
+        vaultA.deleteNote(trashNote.id, permanent = false)
+
+        // 1. Lock Vault A preserving bg read-only sync -> UI blocked, bg catalog hides secret & trashed
+        vaultA.lock(preserveBgSync = true)
+        assertFalse(vaultA.isUnlocked)
+        assertTrue(vaultA.hasBgSyncAccess)
+        assertTrue(runCatching { vaultA.listNotes() }.isFailure)
+        val cat1 = vaultA.bgListPullableCatalog()
+        val cat1Ids = cat1.map { it.id }.toSet()
+        assertTrue(openNote.id in cat1Ids)
+        assertFalse(secretNote.id in cat1Ids)
+        assertFalse(trashNote.id in cat1Ids)
+        val cat1Open = cat1.first { it.id == openNote.id }
+        assertTrue(cat1Open.contentHash.isNotBlank())
+
+        // Helper to transfer note from locked Vault A to unlocked Vault B using real ParcelCodec
+        fun transferNoteFromLockedA(noteId: String, reqId: String, paired: Boolean): com.yellowdking.runnote.data.IncomingMergeResult {
+            val (note, ocrText) = vaultA.bgGetPullableNote(noteId)
+            val encoded = ParcelCodec.encodeNoteParcel(
+                note = note,
+                ocrText = ocrText,
+                originDeviceId = devA,
+                assetLoader = { id -> runCatching { vaultA.bgGetAssetBytes(id) }.getOrNull() },
+                pullReqId = reqId,
+            )
+            assertEquals(reqId, encoded.inlineMeta.pullReqId)
+            val stageDir = File(tempDir, "stage_$reqId").apply { mkdirs() }
+            val receivedBlobs = encoded.parcelInput.blobs.mapIndexed { idx, bi ->
+                val f = File(stageDir, bi.name)
+                val raw = bi.openStream().first.use { it.readBytes() }
+                f.writeBytes(raw)
+                ReceivedBlob(
+                    descriptor = BlobDescriptor(
+                        partId = idx + 1,
+                        role = bi.role,
+                        name = bi.name,
+                        mime = bi.mime,
+                        size = f.length(),
+                        sha256 = com.yellowdking.runnote.data.sha256Hex(raw),
+                        key = "A".repeat(43),
+                    ),
+                    safeFile = f,
+                    safeName = bi.name,
+                )
+            }
+            val manifest = Manifest(
+                msgId = reqId.padEnd(32, '0').take(32),
+                appId = encoded.parcelInput.appId,
+                schema = encoded.parcelInput.schema,
+                createdAt = System.currentTimeMillis() / 1000L,
+                sender = SenderInfo(deviceId = devA, label = "润记 Windows", platform = "windows"),
+                inlinePayload = encoded.parcelInput.inlinePayload,
+                blobs = emptyList(),
+            )
+            val rec = ReceivedParcel(itemId = "itm_$reqId", manifest = manifest, blobs = receivedBlobs)
+            return ParcelCodec.importReceivedParcel(
+                vault = vaultB,
+                received = rec,
+                deleteTempFiles = true,
+                rootTempDir = tempDir,
+                senderIsPaired = paired,
+            )!!
+        }
+
+        // 2. Pull openNote + PNG attachment from locked Vault A -> Vault B gets exact bytes & SYNCED state
+        val merged1 = transferNoteFromLockedA(openNote.id, "req_e2e_1", paired = true)
+        assertEquals("created", merged1.action)
+        val (bPng, bMime) = vaultB.getAssetBytes(aid)
+        assertArrayEquals(pngBytes, bPng)
+        assertEquals("image/png", bMime)
+        val bSum1 = vaultB.listNotes().first { it.id == openNote.id }
+        assertTrue(
+            bSum1.contentHash == cat1Open.contentHash ||
+                bSum1.syncedPeers.any { it.lastSyncedHash == cat1Open.contentHash || it.peerLastHash == cat1Open.contentHash }
+        )
+
+        // 3. Vault A unlocks, edits openNote, locks again -> catalog hash changes (UPDATED) -> Vault B pulls fast-forward -> SYNCED
+        vaultA.unlock("PassA123!")
+        val curA = vaultA.getNote(openNote.id)
+        vaultA.saveNote(
+            curA.copy(
+                content = kotlinx.serialization.json.buildJsonObject {
+                    put("markdown", kotlinx.serialization.json.JsonPrimitive("更新后正文\n\n![img](asset://$aid)"))
+                }
+            )
+        )
+        vaultA.lock(preserveBgSync = true)
+        val cat2Open = vaultA.bgListPullableCatalog().first { it.id == openNote.id }
+        assertFalse(cat1Open.contentHash == cat2Open.contentHash)
+        assertFalse(
+            bSum1.contentHash == cat2Open.contentHash ||
+                bSum1.syncedPeers.any { it.lastSyncedHash == cat2Open.contentHash || it.peerLastHash == cat2Open.contentHash }
+        )
+
+        val merged2 = transferNoteFromLockedA(openNote.id, "req_e2e_2", paired = true)
+        assertEquals("updated", merged2.action)
+        assertTrue(vaultB.getNote(openNote.id).content.toString().contains("更新后正文"))
+        val bSum2 = vaultB.listNotes().first { it.id == openNote.id }
+        assertTrue(
+            bSum2.contentHash == cat2Open.contentHash ||
+                bSum2.syncedPeers.any { it.lastSyncedHash == cat2Open.contentHash || it.peerLastHash == cat2Open.contentHash }
+        )
+
+        // 4. Unpaired one-shot transfer NEVER populates syncMeta.peers
+        val oneshotNote = vaultA.run {
+            unlock("PassA123!")
+            createNote(type = "text", title = "单次分享不配对").also { lock(preserveBgSync = true) }
+        }
+        val mergedOneshot = transferNoteFromLockedA(oneshotNote.id, "req_oneshot_1", paired = false)
+        assertTrue(mergedOneshot.note.syncMeta.peers.isEmpty())
+
+        // 5. Mutual unpair clears bg sync key immediately -> locked Vault A rejects all further bg reads
+        vaultA.clearBgSyncKey()
+        assertFalse(vaultA.hasBgSyncAccess)
+        assertTrue(runCatching { vaultA.bgListPullableCatalog() }.isFailure)
+        assertTrue(runCatching { vaultA.bgGetPullableNote(openNote.id) }.isFailure)
+    }
 }

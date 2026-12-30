@@ -105,6 +105,7 @@ class SyncEngine(
     internal val keyStore = VaultKeyStore(vault)
     internal val peerPull = PeerPullCoordinator(vault, keyStore, tempDir, this)
     private val deviceManager = SyncDeviceManager(vault, keyStore, this)
+    private val relayManager = SyncRelayManager(keyStore, this)
     private val clientMutex = Mutex()
     private val engineClosed = AtomicBoolean(false)
     private val _relayEpoch = MutableStateFlow(0)
@@ -112,7 +113,8 @@ class SyncEngine(
     @Volatile
     var isBgResponderActive: Boolean = false
         private set
-    private var bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal var bgScopeInternal = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private set
     @Volatile
     private var activeClient: SyncClient? = null
     @Volatile
@@ -165,6 +167,20 @@ class SyncEngine(
 
     internal suspend fun getOrCreateClientInternal(forceRecreate: Boolean = false): SyncClient =
         getOrCreateClient(forceRecreate)
+
+    internal suspend fun resetActiveClientInternal() = clientMutex.withLock {
+        runCatching { activeClient?.close() }
+        activeClient = null
+        activeRelayUri = ""
+    }
+
+    internal suspend fun resetIdleClientForLabelChangeInternal() = clientMutex.withLock {
+        if (activeOfferJob?.isActive != true && activeAcceptJob?.isActive != true) {
+            activeClient?.close()
+            activeClient = null
+        }
+        activeRelayUri = ""
+    }
 
     private suspend fun ackControlPreviewBestEffort(client: SyncClient, itemId: String, manifest: Manifest) {
         runCatching {
@@ -222,142 +238,18 @@ class SyncEngine(
         client
     }
 
-    suspend fun getRelayStatus(): RelayStatus = withContext(Dispatchers.IO) {
-        val (mode, customUri) = keyStore.getRelaySettings()
-        val hasBuiltin = RelayConfig.hasBuiltinRelay()
-        val label = keyStore.getLocalLabel()?.ifBlank { null } ?: RelayConfig.DEFAULT_DEVICE_LABEL
-        val activeUri = when (mode) {
-            RelayMode.CUSTOM -> customUri.trim()
-            RelayMode.BUILTIN_CN -> RelayConfig.unsealCnBuiltinRelayUri()
-            RelayMode.BUILTIN -> ""
-        }
-        val deviceId = if (activeUri.isNotBlank()) {
-            runCatching { getOrCreateClient().getIdentity().deviceId }.getOrDefault("")
-        } else {
-            ""
-        }
-        RelayStatus(
-            mode = mode,
-            hasBuiltin = hasBuiltin,
-            customUriSet = customUri.isNotBlank(),
-            customRelaySummary = if (customUri.isNotBlank()) RelayConfig.redactSecrets(customUri) else "",
-            deviceLabel = label,
-            deviceId = deviceId,
-            configured = activeUri.isNotBlank(),
-        )
-    }
+    suspend fun getRelayStatus(): RelayStatus = relayManager.getRelayStatus()
 
-    suspend fun useDefaultRelay(deviceLabel: String = ""): RelayPingResult = withContext(Dispatchers.IO) {
-        val cleanLabel = deviceLabel.trim().take(64)
-        if (cleanLabel.isNotEmpty()) {
-            keyStore.setLocalLabel(cleanLabel)
-        }
-        keyStore.setRelaySettings(RelayMode.BUILTIN, keyStore.getRelaySettings().second)
-        clientMutex.withLock {
-            runCatching { activeClient?.close() }
-            activeClient = null
-            activeRelayUri = ""
-        }
-        bumpRelayEpoch()
-        RelayPingResult(
-            ok = true,
-            latencyMs = 0L,
-            statusText = "未配置中继",
-        )
-    }
+    suspend fun useDefaultRelay(deviceLabel: String = ""): RelayPingResult =
+        relayManager.useDefaultRelay(deviceLabel)
 
-    suspend fun useCnBuiltinRelay(passcode: String, deviceLabel: String = ""): RelayPingResult = withContext(Dispatchers.IO) {
-        if (!RelayConfig.verifyCnRelayPasscode(passcode)) {
-            return@withContext RelayPingResult(ok = false, error = "口令错误")
-        }
-        val cnUri = RelayConfig.unsealCnBuiltinRelayUri()
-        if (cnUri.isBlank()) {
-            return@withContext RelayPingResult(ok = false, error = "未内置中继")
-        }
-        val prevLabel = keyStore.getLocalLabel()?.trim().orEmpty()
-        val cleanLabel = deviceLabel.trim().take(64)
-        if (cleanLabel.isNotEmpty()) {
-            keyStore.setLocalLabel(cleanLabel)
-        }
-        keyStore.setRelaySettings(RelayMode.BUILTIN_CN, keyStore.getRelaySettings().second)
-        try {
-            val client = getOrCreateClient(forceRecreate = true)
-            val ping = client.ping()
-            runCatching { client.syncMailbox() }
-            bumpRelayEpoch()
-            if (cleanLabel.isNotEmpty() && cleanLabel != prevLabel) {
-                bgScope.launch { broadcastDeviceRenameBestEffort(cleanLabel) }
-            }
-            RelayPingResult(
-                ok = true,
-                latencyMs = ping.rttMs,
-                statusText = "已连通 ${ping.rttMs}ms",
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: SyncError) {
-            val msg = RelayConfig.mapSyncError(e, "中继连接失败")
-            DiagLogger.recordError("SYNC-CN-RELAY-FAIL", msg, e)
-            RelayPingResult(ok = false, error = msg)
-        } catch (e: Exception) {
-            DiagLogger.recordError("SYNC-CN-RELAY-ERR", "中继连接失败", e)
-            RelayPingResult(ok = false, error = "中继连接失败")
-        }
-    }
+    suspend fun useCnBuiltinRelay(passcode: String, deviceLabel: String = ""): RelayPingResult =
+        relayManager.useCnBuiltinRelay(passcode, deviceLabel)
 
-    suspend fun configureCustomRelay(rawUri: String, deviceLabel: String = ""): RelayPingResult = withContext(Dispatchers.IO) {
-        val cleanUri = RelayConfig.extractRelayUri(rawUri)
-        if (cleanUri.isBlank() || !RelayConfig.isValidRelayUri(cleanUri)) {
-            return@withContext RelayPingResult(ok = false, error = "中继链接格式无效")
-        }
-        val prevLabel = keyStore.getLocalLabel()?.trim().orEmpty()
-        val cleanLabel = deviceLabel.trim().take(64)
-        if (cleanLabel.isNotEmpty()) {
-            keyStore.setLocalLabel(cleanLabel)
-        }
-        keyStore.setRelaySettings(RelayMode.CUSTOM, cleanUri)
-        try {
-            val client = getOrCreateClient(forceRecreate = true)
-            val ping = client.ping()
-            runCatching { client.syncMailbox() }
-            bumpRelayEpoch()
-            if (cleanLabel.isNotEmpty() && cleanLabel != prevLabel) {
-                bgScope.launch { broadcastDeviceRenameBestEffort(cleanLabel) }
-            }
-            RelayPingResult(
-                ok = true,
-                latencyMs = ping.rttMs,
-                statusText = "已连通 ${ping.rttMs}ms",
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: SyncError) {
-            val msg = RelayConfig.mapSyncError(e, "中继连接失败")
-            DiagLogger.recordError("SYNC-CUSTOM-RELAY-FAIL", msg, e)
-            RelayPingResult(ok = false, error = msg)
-        } catch (e: Exception) {
-            DiagLogger.recordError("SYNC-CUSTOM-RELAY-ERR", "中继连接失败", e)
-            RelayPingResult(ok = false, error = "中继连接失败")
-        }
-    }
+    suspend fun configureCustomRelay(rawUri: String, deviceLabel: String = ""): RelayPingResult =
+        relayManager.configureCustomRelay(rawUri, deviceLabel)
 
-    suspend fun setDeviceLabel(label: String): Boolean = withContext(Dispatchers.IO) {
-        val clean = label.trim().take(64)
-        if (clean.isEmpty()) return@withContext false
-        val prev = keyStore.getLocalLabel()?.trim().orEmpty()
-        keyStore.setLocalLabel(clean)
-        clientMutex.withLock {
-            if (activeOfferJob?.isActive != true && activeAcceptJob?.isActive != true) {
-                activeClient?.close()
-                activeClient = null
-            }
-            activeRelayUri = ""
-        }
-        if (clean != prev) {
-            bgScope.launch { broadcastDeviceRenameBestEffort(clean) }
-        }
-        true
-    }
+    suspend fun setDeviceLabel(label: String): Boolean = relayManager.setDeviceLabel(label)
 
     internal suspend fun broadcastDeviceRenameBestEffort(newLabel: String) =
         deviceManager.broadcastDeviceRenameBestEffort(newLabel)
@@ -365,33 +257,9 @@ class SyncEngine(
     internal suspend fun observeVerifiedSenderManifest(manifest: Manifest) =
         deviceManager.observeVerifiedSenderManifest(manifest)
 
-    suspend fun ping(): RelayPingResult = withContext(Dispatchers.IO) {
-        try {
-            val client = getOrCreateClient()
-            val res = client.ping()
-            RelayPingResult(
-                ok = true,
-                latencyMs = res.rttMs,
-                statusText = "已连通 ${res.rttMs}ms",
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: SyncError) {
-            RelayPingResult(ok = false, error = RelayConfig.mapSyncError(e, "中继连接失败"))
-        } catch (e: IllegalStateException) {
-            RelayPingResult(ok = false, error = e.message ?: "连接失败")
-        } catch (_: Exception) {
-            RelayPingResult(ok = false, error = "中继连接失败")
-        }
-    }
+    suspend fun ping(): RelayPingResult = relayManager.ping()
 
-    suspend fun pingRelayDraft(rawUri: String): RelayPingResult = withContext(Dispatchers.IO) {
-        val cleanUri = RelayConfig.extractRelayUri(rawUri)
-        if (cleanUri.isBlank() || !RelayConfig.isValidRelayUri(cleanUri)) {
-            return@withContext RelayPingResult(ok = false, error = "中继链接格式无效")
-        }
-        RelayConfig.pingRelay(cleanUri)
-    }
+    suspend fun pingRelayDraft(rawUri: String): RelayPingResult = relayManager.pingRelayDraft(rawUri)
 
     fun confirmSas(accepted: Boolean) {
         pendingSasDeferred?.complete(accepted)
@@ -1024,8 +892,8 @@ class SyncEngine(
         val keepAlive = keepBgWatch && hasBgSyncTargets()
         isBgResponderActive = keepAlive
         if (!keepAlive) {
-            bgScope.cancel()
-            bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            bgScopeInternal.cancel()
+            bgScopeInternal = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             clientMutex.withLock {
                 activeClient?.close()
                 activeClient = null
@@ -1040,7 +908,7 @@ class SyncEngine(
         if (!engineClosed.compareAndSet(false, true)) return
         isBgResponderActive = false
         cancelPairingOffer()
-        bgScope.cancel()
+        bgScopeInternal.cancel()
         deviceManager.resetPruneThrottle()
         val clientToClose = activeClient
         activeClient = null

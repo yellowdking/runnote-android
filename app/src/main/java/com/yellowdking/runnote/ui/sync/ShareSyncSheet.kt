@@ -564,12 +564,14 @@ fun ShareSyncSheet(
                                     offer.pairUri
                                 }
                                 clipboard.setText(AnnotatedString(textToCopy))
-                                postStatus(if (offer.mode == Handshake.MODE_COMMIT_SAS) "已复制配对码" else "已复制链接")
+                                val codeLabel = if (offerIsOneshot) "接收码" else "配对码"
+                                postStatus(if (offer.mode == Handshake.MODE_COMMIT_SAS) "已复制$codeLabel" else "已复制链接")
                             }) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
+                                val codeLabel = if (offerIsOneshot) "接收码" else "配对码"
                                 Text(
-                                    text = if (offer.mode == Handshake.MODE_COMMIT_SAS) "复制配对码" else "复制链接",
+                                    text = if (offer.mode == Handshake.MODE_COMMIT_SAS) "复制$codeLabel" else "复制链接",
                                     color = colors.accent,
                                 )
                             }
