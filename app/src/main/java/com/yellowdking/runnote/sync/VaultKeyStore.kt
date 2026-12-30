@@ -105,7 +105,9 @@ class VaultKeyStore(
         if (loaded) {
             resetInMemoryFields()
         }
-        val raw = runCatching { vault.loadSyncState() }.getOrNull()
+        val raw = runCatching {
+            if (vault.isUnlocked) vault.loadSyncState() else vault.bgLoadSyncState()
+        }.getOrNull()
         if (raw != null && raw.isNotEmpty()) {
             val state = runCatching {
                 RunNoteJson.decodeFromString(
@@ -207,7 +209,9 @@ class VaultKeyStore(
         )
         val jsonBytes = RunNoteJson.encodeToString(state).toByteArray(StandardCharsets.UTF_8)
         try {
-            runCatching { vault.saveSyncState(jsonBytes) }
+            runCatching {
+                if (vault.isUnlocked) vault.saveSyncState(jsonBytes) else vault.bgSaveSyncState(jsonBytes)
+            }
         } finally {
             KeysAndAuth.zeroBytes(jsonBytes)
         }

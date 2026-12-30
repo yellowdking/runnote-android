@@ -34,6 +34,7 @@ object RelayConfig {
     const val SYNCTOOL_APP_ID: String = "com.yellowdking.runnote"
     const val SYNCTOOL_SCHEMA: String = "runnote.note.v2"
     const val SYNCTOOL_PROFILE_SCHEMA: String = "runnote.profile.v1"
+    const val SYNCTOOL_PULL_SCHEMA: String = "runnote.pull.v1"
     const val DEFAULT_DEVICE_LABEL: String = "润记 Android"
 
     private val BUILTIN_RELAY_DOMAIN: ByteArray =

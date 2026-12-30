@@ -78,9 +78,9 @@ class RelayAndParcelTest {
             val oobB64 = com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(ByteArray(16) { 1 })
             val keyB64 = com.yellowdking.synctool.crypto.KeysAndAuth.b64uEncode(ByteArray(32) { 2 })
             val embeddedPair = "synctool://pair?v=1&r=ABCD2345&m=1&p=pair&u=https%3A%2F%2Fexample.com%3A54843#s=$oobB64&k=$keyB64"
-            val smartRes = engine.acceptSmartInput(embeddedPair)
-            assertTrue(smartRes.isFailure)
-            assertEquals("连接失败", smartRes.exceptionOrNull()?.message)
+            val pairRes = engine.pairAccept(embeddedPair)
+            assertTrue(pairRes.isFailure)
+            assertEquals("连接失败", pairRes.exceptionOrNull()?.message)
 
             val inboxRes = engine.listInbox()
             assertTrue(inboxRes.isFailure)
@@ -1060,5 +1060,65 @@ class RelayAndParcelTest {
         assertEquals(3, ks.seenMsgCountForTest())
         assertTrue(ks.hasSeenMsgId("msg_8"))
         assertTrue(ks.getReplayWatermark() >= 205L)
+    }
+
+    @Test
+    fun lockedVaultSilentPullExcludesPrivacyLockedAndTrashedNotesAndStrictPurposeRejectsMismatch() = runBlocking {
+        val passDir = File(tempDir, "locked_pull_vault").apply { mkdirs() }
+        val passVault = VaultManager(passDir, kdfIterations = 2_000)
+        passVault.initVault("password", "Master123!")
+
+        val normalNote = passVault.createNote(type = "text", title = "公开笔记")
+        val trashedNote = passVault.createNote(type = "text", title = "回收站笔记")
+        passVault.deleteNote(trashedNote.id, permanent = false)
+        val lockedNote = passVault.createNote(type = "text", title = "隐私笔记")
+        passVault.setNoteLock(lockedNote.id, "Secret99!")
+
+        val eng = SyncEngine(passVault, File(tempDir, "sync_locked_tmp").apply { mkdirs() })
+        try {
+            // Strict separation: pairAccept rejects oneshot URI, recvOneshot rejects pair URI!
+            val badPair = eng.pairAccept("synctool://oneshot?r=ABCD1234&m=1&v=1#s=0123456789abcdefghijkl")
+            assertTrue(badPair.isFailure)
+            assertTrue(badPair.exceptionOrNull()?.message?.contains("接收页") == true)
+
+            val badRecv = eng.recvOneshot("synctool://pair?r=ABCD1234&m=1&p=pair&v=1#s=0123456789abcdefghijkl")
+            assertTrue(badRecv.isFailure)
+            assertTrue(badRecv.exceptionOrNull()?.message?.contains("设备页") == true)
+
+            // Unpaired one-shot import (recordPeer = false) MUST NOT record sender in syncMeta.peers!
+            val incoming = passVault.applyIncomingSyncNote(
+                incomingNote = com.yellowdking.runnote.data.Note(
+                    id = "oneshot-android-1",
+                    type = "text",
+                    title = "临时单次",
+                ),
+                senderId = "f".repeat(32),
+                senderLabel = "陌生设备",
+                recordPeer = false,
+            )
+            assertTrue(incoming.note.syncMeta.peers.isEmpty())
+
+            // Lock vault with preserveBgSync = true: UI vault is locked, bg catalog/note read works & hides locked/trashed!
+            passVault.lock(preserveBgSync = true)
+            assertFalse(passVault.isUnlocked)
+            assertTrue(passVault.hasBgSyncAccess)
+            assertTrue(runCatching { passVault.listNotes() }.isFailure)
+
+            val catIds = passVault.bgListPullableCatalog().map { it.id }.toSet()
+            assertTrue(normalNote.id in catIds)
+            assertFalse(trashedNote.id in catIds)
+            assertFalse(lockedNote.id in catIds)
+
+            assertEquals("公开笔记", passVault.bgGetPullableNote(normalNote.id).first.title)
+            assertTrue(runCatching { passVault.bgGetPullableNote(lockedNote.id) }.isFailure)
+            assertTrue(runCatching { passVault.bgGetPullableNote(trashedNote.id) }.isFailure)
+
+            // forceClearMemory wipes bgSyncDek completely
+            passVault.forceClearMemory()
+            assertFalse(passVault.hasBgSyncAccess)
+            assertTrue(runCatching { passVault.bgListPullableCatalog() }.isFailure)
+        } finally {
+            eng.close()
+        }
     }
 }

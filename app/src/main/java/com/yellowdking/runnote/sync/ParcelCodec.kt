@@ -62,6 +62,7 @@ data class NoteParcelInlineMeta(
     val incremental: Boolean = false,
     val ocrText: String = "",
     val ocrAssetIds: List<String> = emptyList(),
+    val pullReqId: String = "",
 )
 
 data class EncodedNoteParcel(
@@ -97,6 +98,26 @@ object ParcelCodec {
     fun isProfileControlSchema(schema: String?): Boolean {
         val clean = schema?.trim()?.lowercase().orEmpty()
         return clean in CONTROL_SCHEMAS
+    }
+
+    fun isPullControlSchema(schema: String?): Boolean =
+        schema?.trim()?.lowercase() == RelayConfig.SYNCTOOL_PULL_SCHEMA
+
+    fun encodeProfileUnpairParcel(
+        deviceId: String,
+        updatedAtSec: Long = System.currentTimeMillis() / 1000L,
+    ): ParcelInput {
+        val payload = buildJsonObject {
+            put("op", "device_unpair")
+            put("deviceId", deviceId.trim().lowercase())
+            put("updatedAt", updatedAtSec)
+        }
+        return ParcelInput(
+            appId = RelayConfig.SYNCTOOL_APP_ID,
+            schema = RelayConfig.SYNCTOOL_PROFILE_SCHEMA,
+            inlinePayload = payload,
+            blobs = emptyList(),
+        )
     }
 
     fun encodeProfileRenameParcel(
@@ -298,6 +319,7 @@ object ParcelCodec {
         assetMetaProbe: ((String) -> String?)? = null,
         assetLoader: (String) -> Pair<ByteArray, String>? = { null },
         knownAssetIds: Set<String> = emptySet(),
+        pullReqId: String = "",
     ): EncodedNoteParcel {
         val exportNote = normalizeNoteForExport(note)
         val noteJsonBytes = RunNoteJson.encodeToString(exportNote).toByteArray(StandardCharsets.UTF_8)
@@ -395,6 +417,7 @@ object ParcelCodec {
             incremental = reusedList.isNotEmpty(),
             ocrText = if (isLocked) "" else ocrText.take(4000),
             ocrAssetIds = note.syncMeta.ocrAssetIds,
+            pullReqId = pullReqId.trim().take(64),
         )
 
         val inlineObj = RunNoteJson.parseToJsonElement(
@@ -551,6 +574,7 @@ object ParcelCodec {
         received: ReceivedParcel,
         deleteTempFiles: Boolean = false,
         rootTempDir: File? = null,
+        senderIsPaired: Boolean = true,
     ): IncomingMergeResult? {
         try {
             if (isProfileControlSchema(received.manifest.schema)) return null
@@ -626,6 +650,7 @@ object ParcelCodec {
                 incomingOcrText = inlineMeta.ocrText,
                 incomingOcrAssetIds = inlineMeta.ocrAssetIds,
                 incomingSyncedAssetIds = presentAssetIds,
+                recordPeer = senderIsPaired,
             )
         } finally {
             if (deleteTempFiles) {

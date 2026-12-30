@@ -80,7 +80,6 @@ import com.yellowdking.runnote.sync.PairedDevice
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayStatus
-import com.yellowdking.runnote.sync.SmartAcceptResult
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.PillToggleGroup
@@ -139,6 +138,7 @@ fun ShareSyncSheet(
 
     var liveIncomingPreview by remember { mutableStateOf<IncomingNotePreview?>(null) }
     var lastReceivedSummary by remember { mutableStateOf<NoteSummary?>(null) }
+    var pullTargetDevice by remember { mutableStateOf<PairedDevice?>(null) }
 
     // Responder SAS display (Android displays 6 digits, zero second click needed)
     var displayingSasCode by remember { mutableStateOf<String?>(null) }
@@ -202,20 +202,20 @@ fun ShareSyncSheet(
         }
     }
 
-    fun runSmartJoin(rawInput: String, clearField: () -> Unit = {}) {
+    // Strict Receive flow: ONLY one-shot note receive, NEVER implicit pairing!
+    fun runStrictRecvOneshot(rawInput: String, clearField: () -> Unit = {}) {
         val clean = rawInput.trim()
         if (clean.isEmpty()) {
-            postStatus("请粘贴链接、输入配对码或扫码", isErr = true)
+            postStatus("请粘贴接收码、链接或扫码", isErr = true)
             return
         }
         scope.launch {
             busy = true
             liveIncomingPreview = null
             lastReceivedSummary = null
-            postStatus("正在连接…", isErr = false)
-            val res = syncEngine.acceptSmartInput(
-                rawInput = clean,
-                deviceLabel = deviceLabel,
+            postStatus("正在接收…", isErr = false)
+            val res = syncEngine.recvOneshot(
+                rawPairInput = clean,
                 onSasDisplay = { sas ->
                     scope.launch(Dispatchers.Main) { displayingSasCode = sas }
                 },
@@ -226,41 +226,49 @@ fun ShareSyncSheet(
                         postStatus("正在接收：${prev.title}")
                     }
                 },
-                onStatusHint = { hint ->
-                    withContext(Dispatchers.Main) {
-                        displayingSasCode = null
-                        postStatus(hint, isErr = false)
-                    }
-                },
             )
             displayingSasCode = null
             liveIncomingPreview = null
             busy = false
-            res.onSuccess { out ->
+            res.onSuccess { merged ->
                 clearField()
-                when (out) {
-                    is SmartAcceptResult.Received -> {
-                        lastReceivedSummary = out.merged.summary
-                        postStatus("已接收：${out.merged.summary.title}")
-                        onNotesChanged()
-                        refreshAll(preservePing = true)
-                    }
-                    is SmartAcceptResult.Paired -> {
-                        if (out.pulledNotes.isNotEmpty()) {
-                            val firstSummary = out.pulledNotes.first().summary
-                            lastReceivedSummary = firstSummary
-                            val suffix = if (out.pulledNotes.size > 1) " 等 ${out.pulledNotes.size} 篇" else ""
-                            postStatus("已配对 ${out.device.label}，并接收：${firstSummary.title}$suffix")
-                            onNotesChanged()
-                        } else {
-                            postStatus("已配对：${out.device.label}")
-                        }
-                        refreshAll(preservePing = true)
-                    }
-                }
+                lastReceivedSummary = merged.summary
+                postStatus("已接收：${merged.summary.title}")
+                onNotesChanged()
+                refreshAll(preservePing = true)
             }.onFailure { err ->
                 val cancelled = RelayConfig.isCancelledError(err)
-                postStatus(if (cancelled) "已取消" else (err.message ?: "连接失败"), isErr = !cancelled)
+                postStatus(if (cancelled) "已取消" else (err.message ?: "接收失败"), isErr = !cancelled)
+            }
+        }
+    }
+
+    // Strict Pair flow: ONLY mutual device pairing, NEVER one-shot receive!
+    fun runStrictPairAccept(rawInput: String, clearField: () -> Unit = {}) {
+        val clean = rawInput.trim()
+        if (clean.isEmpty()) {
+            postStatus("请粘贴配对链接、配对码或扫码", isErr = true)
+            return
+        }
+        scope.launch {
+            busy = true
+            postStatus("正在配对…", isErr = false)
+            val res = syncEngine.pairAccept(
+                rawPairInput = clean,
+                deviceLabel = deviceLabel,
+                onSasDisplay = { sas ->
+                    scope.launch(Dispatchers.Main) { displayingSasCode = sas }
+                },
+            )
+            displayingSasCode = null
+            busy = false
+            res.onSuccess { dev ->
+                clearField()
+                postStatus("已配对：${dev.label}")
+                refreshAll(preservePing = true)
+            }.onFailure { err ->
+                val cancelled = RelayConfig.isCancelledError(err)
+                postStatus(if (cancelled) "已取消" else (err.message ?: "配对失败"), isErr = !cancelled)
             }
         }
     }
@@ -900,7 +908,7 @@ fun ShareSyncSheet(
                         )
                         Button(
                             onClick = {
-                                runSmartJoin(oneshotRecvInput) { oneshotRecvInput = "" }
+                                runStrictRecvOneshot(oneshotRecvInput) { oneshotRecvInput = "" }
                             },
                             enabled = !busy && oneshotRecvInput.isNotBlank(),
                             shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -913,132 +921,93 @@ fun ShareSyncSheet(
                 }
 
                 "pair" -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("发起配对", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                        PillToggleGroup(
-                            options = listOf("qr" to "二维码", "sas" to "8 位码"),
-                            selectedKey = if (offerMode == Handshake.MODE_COMMIT_SAS) "sas" else "qr",
-                            onSelect = { key ->
-                                offerMode = if (key == "sas") Handshake.MODE_COMMIT_SAS else Handshake.MODE_QR_OOB
-                            },
-                        )
-                        Button(
-                            onClick = {
-                                scope.launch {
-                                    val seq = ++activeOfferSeq
-                                    busy = true
-                                    offerIsOneshot = false
-                                    sasRetryHint = ""
-                                    val res = syncEngine.pairOffer(
-                                        mode = offerMode,
-                                        deviceLabel = deviceLabel,
-                                        includeRelay = true,
-                                        onOfferReady = { info ->
-                                            withContext(Dispatchers.Main) {
-                                                if (seq == activeOfferSeq) activeOffer = info
-                                            }
-                                        },
-                                        onSasInputRequired = { awaitSasInput() },
-                                        onSasRetry = { rem ->
-                                            scope.launch(Dispatchers.Main) {
-                                                if (seq == activeOfferSeq) {
-                                                    sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
-                                                }
-                                            }
-                                        },
-                                    )
-                                    if (seq != activeOfferSeq) return@launch
-                                    busy = false
-                                    activeOffer = null
-                                    sasRetryHint = ""
-                                    res.onSuccess { dev ->
-                                        postStatus("已配对：${dev.label}")
-                                        refreshAll(preservePing = true)
-                                    }.onFailure { err ->
-                                        val cancelled = RelayConfig.isCancelledError(err)
-                                        postStatus(if (cancelled) "已取消" else (err.message ?: "配对失败"), isErr = !cancelled)
-                                    }
-                                }
-                            },
-                            enabled = !busy,
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(if (offerMode == Handshake.MODE_COMMIT_SAS) "生成 8 位配对码" else "生成配对二维码")
-                        }
-
-                        Spacer(Modifier.height(2.dp))
-                        Text("加入配对", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                        OutlinedTextField(
-                            value = pairAcceptInput,
-                            onValueChange = { pairAcceptInput = it },
-                            placeholder = { Text("粘贴链接、8 位配对码或扫码", color = colors.textMuted) },
-                            singleLine = true,
-                            trailingIcon = {
-                                IconButton(onClick = { showScanner = true }) {
-                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = "扫码", tint = colors.accent)
-                                }
-                            },
-                            shape = RoundedCornerShape(RunNoteRadii.sm),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                runSmartJoin(pairAcceptInput) { pairAcceptInput = "" }
-                            },
-                            enabled = !busy && pairAcceptInput.isNotBlank(),
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("加入配对", color = colors.textPrimary)
-                        }
-
-                        if (devices.isNotEmpty()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text("已配对设备", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                            devices.forEach { dev ->
-                                Surface(
-                                    shape = RoundedCornerShape(RunNoteRadii.card),
-                                    color = colors.bgInset,
-                                    border = BorderStroke(1.dp, colors.borderSubtle),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(dev.label, style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary)
-                                            if (dev.platform.isNotBlank()) {
-                                                Text(dev.platform, style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                    SyncDeviceTabContent(
+                        devices = devices,
+                        offerMode = offerMode,
+                        pairAcceptInput = pairAcceptInput,
+                        busy = busy,
+                        onOfferModeChange = { offerMode = it },
+                        onGeneratePairOffer = {
+                            scope.launch {
+                                val seq = ++activeOfferSeq
+                                busy = true
+                                offerIsOneshot = false
+                                sasRetryHint = ""
+                                val res = syncEngine.pairOffer(
+                                    mode = offerMode,
+                                    deviceLabel = deviceLabel,
+                                    includeRelay = true,
+                                    onOfferReady = { info ->
+                                        withContext(Dispatchers.Main) {
+                                            if (seq == activeOfferSeq) activeOffer = info
+                                        }
+                                    },
+                                    onSasInputRequired = { awaitSasInput() },
+                                    onSasRetry = { rem ->
+                                        scope.launch(Dispatchers.Main) {
+                                            if (seq == activeOfferSeq) {
+                                                sasRetryHint = "核验码有误，请重输（剩余 $rem 次）"
                                             }
                                         }
-                                        IconButton(onClick = {
-                                            scope.launch {
-                                                syncEngine.revokeDevice(dev.deviceId)
-                                                onNotesChanged()
-                                                refreshAll(preservePing = true)
-                                            }
-                                        }) {
-                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除", tint = colors.danger)
-                                        }
-                                    }
+                                    },
+                                )
+                                if (seq != activeOfferSeq) return@launch
+                                busy = false
+                                activeOffer = null
+                                sasRetryHint = ""
+                                res.onSuccess { dev ->
+                                    postStatus("已配对：${dev.label}")
+                                    refreshAll(preservePing = true)
+                                }.onFailure { err ->
+                                    val cancelled = RelayConfig.isCancelledError(err)
+                                    postStatus(if (cancelled) "已取消" else (err.message ?: "配对失败"), isErr = !cancelled)
                                 }
                             }
-                        }
-                    }
+                        },
+                        onPairAcceptInputChange = { pairAcceptInput = it },
+                        onScanPairQr = { showScanner = true },
+                        onSubmitPairAccept = {
+                            runStrictPairAccept(pairAcceptInput) { pairAcceptInput = "" }
+                        },
+                        onPullFromDevice = { dev -> pullTargetDevice = dev },
+                        onRevokeDevice = { dev ->
+                            scope.launch {
+                                syncEngine.revokeDevice(dev.deviceId)
+                                onNotesChanged()
+                                refreshAll(preservePing = true)
+                            }
+                        },
+                    )
                 }
             }
         }
+    }
+
+    pullTargetDevice?.let { dev ->
+        PeerPullDialog(
+            device = dev,
+            syncEngine = syncEngine,
+            onPulled = { count ->
+                postStatus(if (count > 1) "已获取 $count 篇" else "已获取")
+                onNotesChanged()
+                scope.launch { refreshAll(preservePing = true) }
+            },
+            onDismiss = {
+                pullTargetDevice = null
+                scope.launch { refreshAll(preservePing = true) }
+            },
+        )
     }
 
     if (showScanner) {
         QrScannerDialog(
             onScanned = { scanned ->
                 showScanner = false
-                runSmartJoin(scanned)
+                if (activeTab == "pair") {
+                    runStrictPairAccept(scanned)
+                } else {
+                    runStrictRecvOneshot(scanned)
+                }
             },
             onDismiss = { showScanner = false },
         )

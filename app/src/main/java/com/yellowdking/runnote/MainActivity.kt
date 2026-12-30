@@ -255,8 +255,9 @@ class MainActivity : ComponentActivity() {
                     saveCoordinator.awaitIdle()
                     saveCoordinator.mutex.withLock {
                         withContext(Dispatchers.IO) {
-                            runCatching { syncEngine.lock() }
-                            runCatching { vault.lock() }
+                            val keepBg = runCatching { syncEngine.hasBgSyncTargets() }.getOrDefault(false)
+                            runCatching { syncEngine.lock(keepBgWatch = keepBg) }
+                            runCatching { vault.lock(preserveBgSync = keepBg) }
                             runCatching { purgeTemporaryExportCache(cacheDir, 0L) }
                         }
                     }
@@ -785,8 +786,9 @@ private fun RunNoteApp(
                 saveCoordinator.awaitIdle()
                 val nextStatus = saveCoordinator.mutex.withLock {
                     withContext(Dispatchers.IO) {
-                        runCatching { syncEngine.lock() }
-                        runCatching { vault.lock() }
+                        val keepBg = runCatching { syncEngine.hasBgSyncTargets() }.getOrDefault(false)
+                        runCatching { syncEngine.lock(keepBgWatch = keepBg) }
+                        runCatching { vault.lock(preserveBgSync = keepBg) }
                         runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
                         runCatching { vault.status() }.getOrDefault(vaultStatus.copy(unlocked = false))
                     }
@@ -811,7 +813,10 @@ private fun RunNoteApp(
         if (!st.unlocked) {
             clearSessionUiState()
             withContext(Dispatchers.IO) {
-                runCatching { syncEngine.lock() }
+                val keepBg = syncEngine.isBgResponderActive && vault.hasBgSyncAccess
+                if (!keepBg) {
+                    runCatching { syncEngine.lock(keepBgWatch = false) }
+                }
                 runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
             }
         } else {
@@ -937,13 +942,29 @@ private fun RunNoteApp(
         }
     }
 
-    // Real-time inbox watch while unlocked
-    LaunchedEffect(vaultStatus.unlocked) {
-        if (!vaultStatus.unlocked) return@LaunchedEffect
-        runCatching {
-            syncEngine.watchInbox().collect {
-                refreshInboxBadge()
+    // Real-time inbox watch with exponential backoff reconnect while unlocked OR locked with paired background responder active
+    LaunchedEffect(vaultStatus.unlocked, syncEngine.isBgResponderActive) {
+        if (!vaultStatus.unlocked && !syncEngine.isBgResponderActive) return@LaunchedEffect
+        var backoffMs = 2_000L
+        while (vault.isUnlocked || syncEngine.isBgResponderActive) {
+            runCatching {
+                if (vault.isUnlocked) {
+                    refreshInboxBadge()
+                } else if (syncEngine.isBgResponderActive) {
+                    syncEngine.pollInboxControlsOnly()
+                }
+                syncEngine.watchInbox().collect {
+                    backoffMs = 2_000L
+                    if (vault.isUnlocked) {
+                        refreshInboxBadge()
+                    } else if (syncEngine.isBgResponderActive) {
+                        syncEngine.pollInboxControlsOnly()
+                    }
+                }
             }
+            if (!vault.isUnlocked && !syncEngine.isBgResponderActive) break
+            delay(backoffMs)
+            backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
         }
     }
 
@@ -1972,8 +1993,9 @@ private fun RunNoteApp(
                             saveCoordinator.awaitIdle()
                             val nextStatus = saveCoordinator.mutex.withLock {
                                 withContext(Dispatchers.IO) {
-                                    runCatching { syncEngine.lock() }
-                                    runCatching { vault.lock() }
+                                    val keepBg = runCatching { syncEngine.hasBgSyncTargets() }.getOrDefault(false)
+                                    runCatching { syncEngine.lock(keepBgWatch = keepBg) }
+                                    runCatching { vault.lock(preserveBgSync = keepBg) }
                                     runCatching { purgeTemporaryExportCache(context.cacheDir, 0L) }
                                     runCatching { vault.status() }.getOrNull()
                                 }

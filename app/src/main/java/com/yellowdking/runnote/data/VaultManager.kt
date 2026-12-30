@@ -105,6 +105,7 @@ class VaultManager internal constructor(
         private set
 
     private var dek: ByteArray? = null
+    private var bgSyncDek: ByteArray? = null
     private var pendingSyncStateMigration: ByteArray? = null
     private var manifest: VaultManifest? = null
     private var config: AppConfig = AppConfig()
@@ -123,6 +124,18 @@ class VaultManager internal constructor(
 
     val isUnlocked: Boolean
         get() = lock.withLock { dek != null }
+
+    val hasBgSyncAccess: Boolean
+        get() = lock.withLock { dek != null || bgSyncDek != null }
+
+    private inline fun <T> withBgSyncDek(block: (ByteArray) -> T): T {
+        val key = (dek ?: bgSyncDek)?.copyOf() ?: throw VaultLockedException("请先解锁")
+        return try {
+            block(key)
+        } finally {
+            VaultCrypto.zeroBytes(key)
+        }
+    }
 
     val exists: Boolean
         get() = manifestFile.isFile
@@ -488,6 +501,8 @@ class VaultManager internal constructor(
         runCatching { syncMigrationFile.delete() }
         migrationSealer.clearKey()
         manifest = newManifest
+        VaultCrypto.zeroBytes(bgSyncDek)
+        bgSyncDek = null
         dek = freshDek
         stateEpoch++
         config = AppConfig()
@@ -533,6 +548,8 @@ class VaultManager internal constructor(
         ensureDirs()
         manifest = mf
         VaultCrypto.zeroBytes(dek)
+        VaultCrypto.zeroBytes(bgSyncDek)
+        bgSyncDek = null
         dek = unwrapped
         stateEpoch++
         val migratedPlain: ByteArray? = pendingSyncStateMigration ?: run {
@@ -639,11 +656,13 @@ class VaultManager internal constructor(
         }
     }
 
-    fun lock(): VaultStatus = lock.withLock {
+    fun lock(preserveBgSync: Boolean = false): VaultStatus = lock.withLock {
         val mf = manifest ?: readManifest()
         if (mf?.authMode == "local") {
             throw IllegalStateException("尚未设置密码")
         }
+        VaultCrypto.zeroBytes(bgSyncDek)
+        bgSyncDek = if (preserveBgSync) dek?.copyOf() else null
         VaultCrypto.zeroBytes(dek)
         dek = null
         VaultCrypto.zeroBytes(pendingSyncStateMigration)
@@ -662,9 +681,16 @@ class VaultManager internal constructor(
         st
     }
 
+    fun clearBgSyncKey(): Unit = lock.withLock {
+        VaultCrypto.zeroBytes(bgSyncDek)
+        bgSyncDek = null
+    }
+
     fun forceClearMemory(): Unit = lock.withLock {
         VaultCrypto.zeroBytes(dek)
         dek = null
+        VaultCrypto.zeroBytes(bgSyncDek)
+        bgSyncDek = null
         VaultCrypto.zeroBytes(pendingSyncStateMigration)
         pendingSyncStateMigration = null
         stateEpoch++
@@ -1769,27 +1795,90 @@ class VaultManager internal constructor(
         Unit
     }
 
+    fun bgSaveSyncState(blob: ByteArray): Unit = lock.withLock {
+        withBgSyncDek { key ->
+            val enc = VaultCrypto.encryptEnvelope(blob, key, VaultCrypto.KIND_SYNC_STATE, "sync_state", compress = true)
+            VaultCrypto.atomicWriteBytes(syncStateFile, enc)
+        }
+        Unit
+    }
+
     fun loadSyncState(): ByteArray? = lock.withLock {
         withDek { key ->
-            if (!syncStateFile.isFile) return@withDek null
-            try {
-                VaultCrypto.decryptEnvelope(syncStateFile.readBytes(), key, VaultCrypto.KIND_SYNC_STATE, "sync_state")
-            } catch (e: VaultCryptoException) {
-                DiagLogger.recordError("VAULT-SYNCSTATE-QUARANTINE", "同步状态文件损坏已隔离: ${syncStateFile.absolutePath}", e)
-                val quarantine = File(dataDir, "sync_state.enc.corrupt.${System.currentTimeMillis()}")
-                val moved = runCatching {
-                    if (syncStateFile.renameTo(quarantine)) {
-                        true
-                    } else {
-                        VaultCrypto.atomicMove(syncStateFile, quarantine)
-                        true
-                    }
-                }.getOrDefault(false)
-                if (!moved) {
-                    runCatching { syncStateFile.delete() }
+            loadSyncStateWithKeyLocked(key)
+        }
+    }
+
+    fun bgLoadSyncState(): ByteArray? = lock.withLock {
+        withBgSyncDek { key ->
+            loadSyncStateWithKeyLocked(key)
+        }
+    }
+
+    private fun loadSyncStateWithKeyLocked(key: ByteArray): ByteArray? {
+        if (!syncStateFile.isFile) return null
+        return try {
+            VaultCrypto.decryptEnvelope(syncStateFile.readBytes(), key, VaultCrypto.KIND_SYNC_STATE, "sync_state")
+        } catch (e: VaultCryptoException) {
+            DiagLogger.recordError("VAULT-SYNCSTATE-QUARANTINE", "同步状态文件损坏已隔离: ${syncStateFile.absolutePath}", e)
+            val quarantine = File(dataDir, "sync_state.enc.corrupt.${System.currentTimeMillis()}")
+            val moved = runCatching {
+                if (syncStateFile.renameTo(quarantine)) {
+                    true
+                } else {
+                    VaultCrypto.atomicMove(syncStateFile, quarantine)
+                    true
                 }
-                null
+            }.getOrDefault(false)
+            if (!moved) {
+                runCatching { syncStateFile.delete() }
             }
+            null
+        }
+    }
+
+    /** Read-only pullable note catalog (strictly excludes trashed and privacy-locked notes; works while UI-locked). */
+    fun bgListPullableCatalog(): List<NoteSummary> = lock.withLock {
+        withBgSyncDek { key ->
+            val entries: Collection<NoteSummary> = if (dek != null && index.isNotEmpty()) {
+                index.values
+            } else if (indexFile.isFile) {
+                runCatching {
+                    VaultCrypto.decryptJson<IndexEnvelope>(indexFile.readBytes(), key, VaultCrypto.KIND_INDEX, "index").notes.values
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            entries
+                .filter { !it.trashed && !it.noteLocked && SAFE_ID_REGEX.matches(it.id) }
+                .sortedByDescending { it.updatedAt }
+        }
+    }
+
+    /** Read-only single note decrypt for remote peer-pull; hard-rejects trashed or privacy-locked notes. */
+    fun bgGetPullableNote(noteId: String): Pair<Note, String> = lock.withLock {
+        withBgSyncDek { key ->
+            val cleanId = noteId.trim()
+            if (cleanId.isEmpty() || !SAFE_ID_REGEX.matches(cleanId)) {
+                throw IllegalArgumentException("找不到该笔记")
+            }
+            val file = File(notesDir, "$cleanId.rn")
+            if (!file.isFile) throw IllegalArgumentException("找不到该笔记")
+            val note = VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, cleanId)
+            if (note.trashed || NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null) {
+                throw SecurityException("该笔记受隐私锁保护或不可获取")
+            }
+            val ocrText = (if (dek != null) index[cleanId]?.ocrText else null)
+                ?.ifBlank { null }
+                ?: note.syncMeta.ocrText
+            note to ocrText.take(4000)
+        }
+    }
+
+    fun bgGetAssetBytes(assetId: String): Pair<ByteArray, String> = lock.withLock {
+        withBgSyncDek { key ->
+            val aid = assetId.trim().lowercase()
+            decodeEncryptedAssetFile(assetsDir, aid, key)
         }
     }
 
@@ -1926,6 +2015,7 @@ class VaultManager internal constructor(
         incomingOcrText: String = "",
         incomingOcrAssetIds: List<String> = emptyList(),
         incomingSyncedAssetIds: List<String> = emptyList(),
+        recordPeer: Boolean = true,
     ): IncomingMergeResult = lock.withLock {
         withDek { key ->
             val cleanIncId = incomingNote.id.trim()
@@ -1948,6 +2038,7 @@ class VaultManager internal constructor(
                 incomingOcrText = incomingOcrText,
                 incomingOcrAssetIds = incomingOcrAssetIds,
                 incomingSyncedAssetIds = incomingSyncedAssetIds,
+                recordPeer = recordPeer,
                 createNoteInternalFn = { raw, ocr, persist -> createNoteInternal(raw, ocr, persist) },
                 getNoteFn = { nid -> getNote(nid) },
                 writeHistorySnapshotFn = { note, label -> writeHistorySnapshot(note, label = label, auto = true) },

@@ -89,17 +89,6 @@ data class PairOfferInfo(
     val expiresAt: Long,
 )
 
-sealed class SmartAcceptResult {
-    data class Paired(
-        val device: PairedDevice,
-        val pulledNotes: List<IncomingMergeResult> = emptyList(),
-    ) : SmartAcceptResult()
-
-    data class Received(
-        val merged: IncomingMergeResult,
-    ) : SmartAcceptResult()
-}
-
 class SyncEngine(
     private val vault: VaultManager,
     private val tempDir: File,
@@ -111,9 +100,13 @@ class SyncEngine(
     }
 
     internal val keyStore = VaultKeyStore(vault)
+    internal val peerPull = PeerPullCoordinator(vault, keyStore, tempDir, this)
     private val clientMutex = Mutex()
     private val pruneMutex = Mutex()
     private val engineClosed = AtomicBoolean(false)
+    @Volatile
+    var isBgResponderActive: Boolean = false
+        private set
     private var bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var activeClient: SyncClient? = null
@@ -492,6 +485,39 @@ class SyncEngine(
         return block(active)
     }
 
+    internal suspend fun <T> withClientForDeviceInternal(
+        deviceId: String,
+        block: suspend (SyncClient) -> T,
+    ): T = withClientForDevice(deviceId, block)
+
+    suspend fun hasBgSyncTargets(): Boolean = withContext(Dispatchers.IO) {
+        if (!vault.hasBgSyncAccess) return@withContext false
+        val uri = runCatching { resolveActiveRelayUri() }.getOrDefault("")
+        if (uri.isBlank()) return@withContext false
+        runCatching { keyStore.listDevices().isNotEmpty() }.getOrDefault(false)
+    }
+
+    suspend fun fetchPeerCatalog(deviceId: String): Result<PeerCatalogResult> =
+        peerPull.fetchPeerCatalog(deviceId)
+
+    suspend fun pullPeerNotes(deviceId: String, noteIds: List<String>): Result<PeerPullNotesResult> =
+        peerPull.pullPeerNotes(deviceId, noteIds)
+
+    internal suspend fun handlePeerTokenRevoked(deviceId: String) {
+        runCatching { revokeDevice(deviceId, notifyPeer = false) }
+    }
+
+    suspend fun pollInboxControlsOnly(): Int = withContext(Dispatchers.IO) {
+        if (!vault.hasBgSyncAccess) return@withContext 0
+        runCatching {
+            val client = getOrCreateClient()
+            runCatching { client.syncMailbox() }
+            val previews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
+            val remaining = peerPull.processInboxPreviews(client, previews)
+            remaining.size
+        }.getOrDefault(0)
+    }
+
     private suspend fun <T> withClientForDevice(
         deviceId: String,
         block: suspend (SyncClient) -> T,
@@ -605,6 +631,10 @@ class SyncEngine(
         if (cleanInput.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("请输入配对码或扫描二维码"))
         }
+        val lowerIn = cleanInput.lowercase()
+        if (lowerIn.startsWith("synctool://oneshot") || (lowerIn.startsWith("synctool://pair") && (lowerIn.contains("p=oneshot") || lowerIn.contains("p=direct")))) {
+            return@withContext Result.failure(IllegalStateException("这是笔记接收码，请到接收页接收"))
+        }
         try {
             val effLabel = deviceLabel.trim().take(64).ifBlank {
                 keyStore.getLocalLabel()?.ifBlank { null } ?: RelayConfig.DEFAULT_DEVICE_LABEL
@@ -637,159 +667,10 @@ class SyncEngine(
             Result.success(card.toPairedDevice())
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
+            if (e is IllegalStateException && !e.message.isNullOrBlank()) {
+                return@withContext Result.failure(e)
+            }
             Result.failure(Exception(RelayConfig.mapSyncError(e, "加入配对失败"), e))
-        } finally {
-            activeAcceptJob = null
-            pendingSasDeferred = null
-        }
-    }
-
-    /**
-     * Unified smart join/receive: automatically dispatches to device pairing (`purpose == "pair"`,
-     * followed by up to ~5s inbox pull for Windows Share-Dock auto-sent notes) or one-shot parcel
-     * receive (`purpose == "oneshot"` / `"direct"`), never burning a room due to purpose mismatch.
-     */
-    suspend fun acceptSmartInput(
-        rawInput: String,
-        deviceLabel: String = "",
-        onSasDisplay: ((sas: String) -> Unit)? = null,
-        onSasRequired: (suspend (sas: String) -> Boolean)? = null,
-        onIncomingManifest: ((IncomingNotePreview) -> Unit)? = null,
-        onStatusHint: (suspend (String) -> Unit)? = null,
-    ): Result<SmartAcceptResult> = withContext(Dispatchers.IO) {
-        val cleanInput = RelayConfig.extractPairInput(rawInput)
-        if (cleanInput.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("请粘贴链接、输入配对码或扫描二维码"))
-        }
-        if (keyStore.getRelaySettings().first == RelayMode.BUILTIN) {
-            return@withContext Result.failure(IllegalStateException("连接失败"))
-        }
-        try {
-            val effLabel = deviceLabel.trim().take(64).ifBlank {
-                keyStore.getLocalLabel()?.ifBlank { null } ?: RelayConfig.DEFAULT_DEVICE_LABEL
-            }
-            val sasCb: suspend (String) -> Boolean = { sas ->
-                if (onSasRequired != null) {
-                    onSasRequired(sas)
-                } else {
-                    true
-                }
-            }
-            var outcomeBox: SmartAcceptResult? = null
-            coroutineScope {
-                val job = launch {
-                    outcomeBox = withClientForPairInput(cleanInput) { client ->
-                        when (
-                            val out = client.acceptAnyRoom(
-                                pairInput = cleanInput,
-                                pairOptions = PairOptions(
-                                    label = effLabel,
-                                    onSASDisplay = onSasDisplay,
-                                    onSASConfirm = sasCb,
-                                ),
-                                receiveOptions = ReceiveOptions(
-                                    onSASDisplay = onSasDisplay,
-                                    onSASConfirm = sasCb,
-                                    appId = RelayConfig.SYNCTOOL_APP_ID,
-                                    autoAck = true,
-                                ),
-                                onManifestReady = { mf ->
-                                    runCatching { onIncomingManifest?.invoke(ParcelCodec.extractIncomingPreview(mf)) }
-                                },
-                            )
-                        ) {
-                            is RoomJoinOutcome.Received -> {
-                                try {
-                                    observeVerifiedSenderManifest(out.parcel.manifest)
-                                    val merged = ParcelCodec.importReceivedParcel(
-                                        vault = vault,
-                                        received = out.parcel,
-                                        deleteTempFiles = true,
-                                        rootTempDir = tempDir,
-                                    ) ?: throw IllegalStateException("不支持的包裹格式")
-                                    val sid = out.parcel.manifest.sender.deviceId.trim().lowercase()
-                                    if (sid.isNotEmpty() && keyStore.getDevice(sid) != null) {
-                                        keyStore.recordDeviceTransfer(sid, System.currentTimeMillis() / 1000L)
-                                        val syncedAssets = merged.note.syncMeta.peers.entries
-                                            .firstOrNull { it.key.equals(sid, ignoreCase = true) }
-                                            ?.value?.syncedAssetIds.orEmpty()
-                                        if (syncedAssets.isNotEmpty()) {
-                                            keyStore.recordPeerKnownAssets(sid, syncedAssets)
-                                        }
-                                    }
-                                    SmartAcceptResult.Received(merged)
-                                } finally {
-                                    ParcelCodec.cleanupReceivedParcel(out.parcel, tempDir)
-                                }
-                            }
-                            is RoomJoinOutcome.Paired -> {
-                                val nowSec = System.currentTimeMillis() / 1000L
-                                keyStore.recordDeviceTransfer(out.card.deviceId, nowSec)
-                                val pairedDev = out.card.toPairedDevice()
-                                onStatusHint?.invoke("已配对 ${pairedDev.label}，正在同步待收笔记…")
-                                val pulled = ArrayList<IncomingMergeResult>()
-                                for (attempt in 0 until 4) {
-                                    val items = runCatching {
-                                        client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
-                                    }.getOrDefault(emptyList())
-                                    for (preview in items) {
-                                        observeVerifiedSenderManifest(preview.manifest)
-                                        if (ParcelCodec.isProfileControlSchema(preview.manifest.schema)) {
-                                            ackControlPreviewBestEffort(client, preview.itemId, preview.manifest)
-                                            continue
-                                        }
-                                        val rec = runCatching {
-                                            client.fetchParcel(
-                                                itemId = preview.itemId,
-                                                appId = RelayConfig.SYNCTOOL_APP_ID,
-                                                autoAck = false,
-                                            )
-                                        }.getOrNull()
-                                        if (rec != null) {
-                                            try {
-                                                observeVerifiedSenderManifest(rec.manifest)
-                                                val imp = ParcelCodec.importReceivedParcel(
-                                                    vault = vault,
-                                                    received = rec,
-                                                    deleteTempFiles = true,
-                                                    rootTempDir = tempDir,
-                                                )
-                                                if (imp != null) {
-                                                    runCatching { client.ackItem(preview.itemId) }
-                                                    val sid = rec.manifest.sender.deviceId.trim().lowercase()
-                                                    if (sid.isNotEmpty()) {
-                                                        keyStore.recordDeviceTransfer(sid, System.currentTimeMillis() / 1000L)
-                                                        val syncedAssets = imp.note.syncMeta.peers.entries
-                                                            .firstOrNull { it.key.equals(sid, ignoreCase = true) }
-                                                            ?.value?.syncedAssetIds.orEmpty()
-                                                        if (syncedAssets.isNotEmpty()) {
-                                                            keyStore.recordPeerKnownAssets(sid, syncedAssets)
-                                                        }
-                                                    }
-                                                    pulled.add(imp)
-                                                }
-                                            } finally {
-                                                ParcelCodec.cleanupReceivedParcel(rec, tempDir)
-                                            }
-                                        }
-                                    }
-                                    if (pulled.isNotEmpty() || attempt == 3) break
-                                    delay(1_300L)
-                                }
-                                val latestCard = keyStore.getDevice(out.card.deviceId) ?: out.card
-                                SmartAcceptResult.Paired(latestCard.toPairedDevice(), pulled)
-                            }
-                        }
-                    }
-                }
-                activeAcceptJob = job
-                job.join()
-            }
-            val result = outcomeBox ?: throw IllegalStateException("已取消")
-            Result.success(result)
-        } catch (e: Exception) {
-            rethrowIfOuterCancelled(e)
-            Result.failure(Exception(RelayConfig.mapSyncError(e, "连接或接收失败"), e))
         } finally {
             activeAcceptJob = null
             pendingSasDeferred = null
@@ -884,17 +765,27 @@ class SyncEngine(
         keyStore.listDevices().map { it.toPairedDevice() }
     }
 
-    suspend fun revokeDevice(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun revokeDevice(deviceId: String, notifyPeer: Boolean = true): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val card = keyStore.getDevice(deviceId)
+            if (notifyPeer && card != null && !card.revoked) {
+                runCatching { peerPull.sendDeviceUnpairBestEffort(card.deviceId) }
+            }
             if (card != null) {
                 revokeDeviceBestEffort(card)
             } else {
                 val client = runCatching { getOrCreateClient() }.getOrNull()
-                client?.revokeDevice(deviceId)
+                runCatching { client?.revokeDevice(deviceId) }
                 keyStore.clearPeerKnownAssets(deviceId)
             }
-            runCatching { vault.clearPeerAutoPush(deviceId) }
+            if (vault.isUnlocked) {
+                runCatching { vault.clearPeerAutoPush(deviceId) }
+            }
+            if (!vault.isUnlocked && !hasBgSyncTargets()) {
+                isBgResponderActive = false
+                lock(keepBgWatch = false)
+                vault.clearBgSyncKey()
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
@@ -961,6 +852,10 @@ class SyncEngine(
             }
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
+            if (e is com.yellowdking.synctool.envelope.SyncError && e.code == com.yellowdking.synctool.envelope.ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
+                handlePeerTokenRevoked(deviceId)
+                return@withContext Result.failure(IllegalStateException("对方已解除配对，请重新配对"))
+            }
             Result.failure(Exception(RelayConfig.mapSyncError(e, "发送失败"), e))
         }
     }
@@ -1042,6 +937,10 @@ class SyncEngine(
             )
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
+            if (e is com.yellowdking.synctool.envelope.SyncError && e.code == com.yellowdking.synctool.envelope.ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
+                handlePeerTokenRevoked(deviceId)
+                return@withContext Result.failure(IllegalStateException("对方已解除配对，请重新配对"))
+            }
             Result.failure(Exception(RelayConfig.mapSyncError(e, "发送失败"), e))
         } finally {
             activeOfferJob = null
@@ -1059,6 +958,10 @@ class SyncEngine(
         val cleanInput = RelayConfig.extractPairInput(rawPairInput)
         if (cleanInput.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("请输入接收码或扫描二维码"))
+        }
+        val lowerIn = cleanInput.lowercase()
+        if (lowerIn.startsWith("synctool://pair") && lowerIn.contains("p=pair")) {
+            return@withContext Result.failure(IllegalStateException("这是设备配对码，请到设备页配对"))
         }
         try {
             var mergedBox: IncomingMergeResult? = null
@@ -1086,14 +989,16 @@ class SyncEngine(
                     }
                     try {
                         observeVerifiedSenderManifest(received.manifest)
+                        val sid = received.manifest.sender.deviceId.trim().lowercase()
+                        val isPaired = sid.isNotEmpty() && peerPull.isActivePairedDevice(sid)
                         val merged = ParcelCodec.importReceivedParcel(
                             vault = vault,
                             received = received,
                             deleteTempFiles = true,
                             rootTempDir = tempDir,
+                            senderIsPaired = isPaired,
                         ) ?: throw IllegalStateException("不支持的包裹格式")
-                        val sid = received.manifest.sender.deviceId.trim().lowercase()
-                        if (sid.isNotEmpty() && keyStore.getDevice(sid) != null) {
+                        if (isPaired) {
                             keyStore.recordDeviceTransfer(sid, System.currentTimeMillis() / 1000L)
                             val syncedAssets = merged.note.syncMeta.peers.entries
                                 .firstOrNull { it.key.equals(sid, ignoreCase = true) }
@@ -1114,6 +1019,9 @@ class SyncEngine(
             Result.success(merged)
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
+            if (e is IllegalStateException && !e.message.isNullOrBlank()) {
+                return@withContext Result.failure(e)
+            }
             Result.failure(Exception(RelayConfig.mapSyncError(e, "接收失败"), e))
         } finally {
             activeAcceptJob = null
@@ -1125,14 +1033,10 @@ class SyncEngine(
         try {
             val client = getOrCreateClient()
             runCatching { client.syncMailbox() }
-            val previews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
+            val rawPreviews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
+            val previews = peerPull.processInboxPreviews(client, rawPreviews)
             val items = ArrayList<InboxItem>()
             for (preview in previews) {
-                observeVerifiedSenderManifest(preview.manifest)
-                if (ParcelCodec.isProfileControlSchema(preview.manifest.schema)) {
-                    ackControlPreviewBestEffort(client, preview.itemId, preview.manifest)
-                    continue
-                }
                 val inline = preview.manifest.inlinePayload
                 val title = inline?.get("title")?.jsonPrimitive?.contentOrNull
                     ?.ifBlank { null } ?: "同步笔记"
@@ -1259,22 +1163,27 @@ class SyncEngine(
         pushed
     }
 
-    suspend fun lock() {
+    suspend fun lock(keepBgWatch: Boolean = false) {
         cancelPairingOffer()
-        bgScope.cancel()
-        bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         lastPruneDevicesAtMs = 0L
-        clientMutex.withLock {
-            activeClient?.close()
-            activeClient = null
-            activeRelayUri = ""
+        val keepAlive = keepBgWatch && hasBgSyncTargets()
+        isBgResponderActive = keepAlive
+        if (!keepAlive) {
+            bgScope.cancel()
+            bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            clientMutex.withLock {
+                activeClient?.close()
+                activeClient = null
+                activeRelayUri = ""
+            }
+            keyStore.clearMemory()
+            sweepTempDir()
         }
-        keyStore.clearMemory()
-        sweepTempDir()
     }
 
     override fun close() {
         if (!engineClosed.compareAndSet(false, true)) return
+        isBgResponderActive = false
         cancelPairingOffer()
         bgScope.cancel()
         lastPruneDevicesAtMs = 0L

@@ -970,6 +970,7 @@ internal fun mergeIncomingSyncNoteInternal(
     incomingOcrText: String,
     incomingOcrAssetIds: List<String>,
     incomingSyncedAssetIds: List<String> = emptyList(),
+    recordPeer: Boolean = true,
     createNoteInternalFn: (Note, String, Boolean) -> Note,
     getNoteFn: (String) -> Note,
     writeHistorySnapshotFn: (Note, String) -> Unit,
@@ -1021,9 +1022,9 @@ internal fun mergeIncomingSyncNoteInternal(
                 rev = incRev,
                 contentHash = savedHash,
                 baseHash = savedHash,
-                lastModifiedBy = peerKey,
+                lastModifiedBy = if (recordPeer) peerKey else "",
                 ocrAssetIds = incOcrAids,
-                peers = mapOf(peerKey to peerRec),
+                peers = if (recordPeer) mapOf(peerKey to peerRec) else emptyMap(),
                 ocrText = incOcrText,
             )
         )
@@ -1070,9 +1071,16 @@ internal fun mergeIncomingSyncNoteInternal(
         }
         VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(updated, key, VaultCrypto.KIND_NOTE, cleanId))
         if (incOcrText.isNotEmpty()) updateNoteOcrTextFn(cleanId, incOcrText)
-        val summary = recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
-        )
+        val summary = if (recordPeer) {
+            recordNoteSyncedFn(
+                cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
+            )
+        } else {
+            val s = makeNoteSummary(updated, prevOcrText = incOcrText.ifEmpty { index[cleanId]?.ocrText.orEmpty() })
+            index[cleanId] = s
+            persistIndexFn()
+            s
+        }
         return IncomingMergeResult(
             action = if (trashedChanged) "updated" else "unchanged",
             note = getNoteFn(cleanId),
@@ -1120,9 +1128,13 @@ internal fun mergeIncomingSyncNoteInternal(
         VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(mergedNote, key, VaultCrypto.KIND_NOTE, cleanId))
         index[cleanId] = makeNoteSummary(mergedNote, prevOcrText = mergedOcr)
         persistIndexFn()
-        val summary = recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, mergedRev, cleanSyncedAids,
-        )
+        val summary = if (recordPeer) {
+            recordNoteSyncedFn(
+                cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, mergedRev, cleanSyncedAids,
+            )
+        } else {
+            index.getValue(cleanId)
+        }
         return IncomingMergeResult(action = "updated", note = getNoteFn(cleanId), summary = summary)
     }
 
@@ -1178,9 +1190,13 @@ internal fun mergeIncomingSyncNoteInternal(
         VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(mainNote, key, VaultCrypto.KIND_NOTE, cleanId))
         index[cleanId] = makeNoteSummary(mainNote, prevOcrText = mergedMainOcr)
         persistIndexFn()
-        val mainSummary = recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, nextRev, cleanSyncedAids,
-        )
+        val mainSummary = if (recordPeer) {
+            recordNoteSyncedFn(
+                cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, nextRev, cleanSyncedAids,
+            )
+        } else {
+            index.getValue(cleanId)
+        }
         return IncomingMergeResult(
             action = "conflict",
             note = getNoteFn(cleanId),
@@ -1206,9 +1222,13 @@ internal fun mergeIncomingSyncNoteInternal(
         true,
     )
     val conflictSummary = index.getValue(copyNote.id)
-    val mainSummary = recordNoteSyncedFn(
-        cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
-    )
+    val mainSummary = if (recordPeer) {
+        recordNoteSyncedFn(
+            cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
+        )
+    } else {
+        index.getValue(cleanId)
+    }
     return IncomingMergeResult(
         action = "conflict",
         note = getNoteFn(cleanId),

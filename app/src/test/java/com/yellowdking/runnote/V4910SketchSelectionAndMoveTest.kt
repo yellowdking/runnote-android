@@ -139,10 +139,10 @@ class V4910SketchSelectionAndMoveTest {
     @Test
     fun version4910AndEditorSelectionContractsHold() {
         val root = resolveRepoRoot()
-        assertEquals("4.9.11", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.12", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 52"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.11""""))
+        assertTrue(gradleSrc.contains("versionCode = 53"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.12""""))
 
         val editorSrc = File(root, "app/src/main/java/com/yellowdking/runnote/ui/editors/SketchCanvasEditor.kt").readText(Charsets.UTF_8)
         assertTrue(editorSrc.contains("""activeTool == "select""""))
