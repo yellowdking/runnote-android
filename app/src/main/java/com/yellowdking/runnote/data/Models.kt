@@ -230,13 +230,6 @@ data class RestoreResult(
     val needsUnlock: Boolean,
 )
 
-@Serializable
-data class LocalSnapshotInfo(
-    val id: String,
-    val createdAt: String,
-    val sizeBytes: Long,
-)
-
 // ---- Typed content helpers for mobile editors ----
 
 @Serializable

@@ -616,71 +616,29 @@ class V410IncrementalSyncAndFtsTest {
     }
 
     @Test
-    fun rollingLocalSnapshotsPrunesToLatestFiveRestoresDeletesAndGuardsPathTraversal() {
-        val dir = File(tmpDir.root, "vault_v410_snapshots")
+    fun manualBackupAndRestorePreservesNotesWithoutAutoLocalSnapshots() {
+        val dir = File(tmpDir.root, "vault_v410_manual_backup")
         val vm = newVault(dir)
         vm.initVault("local", "")
         vm.listNotes(trashed = false).forEach { vm.deleteNote(it.id, permanent = true) }
 
-        val createdSnaps = ArrayList<LocalSnapshotInfo>()
-        var milestoneNoteId = ""
-        for (i in 1..7) {
-            val n = vm.createNote(type = "text", title = "快照阶段笔记 #$i")
-            if (i == 4) milestoneNoteId = n.id
-            createdSnaps.add(vm.createLocalSnapshot())
-        }
+        val n = vm.createNote(type = "text", title = "手动备份笔记")
+        val bakFile = File(tmpDir.root, "manual_v410.rnbak")
+        vm.exportBackup(bakFile)
+        assertTrue(bakFile.isFile && bakFile.length() > 0L)
 
-        // Retains latest 5 snapshots (3..7), newest first (7 down to 3)
-        val listed = vm.listLocalSnapshots()
-        assertEquals(5, listed.size)
-        assertEquals(
-            createdSnaps.takeLast(5).reversed().map { it.id },
-            listed.map { it.id },
-        )
-        assertTrue(listed.all { it.sizeBytes > 0L && it.id.startsWith("snap_") && it.id.endsWith(".rnbak") })
+        vm.deleteNote(n.id, permanent = true)
+        assertTrue(vm.listNotes(trashed = false).isEmpty())
 
-        // Delete milestoneNoteId in live vault, then restore snapshot #4 -> #1..#4 exist, #5..#7 absent
-        vm.deleteNote(milestoneNoteId, permanent = true)
-        val snap4 = createdSnaps[3]
-        val restoreRes = vm.restoreLocalSnapshot(snap4.id)
+        val restoreRes = vm.restoreBackup(bakFile)
         assertFalse(restoreRes.needsUnlock)
-        assertEquals("快照阶段笔记 #4", vm.getNote(milestoneNoteId).title)
-        assertEquals(4, vm.listNotes(trashed = false).size)
+        assertEquals("手动备份笔记", vm.getNote(n.id).title)
 
-        // Delete a snapshot
-        val targetDeleteId = createdSnaps.last().id
-        assertTrue(vm.deleteLocalSnapshot(targetDeleteId))
-        assertFalse(vm.deleteLocalSnapshot(targetDeleteId))
-        assertFalse(vm.listLocalSnapshots().any { it.id == targetDeleteId })
-
-        // Path traversal & non-snapshot filename rejection
-        val maliciousIds = listOf(
-            "../vault.json",
-            "..\\vault.json",
-            "snap_20261206_120000_abcd/../../vault.json",
-            "pre_restore_20261206_120000.rnbak",
-            "vault.json",
-            "",
-        )
-        for (badId in maliciousIds) {
-            try {
-                vm.restoreLocalSnapshot(badId)
-                fail("Expected IllegalArgumentException for restoreLocalSnapshot('$badId')")
-            } catch (_: IllegalArgumentException) {
-            }
-            try {
-                vm.deleteLocalSnapshot(badId)
-                fail("Expected IllegalArgumentException for deleteLocalSnapshot('$badId')")
-            } catch (_: IllegalArgumentException) {
-            }
-        }
-
-        // Auto-snapshot on unlock when >= 24h since last snap_*.rnbak
-        vm.listLocalSnapshots().forEach { vm.deleteLocalSnapshot(it.id) }
-        assertEquals(0, vm.listLocalSnapshots().size)
+        // Unlocking does NOT create any rolling snap_*.rnbak files
         val vmReopen = newVault(dir)
         vmReopen.unlock("")
-        assertEquals("Auto-snapshot must be created on unlock when none exists", 1, vmReopen.listLocalSnapshots().size)
+        val snapFiles = File(dir, "backups").listFiles { f -> f.isFile && f.name.startsWith("snap_") }.orEmpty()
+        assertEquals(0, snapFiles.size)
 
         vm.forceClearMemory()
         vmReopen.forceClearMemory()

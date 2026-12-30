@@ -60,7 +60,6 @@ import androidx.compose.ui.unit.dp
 import com.yellowdking.runnote.BuildConfig
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.data.AppConfig
-import com.yellowdking.runnote.data.LocalSnapshotInfo
 import com.yellowdking.runnote.data.RestoreResult
 import com.yellowdking.runnote.data.VaultAuthException
 import com.yellowdking.runnote.data.VaultManager
@@ -126,16 +125,11 @@ fun SettingsScreen(
     var relayBusy by remember { mutableStateOf(false) }
 
     var backupBusy by remember { mutableStateOf(false) }
-    var localSnapshots by remember { mutableStateOf<List<LocalSnapshotInfo>>(emptyList()) }
-    var pendingRestoreSnapshot by remember { mutableStateOf<LocalSnapshotInfo?>(null) }
     val isAnyBackupOrPasswordBusy = backupBusy || restoreBusy || passwordBusy
 
     BackHandler(enabled = isAnyBackupOrPasswordBusy) {}
 
     LaunchedEffect(Unit) {
-        localSnapshots = withContext(Dispatchers.IO) {
-            runCatching { vault.listLocalSnapshots() }.getOrDefault(emptyList())
-        }
         val st = syncEngine.getRelayStatus()
         relayStatus = st
         relayMode = st.mode
@@ -500,51 +494,6 @@ fun SettingsScreen(
                 )
             }
 
-            // Local Snapshots
-            SettingsLocalSnapshotsSection(
-                snapshots = localSnapshots,
-                busy = isAnyBackupOrPasswordBusy,
-                onCreateSnapshot = {
-                    opScope.launch {
-                        backupBusy = true
-                        val res = withContext(Dispatchers.IO) {
-                            runCatching {
-                                vault.createLocalSnapshot()
-                                vault.listLocalSnapshots()
-                            }
-                        }
-                        backupBusy = false
-                        res.onSuccess { updatedList ->
-                            localSnapshots = updatedList
-                            showToast("已创建快照")
-                        }.onFailure { err ->
-                            showToast(err.message ?: "创建失败")
-                        }
-                    }
-                },
-                onRestoreSnapshot = { snap ->
-                    pendingRestoreSnapshot = snap
-                },
-                onDeleteSnapshot = { snap ->
-                    opScope.launch {
-                        backupBusy = true
-                        val res = withContext(Dispatchers.IO) {
-                            runCatching {
-                                vault.deleteLocalSnapshot(snap.id)
-                                vault.listLocalSnapshots()
-                            }
-                        }
-                        backupBusy = false
-                        res.onSuccess { updatedList ->
-                            localSnapshots = updatedList
-                            showToast("已删除")
-                        }.onFailure { err ->
-                            showToast(err.message ?: "删除失败")
-                        }
-                    }
-                },
-            )
-
             // Backup, Cache & Diagnostics
             SettingsBackupAndDiagSection(
                 busy = isAnyBackupOrPasswordBusy,
@@ -617,45 +566,6 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRemovePasswordConfirm = false }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
-    }
-
-    pendingRestoreSnapshot?.let { snap ->
-        AlertDialog(
-            onDismissRequest = { pendingRestoreSnapshot = null },
-            containerColor = colors.bgSurface,
-            title = {
-                SyncDialogWindowSecureFlag()
-                Text("恢复快照", color = colors.textPrimary)
-            },
-            text = { Text("确定恢复至所选时间点？", color = colors.textSecondary) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingRestoreSnapshot = null
-                        opScope.launch {
-                            backupBusy = true
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.restoreLocalSnapshot(snap.id) }
-                            }
-                            backupBusy = false
-                            res.onSuccess { restored ->
-                                onBackupRestored(restored)
-                            }.onFailure { err ->
-                                DiagLogger.recordError("VAULT-SNAP-RESTORE", "恢复本地快照失败", err)
-                                showToast(err.message ?: "恢复失败")
-                            }
-                        }
-                    },
-                ) {
-                    Text("恢复", color = colors.accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRestoreSnapshot = null }) {
                     Text("取消", color = colors.textSecondary)
                 }
             },

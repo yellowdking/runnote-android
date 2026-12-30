@@ -396,15 +396,6 @@ class VaultManager internal constructor(
         }
     }
 
-    private fun maybeAutoCreateLocalSnapshotLocked() {
-        if (index.isEmpty()) return
-        val latest = listLocalSnapshotFilesNewestFirst(backupsDir).firstOrNull()
-        val nowMs = System.currentTimeMillis()
-        if (latest == null || (nowMs - latest.lastModified()) >= AUTO_LOCAL_SNAPSHOT_INTERVAL_MS) {
-            runCatching { createLocalSnapshot() }
-        }
-    }
-
     private fun noteFile(noteId: String): File {
         require(SAFE_ID_REGEX.matches(noteId)) { "无效的笔记 ID" }
         return File(notesDir, "$noteId.rn")
@@ -621,7 +612,6 @@ class VaultManager internal constructor(
         }
         runCatching { purgeExpiredTrash(retentionDays = 30) }
         rebuildFtsIndexLocked(unwrapped)
-        maybeAutoCreateLocalSnapshotLocked()
         status()
     }
 
@@ -2261,54 +2251,6 @@ class VaultManager internal constructor(
             }
             removed
         }
-    }
-
-    // ---- Rolling Local Vault Snapshots ----
-
-    fun listLocalSnapshots(): List<LocalSnapshotInfo> = lock.withLock {
-        if (!exists) return@withLock emptyList()
-        ensureDirs()
-        listLocalSnapshotInfos(backupsDir)
-    }
-
-    fun createLocalSnapshot(): LocalSnapshotInfo = lock.withLock {
-        if (!exists) throw IllegalStateException("尚未初始化保险库")
-        ensureDirs()
-        val prevMaxMtime = listLocalSnapshotFilesNewestFirst(backupsDir)
-            .firstOrNull()?.lastModified() ?: 0L
-        val nowInstant = Instant.now()
-        val ts = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")
-            .withZone(ZoneOffset.UTC)
-            .format(nowInstant)
-        var snapFile: File
-        do {
-            val rand4 = ByteArray(2).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
-            snapFile = File(backupsDir, "snap_${ts}_${rand4}.rnbak")
-        } while (snapFile.exists())
-
-        exportBackup(snapFile)
-        val monotonicMs = maxOf(System.currentTimeMillis(), prevMaxMtime + 1L)
-        runCatching { snapFile.setLastModified(monotonicMs) }
-        pruneLocalSnapshots(backupsDir, keep = MAX_LOCAL_SNAPSHOTS)
-
-        LocalSnapshotInfo(
-            id = snapFile.name,
-            createdAt = DateTimeFormatter.ISO_INSTANT
-                .withZone(ZoneOffset.UTC)
-                .format(Instant.ofEpochMilli(snapFile.lastModified())),
-            sizeBytes = snapFile.length(),
-        )
-    }
-
-    fun restoreLocalSnapshot(snapshotId: String): RestoreResult = lock.withLock {
-        val snapFile = resolveSafeSnapshotFile(backupsDir, snapshotId)
-        if (!snapFile.isFile) throw NoSuchElementException("找不到该本地快照")
-        restoreBackup(snapFile)
-    }
-
-    fun deleteLocalSnapshot(snapshotId: String): Boolean = lock.withLock {
-        val snapFile = resolveSafeSnapshotFile(backupsDir, snapshotId)
-        snapFile.isFile && snapFile.delete()
     }
 
     // ---- Encrypted .rnbak Backup & Restore ----

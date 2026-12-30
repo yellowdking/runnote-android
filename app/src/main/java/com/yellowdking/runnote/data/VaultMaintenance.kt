@@ -437,55 +437,6 @@ internal fun sweepStaleVaultTempFiles(dataDir: File) {
     }
 }
 
-internal val LOCAL_SNAPSHOT_NAME_REGEX = Regex("^snap_(\\d{8})_(\\d{6})_([a-fA-F0-9]{4})\\.rnbak$")
-internal const val MAX_LOCAL_SNAPSHOTS: Int = 5
-internal const val AUTO_LOCAL_SNAPSHOT_INTERVAL_MS: Long = 24L * 3_600_000L
-
-internal fun resolveSafeSnapshotFile(backupsDir: File, snapshotId: String): File {
-    val clean = snapshotId.trim()
-    require(
-        clean.isNotEmpty() &&
-            '/' !in clean &&
-            '\\' !in clean &&
-            ':' !in clean &&
-            ".." !in clean &&
-            LOCAL_SNAPSHOT_NAME_REGEX.matches(clean)
-    ) {
-        "无效的快照标识"
-    }
-    backupsDir.mkdirs()
-    val canParent = backupsDir.canonicalFile
-    val target = File(backupsDir, clean)
-    require(target.canonicalFile.parentFile == canParent) { "无效的快照标识" }
-    return target
-}
-
-internal fun listLocalSnapshotFilesNewestFirst(backupsDir: File): List<File> {
-    if (!backupsDir.isDirectory) return emptyList()
-    return backupsDir.listFiles { f ->
-        f.isFile && LOCAL_SNAPSHOT_NAME_REGEX.matches(f.name)
-    }?.sortedWith(
-        compareByDescending<File> { it.lastModified() }
-            .thenByDescending { it.name }
-    ).orEmpty()
-}
-
-internal fun listLocalSnapshotInfos(backupsDir: File): List<LocalSnapshotInfo> =
-    listLocalSnapshotFilesNewestFirst(backupsDir).map { f ->
-        LocalSnapshotInfo(
-            id = f.name,
-            createdAt = DateTimeFormatter.ISO_INSTANT
-                .withZone(ZoneOffset.UTC)
-                .format(Instant.ofEpochMilli(f.lastModified())),
-            sizeBytes = f.length(),
-        )
-    }
-
-internal fun pruneLocalSnapshots(backupsDir: File, keep: Int = MAX_LOCAL_SNAPSHOTS) {
-    val sorted = listLocalSnapshotFilesNewestFirst(backupsDir)
-    sorted.drop(keep.coerceAtLeast(0)).forEach { runCatching { it.delete() } }
-}
-
 internal fun scrubLocalKeyBackupArchives(backupsDir: File) {
     if (!backupsDir.isDirectory) return
     backupsDir.listFiles { f -> f.isFile && f.name.endsWith(".rnbak") }?.forEach { rnbak ->
