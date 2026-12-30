@@ -53,7 +53,7 @@ import kotlinx.coroutines.launch
 fun PeerPullDialog(
     device: PairedDevice,
     syncEngine: SyncEngine,
-    onPulled: (Int) -> Unit,
+    onPulled: (Int, Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
@@ -274,7 +274,7 @@ fun PeerPullDialog(
                             val res = syncEngine.pullPeerNotes(device.deviceId, selectedIds.toList())
                             pulling = false
                             res.onSuccess { out ->
-                                onPulled(out.imported.size)
+                                onPulled(out.imported.size, out.skippedCount)
                                 loadCatalog()
                             }.onFailure { err ->
                                 errorMsg = err.message ?: "获取失败"

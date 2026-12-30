@@ -31,6 +31,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -95,15 +98,17 @@ class SyncEngine(
 ) : Closeable {
     companion object {
         const val PEER_INACTIVE_RETENTION_SEC: Long = 7L * 86_400L
-        private const val MIN_VALID_WALL_CLOCK_SEC: Long = 1_700_000_000L
-        private const val PRUNE_DEVICES_THROTTLE_MS: Long = 3_600_000L
+        internal const val MIN_VALID_WALL_CLOCK_SEC: Long = 1_700_000_000L
+        internal const val PRUNE_DEVICES_THROTTLE_MS: Long = 3_600_000L
     }
 
     internal val keyStore = VaultKeyStore(vault)
     internal val peerPull = PeerPullCoordinator(vault, keyStore, tempDir, this)
+    private val deviceManager = SyncDeviceManager(vault, keyStore, this)
     private val clientMutex = Mutex()
-    private val pruneMutex = Mutex()
     private val engineClosed = AtomicBoolean(false)
+    private val _relayEpoch = MutableStateFlow(0)
+    val relayEpoch: StateFlow<Int> = _relayEpoch.asStateFlow()
     @Volatile
     var isBgResponderActive: Boolean = false
         private set
@@ -112,9 +117,6 @@ class SyncEngine(
     private var activeClient: SyncClient? = null
     @Volatile
     private var activeRelayUri: String = ""
-
-    @Volatile
-    private var lastPruneDevicesAtMs: Long = 0L
 
     @Volatile
     private var pendingSasDeferred: CompletableDeferred<Boolean>? = null
@@ -149,11 +151,20 @@ class SyncEngine(
         }
     }
 
+    internal suspend fun rethrowIfOuterCancelledInternal(e: Exception) = rethrowIfOuterCancelled(e)
+
     private suspend fun rethrowIfOuterCancelled(e: Exception) {
         if (e is CancellationException && !currentCoroutineContext().isActive) {
             throw e
         }
     }
+
+    internal fun bumpRelayEpoch() {
+        _relayEpoch.value = _relayEpoch.value + 1
+    }
+
+    internal suspend fun getOrCreateClientInternal(forceRecreate: Boolean = false): SyncClient =
+        getOrCreateClient(forceRecreate)
 
     private suspend fun ackControlPreviewBestEffort(client: SyncClient, itemId: String, manifest: Manifest) {
         runCatching {
@@ -247,6 +258,7 @@ class SyncEngine(
             activeClient = null
             activeRelayUri = ""
         }
+        bumpRelayEpoch()
         RelayPingResult(
             ok = true,
             latencyMs = 0L,
@@ -272,6 +284,7 @@ class SyncEngine(
             val client = getOrCreateClient(forceRecreate = true)
             val ping = client.ping()
             runCatching { client.syncMailbox() }
+            bumpRelayEpoch()
             if (cleanLabel.isNotEmpty() && cleanLabel != prevLabel) {
                 bgScope.launch { broadcastDeviceRenameBestEffort(cleanLabel) }
             }
@@ -307,6 +320,7 @@ class SyncEngine(
             val client = getOrCreateClient(forceRecreate = true)
             val ping = client.ping()
             runCatching { client.syncMailbox() }
+            bumpRelayEpoch()
             if (cleanLabel.isNotEmpty() && cleanLabel != prevLabel) {
                 bgScope.launch { broadcastDeviceRenameBestEffort(cleanLabel) }
             }
@@ -345,63 +359,11 @@ class SyncEngine(
         true
     }
 
-    internal suspend fun broadcastDeviceRenameBestEffort(newLabel: String) {
-        if (!vault.isUnlocked) return
-        val client = runCatching { getOrCreateClient() }.getOrNull() ?: return
-        val identity = runCatching { client.getIdentity() }.getOrNull() ?: return
-        val nowSec = System.currentTimeMillis() / 1000L
-        val parcel = ParcelCodec.encodeProfileRenameParcel(
-            deviceId = identity.deviceId,
-            label = newLabel,
-            platform = "android",
-            updatedAtSec = nowSec,
-        )
-        val peers = runCatching { keyStore.listDevices() }.getOrDefault(emptyList())
-        for (peer in peers) {
-            if (!vault.isUnlocked) break
-            if (peer.revoked || peer.mailboxId.isBlank() || peer.outboundDepositToken.isBlank()) continue
-            runCatching {
-                withClientForDevice(peer.deviceId) { targetClient ->
-                    targetClient.sendToDevice(
-                        targetDeviceId = peer.deviceId,
-                        parcel = parcel,
-                        options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
-                    )
-                }
-            }
-        }
-    }
+    internal suspend fun broadcastDeviceRenameBestEffort(newLabel: String) =
+        deviceManager.broadcastDeviceRenameBestEffort(newLabel)
 
-    internal suspend fun observeVerifiedSenderManifest(manifest: Manifest) {
-        val senderId = manifest.sender.deviceId.trim().lowercase()
-        if (senderId.isEmpty()) return
-        val inline = manifest.inlinePayload
-        val isControl = ParcelCodec.isProfileControlSchema(manifest.schema)
-        if (isControl) {
-            val claimedId = inline?.get("deviceId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-            if (claimedId.isNotEmpty() && claimedId != senderId) return
-        }
-        val labelCandidate = if (isControl) {
-            inline?.get("label")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                ?: manifest.sender.label.trim()
-        } else {
-            manifest.sender.label.trim()
-        }
-        if (labelCandidate.isEmpty()) return
-        val platformCandidate = inline?.get("platform")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: manifest.sender.platform?.trim().orEmpty()
-        val msgTs = inline?.get("updatedAt")?.jsonPrimitive?.longOrNull ?: manifest.createdAt
-
-        val changed = keyStore.updatePairedDeviceLabelIfNewer(
-            deviceId = senderId,
-            newLabel = labelCandidate,
-            newPlatform = platformCandidate,
-            msgTsSec = msgTs,
-        )
-        if (changed && vault.isUnlocked) {
-            runCatching { vault.updatePeerDeviceLabel(senderId, labelCandidate, platformCandidate) }
-        }
-    }
+    internal suspend fun observeVerifiedSenderManifest(manifest: Manifest) =
+        deviceManager.observeVerifiedSenderManifest(manifest)
 
     suspend fun ping(): RelayPingResult = withContext(Dispatchers.IO) {
         try {
@@ -607,6 +569,7 @@ class SyncEngine(
             }
             val card = cardResult ?: throw IllegalStateException("已取消")
             keyStore.recordDeviceTransfer(card.deviceId, System.currentTimeMillis() / 1000L)
+            bumpRelayEpoch()
             Result.success(card.toPairedDevice())
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
@@ -664,6 +627,7 @@ class SyncEngine(
             }
             val card = cardResult ?: throw IllegalStateException("已取消")
             keyStore.recordDeviceTransfer(card.deviceId, System.currentTimeMillis() / 1000L)
+            bumpRelayEpoch()
             Result.success(card.toPairedDevice())
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
@@ -681,117 +645,12 @@ class SyncEngine(
         force: Boolean = false,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
         protectedSenderIds: Set<String>? = null,
-    ): Int = withContext(Dispatchers.IO) {
-        if (!vault.isUnlocked) return@withContext 0
-        if (nowEpochSec < MIN_VALID_WALL_CLOCK_SEC) return@withContext 0
-        if (activeOfferJob?.isActive == true || activeAcceptJob?.isActive == true) return@withContext 0
+    ): Int = deviceManager.pruneInactiveDevices(force, nowEpochSec, protectedSenderIds)
 
-        pruneMutex.withLock {
-            val nowMono = System.currentTimeMillis()
-            if (!force && lastPruneDevicesAtMs > 0L && (nowMono - lastPruneDevicesAtMs) < PRUNE_DEVICES_THROTTLE_MS) {
-                return@withLock 0
-            }
-            lastPruneDevicesAtMs = nowMono
+    suspend fun listDevices(): List<PairedDevice> = deviceManager.listDevices()
 
-            val (initialized, transferMap) = keyStore.getDeviceLastTransferMap()
-            val devices = keyStore.listDevices()
-            if (!initialized) {
-                val initMap = HashMap<String, Long>()
-                for (dev in devices) {
-                    val noteTs = runCatching { vault.maxPeerLastSyncedEpochSec(dev.deviceId) }.getOrDefault(0L)
-                    initMap[dev.deviceId] = maxOf(dev.pairedAt, noteTs, nowEpochSec)
-                }
-                keyStore.markDeviceTransferInitialized(initMap)
-                return@withLock 0
-            }
-            if (devices.isEmpty()) return@withLock 0
-
-            val expiredCandidates = ArrayList<DeviceCard>()
-            for (dev in devices) {
-                val maxNoteTs = runCatching { vault.maxPeerLastSyncedEpochSec(dev.deviceId) }.getOrDefault(0L)
-                val anchorTs = maxOf(transferMap[dev.deviceId.lowercase()] ?: 0L, dev.pairedAt, maxNoteTs)
-                if (anchorTs <= 0L) {
-                    keyStore.recordDeviceTransfer(dev.deviceId, nowEpochSec)
-                    continue
-                }
-                if (nowEpochSec <= anchorTs) continue
-                if ((nowEpochSec - anchorTs) >= PEER_INACTIVE_RETENTION_SEC) {
-                    expiredCandidates.add(dev)
-                }
-            }
-            if (expiredCandidates.isEmpty()) return@withLock 0
-
-            val activeSenders: Set<String> = protectedSenderIds ?: runCatching {
-                val client = getOrCreateClient()
-                client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
-                    .filterNot { ParcelCodec.isProfileControlSchema(it.manifest.schema) }
-                    .map { it.manifest.sender.deviceId.trim().lowercase() }
-                    .filter { it.isNotEmpty() }
-                    .toSet()
-            }.getOrDefault(emptySet())
-
-            var pruned = 0
-            for (dev in expiredCandidates) {
-                if (dev.deviceId.lowercase() in activeSenders) continue
-                revokeDeviceBestEffort(dev)
-                runCatching { vault.clearPeerAutoPush(dev.deviceId) }
-                pruned++
-            }
-            pruned
-        }
-    }
-
-    private suspend fun revokeDeviceBestEffort(card: DeviceCard) {
-        val revokedViaClient = runCatching {
-            withClientForDevice(card.deviceId) { client ->
-                client.revokeDevice(card.deviceId)
-            }
-            true
-        }.getOrDefault(false)
-        if (!revokedViaClient) {
-            val hasToken = card.inboundTokenId.isNotBlank()
-            if (hasToken) {
-                keyStore.putDevice(card.copy(revoked = true, pendingTokenDelete = true))
-                keyStore.addPendingTokenDelete(card.inboundTokenId)
-            } else {
-                keyStore.deleteDevice(card.deviceId)
-            }
-        }
-        keyStore.clearPeerKnownAssets(card.deviceId)
-    }
-
-    suspend fun listDevices(): List<PairedDevice> = withContext(Dispatchers.IO) {
-        runCatching { pruneInactiveDevices() }
-        keyStore.listDevices().map { it.toPairedDevice() }
-    }
-
-    suspend fun revokeDevice(deviceId: String, notifyPeer: Boolean = true): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            val card = keyStore.getDevice(deviceId)
-            if (notifyPeer && card != null && !card.revoked) {
-                runCatching { peerPull.sendDeviceUnpairBestEffort(card.deviceId) }
-            }
-            if (card != null) {
-                revokeDeviceBestEffort(card)
-            } else {
-                val client = runCatching { getOrCreateClient() }.getOrNull()
-                runCatching { client?.revokeDevice(deviceId) }
-                keyStore.clearPeerKnownAssets(deviceId)
-            }
-            if (vault.isUnlocked) {
-                runCatching { vault.clearPeerAutoPush(deviceId) }
-            }
-            if (!vault.isUnlocked && !hasBgSyncTargets()) {
-                isBgResponderActive = false
-                lock(keepBgWatch = false)
-                vault.clearBgSyncKey()
-            }
-            Result.success(Unit)
-        } catch (e: Exception) {
-            rethrowIfOuterCancelled(e)
-            Result.failure(Exception(RelayConfig.mapSyncError(e, "移除设备失败"), e))
-        }
-    }
+    suspend fun revokeDevice(deviceId: String, notifyPeer: Boolean = true): Result<Unit> =
+        deviceManager.revokeDevice(deviceId, notifyPeer)
 
     suspend fun sendNote(deviceId: String, noteId: String): Result<SendNoteResult> = withContext(Dispatchers.IO) {
         try {
@@ -1078,7 +937,7 @@ class SyncEngine(
             )
             try {
                 observeVerifiedSenderManifest(received.manifest)
-                if (ParcelCodec.isProfileControlSchema(received.manifest.schema)) {
+                if (ParcelCodec.isProfileControlSchema(received.manifest.schema) || ParcelCodec.isPullControlSchema(received.manifest.schema)) {
                     runCatching { client.ackItem(itemId) }
                     return@withContext Result.failure(IllegalStateException("控制帧已同步"))
                 }
@@ -1161,7 +1020,7 @@ class SyncEngine(
 
     suspend fun lock(keepBgWatch: Boolean = false) {
         cancelPairingOffer()
-        lastPruneDevicesAtMs = 0L
+        deviceManager.resetPruneThrottle()
         val keepAlive = keepBgWatch && hasBgSyncTargets()
         isBgResponderActive = keepAlive
         if (!keepAlive) {
@@ -1182,7 +1041,7 @@ class SyncEngine(
         isBgResponderActive = false
         cancelPairingOffer()
         bgScope.cancel()
-        lastPruneDevicesAtMs = 0L
+        deviceManager.resetPruneThrottle()
         val clientToClose = activeClient
         activeClient = null
         activeRelayUri = ""

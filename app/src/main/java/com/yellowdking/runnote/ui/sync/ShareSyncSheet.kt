@@ -987,9 +987,13 @@ fun ShareSyncSheet(
         PeerPullDialog(
             device = dev,
             syncEngine = syncEngine,
-            onPulled = { count ->
-                postStatus(if (count > 1) "已获取 $count 篇" else "已获取")
-                onNotesChanged()
+            onPulled = { count, skipped ->
+                when {
+                    count > 1 -> postStatus("已获取 $count 篇")
+                    count == 1 -> postStatus("已获取")
+                    skipped > 0 -> postStatus("所选笔记不可获取")
+                }
+                if (count > 0) onNotesChanged()
                 scope.launch { refreshAll(preservePing = true) }
             },
             onDismiss = {

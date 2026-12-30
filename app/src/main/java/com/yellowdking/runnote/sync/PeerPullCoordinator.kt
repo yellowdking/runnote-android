@@ -94,7 +94,8 @@ internal class PeerPullCoordinator(
 
     private val processingPullIds = ConcurrentHashMap.newKeySet<String>()
     private val catalogWaiters = ConcurrentHashMap<String, CompletableDeferred<RemoteCatalogDoc>>()
-    private val activeNotePulls = ConcurrentHashMap.newKeySet<String>()
+    private val catalogTargets = ConcurrentHashMap<String, String>()
+    private val activeNotePulls = ConcurrentHashMap<String, String>()
     private val pullDoneMeta = ConcurrentHashMap<String, PullDoneInfo>()
     private val pullImported = ConcurrentHashMap<String, MutableList<IncomingMergeResult>>()
 
@@ -175,14 +176,16 @@ internal class PeerPullCoordinator(
                             "note_req" -> handleNoteReq(senderId, inline)
                             "catalog_resp" -> {
                                 val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                val doc = decodeCatalogBlob(rec)
+                                val expectedDev = catalogTargets[reqId]
+                                val doc = if (expectedDev == null || expectedDev == senderId) decodeCatalogBlob(rec) else null
                                 if (reqId.isNotEmpty() && doc != null) {
                                     catalogWaiters[reqId]?.complete(doc)
                                 }
                             }
                             "pull_done" -> {
                                 val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                if (reqId.isNotEmpty()) {
+                                val expectedDev = activeNotePulls[reqId]
+                                if (reqId.isNotEmpty() && (expectedDev == null || expectedDev == senderId)) {
                                     pullDoneMeta[reqId] = PullDoneInfo(
                                         senderId = senderId,
                                         sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: 0,
@@ -202,7 +205,8 @@ internal class PeerPullCoordinator(
 
             // 3. Incoming notes requested by an active `pullReqId`
             val pullReqId = inline?.get("pullReqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            if (pullReqId.isNotEmpty() && vault.isUnlocked && pullReqId in activeNotePulls) {
+            val expectedPullDev = if (pullReqId.isNotEmpty()) activeNotePulls[pullReqId] else null
+            if (pullReqId.isNotEmpty() && vault.isUnlocked && expectedPullDev != null && (senderId.isEmpty() || expectedPullDev == senderId)) {
                 if (!processingPullIds.add(preview.itemId)) continue
                 try {
                     val rec = runCatching {
@@ -279,6 +283,7 @@ internal class PeerPullCoordinator(
                 type = s.type.ifBlank { "text" },
                 updatedAt = s.updatedAt,
                 rev = s.rev,
+                contentHash = s.contentHash,
                 tags = s.tags.take(16),
             )
         }
@@ -435,6 +440,7 @@ internal class PeerPullCoordinator(
         val reqId = UUID.randomUUID().toString().replace("-", "").take(24)
         val deferred = CompletableDeferred<RemoteCatalogDoc>()
         catalogWaiters[reqId] = deferred
+        catalogTargets[reqId] = cleanId
         try {
             val sendRes = runCatching {
                 engine.withClientForDeviceInternal(cleanId) { client ->
@@ -486,8 +492,11 @@ internal class PeerPullCoordinator(
                 val local = localById[n.id]
                 val state = when {
                     local == null -> RemoteNoteSyncState.NEW
-                    (n.updatedAt.isNotEmpty() && local.updatedAt == n.updatedAt && local.rev == n.rev) ||
-                        (n.contentHash.isNotEmpty() && local.syncedPeers.any { it.lastSyncedHash == n.contentHash }) ->
+                    (n.contentHash.isNotEmpty() && (
+                        local.contentHash == n.contentHash ||
+                            local.syncedPeers.any { it.lastSyncedHash == n.contentHash || it.peerLastHash == n.contentHash }
+                        )) ||
+                        (n.updatedAt.isNotEmpty() && local.updatedAt == n.updatedAt && local.rev == n.rev) ->
                         RemoteNoteSyncState.SYNCED
                     else -> RemoteNoteSyncState.UPDATED
                 }
@@ -510,6 +519,7 @@ internal class PeerPullCoordinator(
             )
         } finally {
             catalogWaiters.remove(reqId)
+            catalogTargets.remove(reqId)
         }
     }
 
@@ -528,7 +538,7 @@ internal class PeerPullCoordinator(
         }
 
         val reqId = UUID.randomUUID().toString().replace("-", "").take(24)
-        activeNotePulls.add(reqId)
+        activeNotePulls[reqId] = cleanId
         pullImported[reqId] = ArrayList()
         try {
             val sendRes = runCatching {

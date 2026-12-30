@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -943,7 +944,8 @@ private fun RunNoteApp(
     }
 
     // Real-time inbox watch with exponential backoff reconnect while unlocked OR locked with paired background responder active
-    LaunchedEffect(vaultStatus.unlocked, syncEngine.isBgResponderActive) {
+    val syncRelayEpoch by syncEngine.relayEpoch.collectAsState()
+    LaunchedEffect(vaultStatus.unlocked, syncEngine.isBgResponderActive, syncRelayEpoch) {
         if (!vaultStatus.unlocked && !syncEngine.isBgResponderActive) return@LaunchedEffect
         var backoffMs = 2_000L
         while (vault.isUnlocked || syncEngine.isBgResponderActive) {

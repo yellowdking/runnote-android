@@ -1121,4 +1121,60 @@ class RelayAndParcelTest {
             eng.close()
         }
     }
+
+    @Test
+    fun lockedVaultBgAssetReadAndCatalogContentHashAndPeerLastHashParity() = runBlocking {
+        val passDir = File(tempDir, "locked_asset_vault").apply { mkdirs() }
+        val passVault = VaultManager(passDir, kdfIterations = 2_000)
+        passVault.initVault("password", "Master123!")
+
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+        val (aid, _) = passVault.saveAsset(pngBytes, "image/png")
+        val merged = passVault.applyIncomingSyncNote(
+            incomingNote = com.yellowdking.runnote.data.Note(
+                id = "cross-plat-hash-1",
+                type = "text",
+                title = "跨端哈希与附件",
+                updatedAt = "2026-12-30T10:00:00Z",
+                content = kotlinx.serialization.json.buildJsonObject {
+                    put("markdown", kotlinx.serialization.json.JsonPrimitive("![img](asset://$aid)"))
+                },
+            ),
+            senderId = "a".repeat(32),
+            senderLabel = "润记 Windows",
+            senderPlatform = "windows",
+            incomingRev = 2,
+            incomingContentHash = "deadbeef".repeat(8),
+            recordPeer = true,
+        )
+        assertTrue(merged.summary.contentHash.isNotBlank())
+        assertEquals("deadbeef".repeat(8), merged.summary.syncedPeers.firstOrNull()?.peerLastHash)
+
+        // Lock preserving bg sync -> bgListPullableCatalog exposes contentHash and bgGetAssetBytes decrypts attachment
+        passVault.lock(preserveBgSync = true)
+        assertFalse(passVault.isUnlocked)
+        val bgCat = passVault.bgListPullableCatalog()
+        val entry = bgCat.first { it.id == "cross-plat-hash-1" }
+        assertTrue(entry.contentHash.isNotBlank())
+        val (rawBytes, mime) = passVault.bgGetAssetBytes(aid)
+        assertArrayEquals(pngBytes, rawBytes)
+        assertEquals("image/png", mime)
+
+        // Desktop catalog.json wire format decodes cleanly into RemoteCatalogDoc
+        val desktopJson = """{"version":1,"reqId":"req_1","deviceId":"${"a".repeat(32)}","deviceLabel":"润记 Windows","notes":[{"id":"cross-plat-hash-1","title":"跨端哈希与附件","type":"text","updatedAt":"2026-12-30T10:00:00Z","rev":2,"contentHash":"${"deadbeef".repeat(8)}","tags":["work"]}]}"""
+        val decodedDoc = com.yellowdking.runnote.data.RunNoteJson.decodeFromString(RemoteCatalogDoc.serializer(), desktopJson)
+        assertEquals(1, decodedDoc.notes.size)
+        assertEquals("deadbeef".repeat(8), decodedDoc.notes[0].contentHash)
+
+        // Relay epoch increments when relay settings change
+        passVault.unlock("Master123!")
+        val eng = SyncEngine(passVault, File(tempDir, "sync_epoch_tmp").apply { mkdirs() })
+        try {
+            val e0 = eng.relayEpoch.value
+            eng.useDefaultRelay()
+            assertTrue(eng.relayEpoch.value > e0)
+        } finally {
+            eng.close()
+        }
+    }
 }
