@@ -645,7 +645,7 @@ object ParcelCodec {
                 senderLabel = senderLabel,
                 senderPlatform = senderPlatform,
                 incomingRev = inlineMeta.rev,
-                incomingContentHash = inlineMeta.contentHash,
+                incomingContentHash = inlineMeta.localContentHash.ifBlank { inlineMeta.contentHash },
                 incomingBaseHash = inlineMeta.baseHash,
                 incomingOcrText = inlineMeta.ocrText,
                 incomingOcrAssetIds = inlineMeta.ocrAssetIds,
