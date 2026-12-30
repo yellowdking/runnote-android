@@ -937,10 +937,6 @@ class SyncEngine(
             )
         } catch (e: Exception) {
             rethrowIfOuterCancelled(e)
-            if (e is com.yellowdking.synctool.envelope.SyncError && e.code == com.yellowdking.synctool.envelope.ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
-                handlePeerTokenRevoked(deviceId)
-                return@withContext Result.failure(IllegalStateException("对方已解除配对，请重新配对"))
-            }
             Result.failure(Exception(RelayConfig.mapSyncError(e, "发送失败"), e))
         } finally {
             activeOfferJob = null
