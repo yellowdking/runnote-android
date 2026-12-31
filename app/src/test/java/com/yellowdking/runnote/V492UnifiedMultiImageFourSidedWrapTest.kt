@@ -513,12 +513,12 @@ class V492UnifiedMultiImageFourSidedWrapTest {
             natBottoms[1] >= layB.topDp + layB.heightDp + 24f,
         )
 
-        // 3. Source & Version 4.9.3 (versionCode = 65) contract audit
+        // 3. Source & Version 4.9.3 (versionCode = 66) contract audit
         val root = resolveProjectRoot()
-        assertEquals("4.9.24", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.25", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 65"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.24""""))
+        assertTrue(gradleSrc.contains("versionCode = 66"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.25""""))
 
         val engineSrc = File(
             root,

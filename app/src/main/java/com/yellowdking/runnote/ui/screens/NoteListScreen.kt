@@ -670,24 +670,6 @@ fun NoteListScreen(
                 }
                 FilterChip(
                     selected = false,
-                    onClick = { onOpenSpacesTab(spaceNotebooks.isEmpty()) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Groups,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                            tint = colors.accent,
-                        )
-                    },
-                    label = { Text("空间") },
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = colors.bgInset,
-                        labelColor = colors.accent,
-                    ),
-                )
-                FilterChip(
-                    selected = false,
                     onClick = { showNotebookManage = true },
                     leadingIcon = {
                         Icon(
@@ -1490,15 +1472,6 @@ private fun NoteCard(
                             contentDescription = "星标",
                             tint = colors.amber,
                             modifier = Modifier.size(14.dp),
-                        )
-                    }
-                    if (!inSpace && summary.syncBadge != "none") {
-                        val dotColor = if (summary.syncBadge == "dirty") colors.amber else colors.success
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(dotColor),
                         )
                     }
                 }
