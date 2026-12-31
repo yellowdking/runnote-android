@@ -90,6 +90,12 @@ class SyncClient(
         transport.setClockOffsetSec(offsetSec)
     }
 
+    fun evictIdleConnections() {
+        if (!closed.get()) {
+            transport.evictIdleConnections()
+        }
+    }
+
     internal data class InitializedState(
         val deviceKeys: DeviceKeys,
         val mailboxKeys: MailboxKeys,

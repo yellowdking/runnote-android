@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.export.NotePdfImageExporter
 import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
@@ -273,9 +274,7 @@ class MainActivity : ComponentActivity() {
         if (bg > 0L && curUnlocked) {
             val awayMs = SystemClock.elapsedRealtime() - bg
             if (awayMs >= 8_000L) {
-                saveCoordinator.scope.launch(Dispatchers.IO) {
-                    runCatching { syncEngine.reconnectAfterResume() }
-                }
+                syncEngine.markResumeReconnectPending()
             }
             foregroundTrigger++
         }
@@ -822,6 +821,9 @@ private fun RunNoteApp(
             lastMaintenanceElapsedMs = SystemClock.elapsedRealtime()
             withContext(Dispatchers.IO) { runCatching { syncEngine.pruneInactiveDevices() } }
             refreshData()
+            withContext(Dispatchers.IO) {
+                runCatching { syncEngine.consumeAndReconnectAfterResume() }
+            }
             refreshInboxBadge()
             if (route is AppRoute.List) {
                 when {
@@ -923,6 +925,9 @@ private fun RunNoteApp(
                 }
             }
             refreshData()
+            withContext(Dispatchers.IO) {
+                runCatching { syncEngine.consumeAndReconnectAfterResume() }
+            }
             refreshInboxBadge()
         }
     }
@@ -952,6 +957,10 @@ private fun RunNoteApp(
                         refreshInboxBadge()
                     } else if (syncEngine.isBgResponderActive) {
                         syncEngine.pollInboxControlsOnly()
+                    }
+                }.onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        DiagLogger.recordError("SYNC-INBOX-WATCH", "收件箱监听处理失败", err)
                     }
                 }
             }

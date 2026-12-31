@@ -1476,4 +1476,25 @@ class RelayAndParcelTest {
         ks.retainWebShares(emptySet())
         assertTrue(ks.listWebShares(openNote.id).isEmpty())
     }
+
+    @Test
+    fun resumeReconnectSerializationDoesNotResetActiveClientAndBumpsEpochOnce() = runBlocking {
+        val dir = File(tempDir, "resume_reconnect_vault").apply { mkdirs() }
+        val v = VaultManager(dir, kdfIterations = 2_000).apply { initVault("local", "") }
+        val eng = SyncEngine(v, File(tempDir, "resume_reconnect_tmp").apply { mkdirs() })
+        try {
+            val e0 = eng.relayEpoch.value
+            assertFalse(eng.consumeAndReconnectAfterResume())
+            assertEquals(e0, eng.relayEpoch.value)
+
+            eng.markResumeReconnectPending()
+            assertTrue(eng.consumeAndReconnectAfterResume())
+            assertEquals(e0 + 1, eng.relayEpoch.value)
+            // Consumed once -> second call is a clean no-op
+            assertFalse(eng.consumeAndReconnectAfterResume())
+            assertEquals(e0 + 1, eng.relayEpoch.value)
+        } finally {
+            eng.close()
+        }
+    }
 }

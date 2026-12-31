@@ -504,6 +504,12 @@ class SyncTransport(
         }
     }
 
+    fun evictIdleConnections() {
+        if (!closed.get()) {
+            httpClient.connectionPool.evictAll()
+        }
+    }
+
     private fun calibrateClockOffset(serverTs: Long) {
         val localNow = System.currentTimeMillis() / 1000L
         val rawOffset = serverTs - localNow

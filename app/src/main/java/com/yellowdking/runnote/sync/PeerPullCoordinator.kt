@@ -1,5 +1,6 @@
 package com.yellowdking.runnote.sync
 
+import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.data.IncomingMergeResult
 import com.yellowdking.runnote.data.RunNoteJson
 import com.yellowdking.runnote.data.VaultManager
@@ -17,10 +18,13 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -82,6 +86,8 @@ private data class PullDoneInfo(
     val senderId: String,
     val sentCount: Int,
     val skippedCount: Int,
+    val error: String = "",
+    val isFinalBatch: Boolean = false,
 )
 
 internal class PeerPullCoordinator(
@@ -124,7 +130,7 @@ internal class PeerPullCoordinator(
             val err = res.exceptionOrNull()
             lastErr = err
             if (attempt == 0 && isTransientSendFailure(err)) {
-                runCatching { engine.resetActiveClientInternal() }
+                engine.evictIdleClientConnectionsInternal()
                 delay(500L)
                 continue
             }
@@ -194,28 +200,44 @@ internal class PeerPullCoordinator(
             // 2. Peer-pull control frames (`runnote.pull.v1`)
             if (ParcelCodec.isPullControlSchema(schema)) {
                 if (!processingPullIds.add(preview.itemId)) continue
-                try {
-                    val op = inline?.get("op")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    if (manifest.blobs.isEmpty()) {
-                        // Zero-blob control frames (`catalog_req`, `note_req`, `pull_done`) already have verified manifest from listInbox!
-                        // Dispatch immediately BEFORE ack to cut round-trip latency in half.
+                val op = inline?.get("op")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (manifest.blobs.isEmpty() && (op == "catalog_req" || op == "note_req")) {
+                    // Dispatch responder work on engine.bgScopeInternal so UI recomposition/lifecycle never cancels uploads.
+                    engine.bgScopeInternal.launch {
                         try {
                             if (senderId.isNotEmpty() && isActivePairedDevice(senderId)) {
                                 when (op) {
                                     "catalog_req" -> handleCatalogReq(senderId, inline)
                                     "note_req" -> handleNoteReq(senderId, inline)
-                                    "pull_done" -> {
-                                        val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                        val expectedDev = activeNotePulls[reqId]
-                                        if (reqId.isNotEmpty() && (expectedDev == null || expectedDev == senderId)) {
-                                            pullDoneMeta[reqId] = PullDoneInfo(
-                                                senderId = senderId,
-                                                sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: 0,
-                                                skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
-                                            )
-                                            pullSignals[reqId]?.trySend(Unit)
-                                        }
-                                    }
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            DiagLogger.recordError("SYNC-PULL-RESPONDER", "处理 $op 失败", t)
+                        } finally {
+                            withContext(NonCancellable) {
+                                burnPreviewBestEffort(client, preview)
+                            }
+                            processingPullIds.remove(preview.itemId)
+                        }
+                    }
+                    continue
+                }
+                try {
+                    if (manifest.blobs.isEmpty()) {
+                        try {
+                            if (senderId.isNotEmpty() && isActivePairedDevice(senderId) && op == "pull_done") {
+                                val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val expectedDev = activeNotePulls[reqId]
+                                if (reqId.isNotEmpty() && (expectedDev == null || expectedDev == senderId)) {
+                                    pullDoneMeta[reqId] = PullDoneInfo(
+                                        senderId = senderId,
+                                        sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                        skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                        error = inline?.get("error")?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                                    )
+                                    pullSignals[reqId]?.trySend(Unit)
                                 }
                             }
                         } finally {
@@ -228,6 +250,8 @@ internal class PeerPullCoordinator(
                                 appId = RelayConfig.SYNCTOOL_APP_ID,
                                 autoAck = true,
                             )
+                        }.onFailure { err ->
+                            DiagLogger.recordError("SYNC-PULL-FETCH", "拉取 $op 包裹失败", err)
                         }.getOrNull() ?: continue
                         try {
                             if (senderId.isEmpty() || !isActivePairedDevice(senderId)) continue
@@ -263,6 +287,7 @@ internal class PeerPullCoordinator(
                                                 senderId = senderId,
                                                 sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: totalGot,
                                                 skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                                isFinalBatch = true,
                                             )
                                         }
                                         pullSignals[reqId]?.trySend(Unit)
@@ -337,8 +362,13 @@ internal class PeerPullCoordinator(
     private suspend fun burnPreviewBestEffort(client: SyncClient, preview: InboxPreview) {
         runCatching {
             if (preview.manifest.blobs.isEmpty()) {
-                keyStore.markSeenMsgId(preview.manifest.msgId, preview.manifest.createdAt, System.currentTimeMillis() / 1000L)
-                client.ackItem(preview.itemId)
+                // Ack on relay FIRST; only mark msgId seen after ack succeeds so failed acks never leave orphan items stuck forever.
+                val acked = runCatching { client.ackItem(preview.itemId); true }.getOrElse {
+                    runCatching { engine.getOrCreateClientInternal().ackItem(preview.itemId); true }.getOrDefault(false)
+                }
+                if (acked) {
+                    keyStore.markSeenMsgId(preview.manifest.msgId, preview.manifest.createdAt, System.currentTimeMillis() / 1000L)
+                }
             } else {
                 val rec = client.fetchParcel(
                     itemId = preview.itemId,
@@ -346,6 +376,37 @@ internal class PeerPullCoordinator(
                     autoAck = true,
                 )
                 ParcelCodec.cleanupReceivedParcel(rec, tempDir)
+            }
+        }
+    }
+
+    private suspend fun sendPullDoneBestEffort(
+        targetDeviceId: String,
+        reqId: String,
+        sentCount: Int,
+        skippedCount: Int,
+        errorMsg: String = "",
+    ) {
+        runCatching {
+            sendWithTransientRetry(targetDeviceId) { targetClient ->
+                val donePayload = buildJsonObject {
+                    put("op", "pull_done")
+                    put("reqId", reqId)
+                    put("sentCount", sentCount)
+                    put("skippedCount", skippedCount)
+                    if (errorMsg.isNotBlank()) put("error", errorMsg.take(120))
+                    put("respondedAt", System.currentTimeMillis() / 1000L)
+                }
+                targetClient.sendToDevice(
+                    targetDeviceId = targetDeviceId,
+                    parcel = ParcelInput(
+                        appId = RelayConfig.SYNCTOOL_APP_ID,
+                        schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
+                        inlinePayload = donePayload,
+                        blobs = emptyList(),
+                    ),
+                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+                )
             }
         }
     }
@@ -358,7 +419,10 @@ internal class PeerPullCoordinator(
         if (reqTs > 0L && (nowSec - reqTs) > PULL_REQ_MAX_AGE_SEC) return
         if (!vault.hasBgSyncAccess) return
 
-        val notes = runCatching { vault.bgListPullableCatalog() }.getOrNull() ?: return
+        val t0 = System.currentTimeMillis()
+        val notes = runCatching { vault.bgListPullableCatalog() }
+            .onFailure { DiagLogger.recordError("SYNC-PULL-CAT-RESP", "读取本地目录失败", it) }
+            .getOrNull() ?: return
         val items = notes.map { s ->
             RemoteCatalogItem(
                 id = s.id,
@@ -406,9 +470,15 @@ internal class PeerPullCoordinator(
                 options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
             )
         }
-        val err = sendRes.exceptionOrNull()
-        if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
-            engine.handlePeerTokenRevoked(senderId)
+        val elapsedMs = System.currentTimeMillis() - t0
+        if (sendRes.isSuccess) {
+            DiagLogger.record("SYNC-PULL-CAT-RESP", "catalog_resp ok", "count=${items.size} ms=$elapsedMs", level = "INFO")
+        } else {
+            val err = sendRes.exceptionOrNull()
+            DiagLogger.recordError("SYNC-PULL-CAT-RESP", "catalog_resp failed ms=$elapsedMs", err)
+            if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
+                engine.handlePeerTokenRevoked(senderId)
+            }
         }
     }
 
@@ -419,82 +489,101 @@ internal class PeerPullCoordinator(
         val reqTs = inline["requestedAt"]?.jsonPrimitive?.longOrNull ?: 0L
         val nowSec = System.currentTimeMillis() / 1000L
         if (reqTs > 0L && (nowSec - reqTs) > PULL_REQ_MAX_AGE_SEC) return
-        if (!vault.hasBgSyncAccess) return
+        if (!vault.hasBgSyncAccess) {
+            sendPullDoneBestEffort(senderId.trim().lowercase(), reqId, 0, rawIds.size, "对方暂未解锁")
+            return
+        }
 
         val noteIds = rawIds.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
             .distinct()
             .take(MAX_PULL_BATCH)
         if (noteIds.isEmpty()) return
 
+        val t0 = System.currentTimeMillis()
         val cleanPeerId = senderId.trim().lowercase()
-        val knownAssets = keyStore.getPeerKnownAssets(cleanPeerId)
-        val plan = PeerPullBatchCodec.buildNoteBatchPlan(
-            noteIds = noteIds,
-            noteLoader = { nid -> runCatching { vault.bgGetPullableNote(nid) }.getOrNull() },
-            assetLoader = { aid -> runCatching { vault.bgGetAssetBytes(aid) }.getOrNull() },
-            knownAssetIds = knownAssets,
-        )
-
-        if (plan.chunks.isEmpty()) {
-            sendWithTransientRetry(cleanPeerId) { targetClient ->
-                val donePayload = buildJsonObject {
-                    put("op", "pull_done")
-                    put("reqId", reqId)
-                    put("sentCount", 0)
-                    put("skippedCount", plan.skippedCount)
-                    put("respondedAt", System.currentTimeMillis() / 1000L)
-                }
-                targetClient.sendToDevice(
-                    targetDeviceId = cleanPeerId,
-                    parcel = ParcelInput(
-                        appId = RelayConfig.SYNCTOOL_APP_ID,
-                        schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
-                        inlinePayload = donePayload,
-                        blobs = emptyList(),
-                    ),
-                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
-                )
-            }
-            return
-        }
-
         var sentTotal = 0
-        var skippedCount = plan.skippedCount
-        val batchTotal = plan.chunks.size
-        for ((bIdx, chunk) in plan.chunks.withIndex()) {
-            if (!isActivePairedDevice(cleanPeerId)) return
-            val isFinal = bIdx == (batchTotal - 1)
-            val nextSent = sentTotal + chunk.items.size
-            val parcel = PeerPullBatchCodec.encodeBatchParcel(
-                reqId = reqId,
-                chunk = chunk,
-                batchIndex = bIdx,
-                batchTotal = batchTotal,
-                sentCountAfter = nextSent,
-                skippedCount = skippedCount,
-                isFinal = isFinal,
+        var skippedCount = 0
+        var finalDelivered = false
+        var lastErrMsg = ""
+        try {
+            val knownAssets = keyStore.getPeerKnownAssets(cleanPeerId)
+            val plan = PeerPullBatchCodec.buildNoteBatchPlan(
+                noteIds = noteIds,
+                noteLoader = { nid ->
+                    runCatching { vault.bgGetPullableNote(nid) }
+                        .onFailure { DiagLogger.recordError("SYNC-PULL-NOTE-LOAD", "读取笔记失败", it) }
+                        .getOrNull()
+                },
+                assetLoader = { aid ->
+                    runCatching { vault.bgGetAssetBytes(aid) }
+                        .onFailure { DiagLogger.recordError("SYNC-PULL-ASSET-LOAD", "读取附件失败", it) }
+                        .getOrNull()
+                },
+                knownAssetIds = knownAssets,
             )
-            val sendRes = sendWithTransientRetry(cleanPeerId) { targetClient ->
-                targetClient.sendToDevice(
-                    targetDeviceId = cleanPeerId,
-                    parcel = parcel,
-                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+            skippedCount = plan.skippedCount
+
+            if (plan.chunks.isEmpty()) {
+                sendPullDoneBestEffort(cleanPeerId, reqId, 0, skippedCount)
+                DiagLogger.record("SYNC-PULL-NOTE-RESP", "note_req empty", "req=${noteIds.size} skipped=$skippedCount ms=${System.currentTimeMillis() - t0}", level = "INFO")
+                return
+            }
+
+            val batchTotal = plan.chunks.size
+            for ((bIdx, chunk) in plan.chunks.withIndex()) {
+                if (!isActivePairedDevice(cleanPeerId)) return
+                val isFinal = bIdx == (batchTotal - 1)
+                val nextSent = sentTotal + chunk.items.size
+                val parcel = PeerPullBatchCodec.encodeBatchParcel(
+                    reqId = reqId,
+                    chunk = chunk,
+                    batchIndex = bIdx,
+                    batchTotal = batchTotal,
+                    sentCountAfter = nextSent,
+                    skippedCount = skippedCount,
+                    isFinal = isFinal,
                 )
-            }
-            if (sendRes.isSuccess) {
-                sentTotal = nextSent
-                keyStore.recordDeviceTransfer(cleanPeerId, System.currentTimeMillis() / 1000L)
-            } else {
-                val err = sendRes.exceptionOrNull()
-                if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
-                    engine.handlePeerTokenRevoked(cleanPeerId)
-                    return
+                val sendRes = sendWithTransientRetry(cleanPeerId) { targetClient ->
+                    targetClient.sendToDevice(
+                        targetDeviceId = cleanPeerId,
+                        parcel = parcel,
+                        options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+                    )
                 }
-                skippedCount += chunk.items.size
+                if (sendRes.isSuccess) {
+                    sentTotal = nextSent
+                    if (isFinal) finalDelivered = true
+                    keyStore.recordDeviceTransfer(cleanPeerId, System.currentTimeMillis() / 1000L)
+                } else {
+                    val err = sendRes.exceptionOrNull()
+                    DiagLogger.recordError("SYNC-PULL-NOTE-RESP", "上传批次 ${bIdx + 1}/$batchTotal 失败", err)
+                    if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
+                        engine.handlePeerTokenRevoked(cleanPeerId)
+                        return
+                    }
+                    lastErrMsg = RelayConfig.mapSyncError(err, "对方上传笔记失败，请重试")
+                    skippedCount += chunk.items.size
+                }
             }
-        }
-        if (plan.allAssetIds.isNotEmpty() && sentTotal > 0) {
-            keyStore.recordPeerKnownAssets(cleanPeerId, plan.allAssetIds)
+            if (plan.allAssetIds.isNotEmpty() && sentTotal > 0) {
+                keyStore.recordPeerKnownAssets(cleanPeerId, plan.allAssetIds)
+            }
+            if (!finalDelivered) {
+                sendPullDoneBestEffort(cleanPeerId, reqId, sentTotal, skippedCount, lastErrMsg.ifBlank { "对方上传笔记失败，请重试" })
+            }
+            DiagLogger.record(
+                "SYNC-PULL-NOTE-RESP",
+                if (finalDelivered) "note_batch ok" else "note_batch partial_or_failed",
+                "req=${noteIds.size} sent=$sentTotal skipped=$skippedCount chunks=$batchTotal ms=${System.currentTimeMillis() - t0}",
+                level = if (finalDelivered) "INFO" else "ERROR",
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            DiagLogger.recordError("SYNC-PULL-NOTE-RESP", "handleNoteReq 异常", t)
+            if (!finalDelivered) {
+                sendPullDoneBestEffort(cleanPeerId, reqId, sentTotal, skippedCount.coerceAtLeast(noteIds.size - sentTotal), "对方发送笔记失败，请重试")
+            }
         }
     }
 
@@ -657,18 +746,21 @@ internal class PeerPullCoordinator(
                 val done = pullDoneMeta[reqId]
                 val bucket = pullImported[reqId]
                 val got = if (bucket != null) synchronized(bucket) { bucket.size } else 0
-                if (done != null && got >= done.sentCount) break
+                if (done != null && (done.isFinalBatch || done.error.isNotEmpty() || got >= done.sentCount)) break
                 if (!signaled) {
                     runCatching { engine.pollInboxControlsOnly() }
                     val done2 = pullDoneMeta[reqId]
                     val got2 = if (bucket != null) synchronized(bucket) { bucket.size } else 0
-                    if (done2 != null && got2 >= done2.sentCount) break
+                    if (done2 != null && (done2.isFinalBatch || done2.error.isNotEmpty() || got2 >= done2.sentCount)) break
                 }
             }
 
             val bucket = pullImported.remove(reqId)
             val imported = if (bucket != null) synchronized(bucket) { bucket.toList() } else emptyList()
             val done = pullDoneMeta.remove(reqId)
+            if (done != null && done.error.isNotEmpty() && imported.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException(done.error))
+            }
             if (done == null && imported.isEmpty()) {
                 return@withContext Result.failure(IllegalStateException("获取超时，对方可能已离线"))
             }

@@ -117,8 +117,8 @@ internal object SyncTransportTls {
     ): OkHttpClient {
         val builder = (sharedClient?.newBuilder() ?: OkHttpClient.Builder())
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
             .connectionPool(ConnectionPool(4, 25, TimeUnit.SECONDS))
             .callTimeout(0, TimeUnit.MILLISECONDS)

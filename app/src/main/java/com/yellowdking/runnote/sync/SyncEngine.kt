@@ -108,6 +108,7 @@ class SyncEngine(
     private val relayManager = SyncRelayManager(keyStore, this)
     private val clientMutex = Mutex()
     private val engineClosed = AtomicBoolean(false)
+    private val pendingResumeReconnect = AtomicBoolean(false)
     private val _relayEpoch = MutableStateFlow(0)
     val relayEpoch: StateFlow<Int> = _relayEpoch.asStateFlow()
     @Volatile
@@ -165,9 +166,23 @@ class SyncEngine(
         _relayEpoch.value = _relayEpoch.value + 1
     }
 
-    suspend fun reconnectAfterResume() {
-        resetActiveClientInternal()
+    fun markResumeReconnectPending() {
+        pendingResumeReconnect.set(true)
+    }
+
+    fun consumeAndReconnectAfterResume(): Boolean {
+        if (!pendingResumeReconnect.compareAndSet(true, false)) return false
+        reconnectAfterResume()
+        return true
+    }
+
+    fun reconnectAfterResume() {
+        runCatching { activeClient?.evictIdleConnections() }
         bumpRelayEpoch()
+    }
+
+    internal fun evictIdleClientConnectionsInternal() {
+        runCatching { activeClient?.evictIdleConnections() }
     }
 
     internal suspend fun getOrCreateClientInternal(forceRecreate: Boolean = false): SyncClient =

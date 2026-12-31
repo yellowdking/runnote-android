@@ -108,10 +108,10 @@ class V4911SketchDragMoveAndMarqueeTest {
     @Test
     fun version4911AndContractsHold() {
         val root = resolveRepoRoot()
-        assertEquals("4.9.20", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.21", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 61"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.20""""))
+        assertTrue(gradleSrc.contains("versionCode = 62"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.21""""))
 
         val editorSrc = File(root, "app/src/main/java/com/yellowdking/runnote/ui/editors/SketchCanvasEditor.kt").readText(Charsets.UTF_8)
         assertTrue(editorSrc.contains("selectedItems"))
