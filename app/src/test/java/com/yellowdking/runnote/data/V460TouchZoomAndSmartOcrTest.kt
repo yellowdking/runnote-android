@@ -171,12 +171,12 @@ class V460TouchZoomAndSmartOcrTest {
         assertEquals(55f, computePinchLinearImageResizeFloat(55f, Float.NaN, "none"), 1e-4f)
         assertEquals(55f, computePinchLinearImageResizeFloat(55f, -1f, "none"), 1e-4f)
 
-        // 3. UI & Version 4.9.3 (versionCode = 63) source verification
+        // 3. UI & Version 4.9.3 (versionCode = 64) source verification
         val root = resolveProjectRoot()
-        assertEquals("4.9.22", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.23", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 63"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.22""""))
+        assertTrue(gradleSrc.contains("versionCode = 64"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.23""""))
 
         val imgSupportSrc = File(
             root,

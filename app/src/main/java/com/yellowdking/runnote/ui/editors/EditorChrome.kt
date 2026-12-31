@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.MoreVert
@@ -101,6 +103,7 @@ import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.TagChip
+import com.yellowdking.runnote.ui.sync.SpacePickerSheet
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
@@ -158,6 +161,7 @@ data class EditorChromeHost(
     val onOpenOrCreateWikiLink: ((String) -> Unit)? = null,
     val isNoteLockedConfig: Boolean = false,
     val onLockActionClick: (() -> Unit)? = null,
+    val onOpenCreateSpace: (() -> Unit)? = null,
 )
 
 val LocalEditorChromeHost = staticCompositionLocalOf { EditorChromeHost() }
@@ -266,9 +270,12 @@ fun EditorTopBar(
     val effOnPermanentDelete = onPermanentDelete ?: host.onPermanentDelete
     val effOnLockActionClick = onLockActionClick ?: host.onLockActionClick
     val hasNoteLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null || host.isNoteLockedConfig
+    val spaceNotebooks = notebooks.filter { it.id.startsWith("space_") }
+    val curSpace = spaceNotebooks.firstOrNull { it.id == note.notebookId }
 
     var menuExpanded by remember { mutableStateOf(false) }
     var showMetaSheet by remember { mutableStateOf(false) }
+    var showSpacePicker by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showPermanentDeleteConfirm by remember { mutableStateOf(false) }
     var presentingNote by remember { mutableStateOf<Note?>(null) }
@@ -299,6 +306,38 @@ fun EditorTopBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 NoteTypeBadge(note.type)
+                if (!note.trashed && !hasNoteLock && curSpace != null) {
+                    Surface(
+                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                        color = colors.accentSoft,
+                        border = BorderStroke(0.5.dp, colors.accent.copy(alpha = 0.28f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(RunNoteRadii.pill))
+                            .clickable { showSpacePicker = true },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Groups,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = curSpace.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 76.dp),
+                            )
+                        }
+                    }
+                }
                 if (!note.trashed && hasNoteLock) {
                     Surface(
                         shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -549,6 +588,30 @@ fun EditorTopBar(
                             },
                         )
                     }
+                    if (!hasNoteLock) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (curSpace != null) "切换空间" else "加入空间",
+                                    color = colors.accent,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                when {
+                                    spaceNotebooks.isEmpty() -> host.onOpenCreateSpace?.invoke()
+                                    spaceNotebooks.size == 1 -> {
+                                        val nextNb = if (curSpace != null) null else spaceNotebooks[0].id
+                                        onUpdateNoteMeta(note.copy(notebookId = nextNb))
+                                    }
+                                    else -> showSpacePicker = true
+                                }
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("笔记本与标签", color = colors.textPrimary) },
                         leadingIcon = {
@@ -628,10 +691,22 @@ fun EditorTopBar(
         },
     )
 
+    if (showSpacePicker && !hasNoteLock) {
+        SpacePickerSheet(
+            spaces = spaceNotebooks,
+            currentNotebookId = note.notebookId,
+            onSelectSpace = { sid -> onUpdateNoteMeta(note.copy(notebookId = sid)) },
+            onCreateSpace = { host.onOpenCreateSpace?.invoke() },
+            onDismiss = { showSpacePicker = false },
+        )
+    }
+
     if (showMetaSheet) {
         NotebookAndTagsSheet(
             note = note,
             notebooks = notebooks,
+            hasNoteLock = hasNoteLock,
+            onOpenCreateSpace = host.onOpenCreateSpace,
             onUpdateNoteMeta = onUpdateNoteMeta,
             onDismiss = { showMetaSheet = false },
         )
@@ -695,11 +770,15 @@ fun EditorTopBar(
 private fun NotebookAndTagsSheet(
     note: Note,
     notebooks: List<Notebook>,
+    hasNoteLock: Boolean = false,
+    onOpenCreateSpace: (() -> Unit)? = null,
     onUpdateNoteMeta: (Note) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
     var newTag by remember { mutableStateOf("") }
+    val spaceNotebooks = notebooks.filter { it.id.startsWith("space_") }
+    val localNotebooks = notebooks.filterNot { it.id.startsWith("space_") }
 
     fun commitPendingTags() {
         val parts = newTag.split(Regex("[\\s,，]+"))
@@ -749,6 +828,56 @@ private fun NotebookAndTagsSheet(
                 }
             }
 
+            Text("共享空间", style = MaterialTheme.typography.labelMedium, color = colors.accent)
+            if (hasNoteLock) {
+                Text("已加锁", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+            } else {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    spaceNotebooks.forEach { sp ->
+                        val selected = note.notebookId == sp.id
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateNoteMeta(note.copy(notebookId = if (selected) null else sp.id)) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Groups,
+                                    contentDescription = null,
+                                    tint = if (selected) colors.onAccent else colors.accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            label = { Text(sp.name) },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.accentSoft.copy(alpha = 0.55f),
+                                labelColor = colors.accent,
+                                selectedContainerColor = colors.accent,
+                                selectedLabelColor = colors.onAccent,
+                            ),
+                        )
+                    }
+                    if (onOpenCreateSpace != null) {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                commitPendingTags()
+                                onDismiss()
+                                onOpenCreateSpace()
+                            },
+                            label = { Text("+ 新建空间") },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.bgInset,
+                                labelColor = colors.accent,
+                            ),
+                        )
+                    }
+                }
+            }
+
             Text("笔记本", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
             val unknownNotebook = note.notebookId != null && notebooks.none { it.id == note.notebookId }
             Row(
@@ -777,7 +906,7 @@ private fun NotebookAndTagsSheet(
                         ),
                     )
                 }
-                notebooks.forEach { nb ->
+                localNotebooks.forEach { nb ->
                     FilterChip(
                         selected = note.notebookId == nb.id,
                         onClick = { onUpdateNoteMeta(note.copy(notebookId = nb.id)) },

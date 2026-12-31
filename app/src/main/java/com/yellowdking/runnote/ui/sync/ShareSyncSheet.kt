@@ -8,6 +8,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,9 +26,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -36,6 +41,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -80,6 +87,7 @@ import com.yellowdking.runnote.sync.PairedDevice
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayStatus
+import com.yellowdking.runnote.sync.SharedSpaceRecord
 import com.yellowdking.runnote.sync.SpacesSnapshot
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
@@ -97,12 +105,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ShareSyncSheet(
     syncEngine: SyncEngine,
     noteToShare: NoteSummary?,
     initialInboxCount: Int = 0,
+    initialTab: String = "",
+    autoOpenCreateSpace: Boolean = false,
+    onMoveNoteToSpace: ((noteId: String, spaceId: String?) -> Unit)? = null,
+    onBatchAddNotesToSpace: ((spaceId: String, noteIds: List<String>) -> Unit)? = null,
+    loadCandidateNotesForSpace: (suspend (spaceId: String) -> List<NoteSummary>)? = null,
     onOpenReceivedNote: ((String) -> Unit)? = null,
     onNotesChanged: () -> Unit,
     onDismiss: () -> Unit,
@@ -127,8 +140,20 @@ fun ShareSyncSheet(
     var busy by remember { mutableStateOf(false) }
 
     var activeTab by remember {
-        mutableStateOf(if (noteToShare != null) "send" else "inbox")
+        mutableStateOf(
+            when {
+                initialTab.isNotBlank() -> initialTab
+                noteToShare != null -> "send"
+                else -> "inbox"
+            }
+        )
     }
+    var localNoteNbId by remember(noteToShare?.id, noteToShare?.notebookId) {
+        mutableStateOf(noteToShare?.notebookId)
+    }
+    var spaceCreateFlag by remember(autoOpenCreateSpace) { mutableStateOf(autoOpenCreateSpace) }
+    var batchAddSpace by remember { mutableStateOf<SharedSpaceRecord?>(null) }
+    var batchAddCandidates by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var offerMode by remember { mutableIntStateOf(Handshake.MODE_QR_OOB) }
 
     var activeOffer by remember { mutableStateOf<PairOfferInfo?>(null) }
@@ -189,7 +214,7 @@ fun ShareSyncSheet(
             inbox = items
         }
         spacesSnapshot = runCatching { syncEngine.listSpaces() }.getOrDefault(SpacesSnapshot(emptyList(), emptyList()))
-        if (noteToShare == null && spacesSnapshot.invites.isNotEmpty() && activeTab == "inbox" && inbox.isEmpty()) {
+        if (initialTab.isBlank() && noteToShare == null && spacesSnapshot.invites.isNotEmpty() && activeTab == "inbox" && inbox.isEmpty()) {
             activeTab = "spaces"
         }
     }
@@ -616,12 +641,24 @@ fun ShareSyncSheet(
                         invites = spacesSnapshot.invites,
                         devices = devices,
                         busy = busy,
+                        autoOpenCreate = spaceCreateFlag,
+                        onOpenBatchAdd = if (onBatchAddNotesToSpace != null && loadCandidateNotesForSpace != null) {
+                            { sp ->
+                                scope.launch {
+                                    batchAddCandidates = loadCandidateNotesForSpace(sp.id)
+                                    batchAddSpace = sp
+                                }
+                            }
+                        } else {
+                            null
+                        },
                         onCreateSpace = { name, devIds ->
                             scope.launch {
                                 busy = true
                                 val res = syncEngine.createSpace(name, "#4B8B78", devIds)
                                 busy = false
                                 res.onSuccess {
+                                    spaceCreateFlag = false
                                     postStatus(if (devIds.isNotEmpty()) "已创建并发送邀请" else "已创建")
                                     onNotesChanged()
                                     refreshAll(preservePing = true)
@@ -698,6 +735,92 @@ fun ShareSyncSheet(
                 }
                 "send" -> if (noteToShare != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (onMoveNoteToSpace != null) {
+                            Surface(
+                                shape = RoundedCornerShape(RunNoteRadii.card),
+                                color = colors.bgInset,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
+                                            Text("共享空间", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                                        }
+                                        if (spacesSnapshot.spaces.isNotEmpty()) {
+                                            TextButton(
+                                                onClick = {
+                                                    spaceCreateFlag = false
+                                                    activeTab = "spaces"
+                                                },
+                                            ) {
+                                                Text("管理", color = colors.accent)
+                                            }
+                                        }
+                                    }
+                                    if (noteToShare.noteLocked) {
+                                        Text("已加锁", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                                    } else if (spacesSnapshot.spaces.isEmpty()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                spaceCreateFlag = true
+                                                activeTab = "spaces"
+                                            },
+                                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = null, tint = colors.accent, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("新建空间", color = colors.accent)
+                                        }
+                                    } else {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            spacesSnapshot.spaces.forEach { sp ->
+                                                val inThis = localNoteNbId == sp.id
+                                                FilterChip(
+                                                    selected = inThis,
+                                                    onClick = {
+                                                        val target = if (inThis) null else sp.id
+                                                        localNoteNbId = target
+                                                        onMoveNoteToSpace(noteToShare.id, target)
+                                                        postStatus(if (target == null) "已移出" else "已加入")
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = if (inThis) Icons.Rounded.Check else Icons.Rounded.Groups,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(14.dp),
+                                                            tint = if (inThis) colors.onAccent else colors.accent,
+                                                        )
+                                                    },
+                                                    label = { Text(sp.name) },
+                                                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        containerColor = colors.bgSurface,
+                                                        labelColor = colors.accent,
+                                                        selectedContainerColor = colors.accent,
+                                                        selectedLabelColor = colors.onAccent,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (devices.isEmpty()) {
                             Surface(
                                 shape = RoundedCornerShape(RunNoteRadii.card),
@@ -1093,6 +1216,20 @@ fun ShareSyncSheet(
             note = noteToShare,
             onDismiss = { showWebShareDialog = false },
         )
+    }
+
+    batchAddSpace?.let { targetSpace ->
+        if (onBatchAddNotesToSpace != null) {
+            QuickAddNotesToSpaceSheet(
+                spaceName = targetSpace.name,
+                candidates = batchAddCandidates,
+                onConfirm = { noteIds ->
+                    onBatchAddNotesToSpace(targetSpace.id, noteIds)
+                    postStatus("已加入 ${noteIds.size} 篇")
+                },
+                onDismiss = { batchAddSpace = null },
+            )
+        }
     }
 
     if (showScanner) {

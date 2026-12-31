@@ -361,6 +361,8 @@ private fun RunNoteApp(
     var showShareSheet by rememberSaveable { mutableStateOf(false) }
     var shareTargetNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var shareTargetNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var shareInitialTab by rememberSaveable { mutableStateOf("") }
+    var shareAutoCreateSpace by rememberSaveable { mutableStateOf(false) }
     var pendingExportNote by remember { mutableStateOf<Note?>(null) }
     var lastMaintenanceElapsedMs by remember { mutableStateOf(0L) }
 
@@ -390,13 +392,19 @@ private fun RunNoteApp(
         }
     }
 
-    fun openShareSheetFor(target: NoteSummary?) {
+    fun openShareSheetFor(
+        target: NoteSummary?,
+        initialTab: String = "",
+        autoCreateSpace: Boolean = false,
+    ) {
         if (target != null && vault.isUnlocked && vault.isNoteLockedEffective(target.id)) {
             scope.launch { snackbarHostState.showSnackbar("已加锁") }
             return
         }
         shareTargetNote = target
         shareTargetNoteId = target?.id
+        shareInitialTab = initialTab
+        shareAutoCreateSpace = autoCreateSpace
         showShareSheet = true
     }
 
@@ -404,10 +412,97 @@ private fun RunNoteApp(
         showShareSheet = false
         shareTargetNote = null
         shareTargetNoteId = null
+        shareInitialTab = ""
+        shareAutoCreateSpace = false
     }
 
     fun showError(msg: String) {
         scope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
+    suspend fun loadCandidateNotesForSpace(spaceId: String): List<NoteSummary> =
+        withContext(Dispatchers.IO) {
+            if (!vault.isUnlocked) return@withContext emptyList()
+            runCatching {
+                vault.listNotes(trashed = false)
+                    .filter { !it.noteLocked && it.notebookId != spaceId }
+            }.getOrDefault(emptyList())
+        }
+
+    fun moveNoteToSpace(noteId: String, targetSpaceId: String?) {
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            val res = saveCoordinator.mutex.withLock {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val existing = vault.getNote(noteId)
+                        if (targetSpaceId != null && NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) != null) {
+                            throw SecurityException("已加锁")
+                        }
+                        val prevNb = existing.notebookId
+                        val updated = existing.copy(notebookId = targetSpaceId)
+                        val summary = vault.saveNote(updated)
+                        Triple(prevNb, updated, summary)
+                    }
+                }
+            }
+            res.onSuccess { (prevNb, updated, summary) ->
+                if (latestEditedNotes.containsKey(noteId)) {
+                    latestEditedNotes[noteId] = updated
+                }
+                val curRoute = route
+                if (curRoute is AppRoute.Editor && curRoute.note.id == noteId) {
+                    navigateTo(AppRoute.Editor(updated))
+                }
+                if (shareTargetNote?.id == noteId) {
+                    shareTargetNote = summary
+                }
+                refreshData()
+                val targetIsSpace = targetSpaceId?.startsWith("space_") == true
+                val prevIsSpace = prevNb?.startsWith("space_") == true
+                if (targetIsSpace) {
+                    scope.launch(Dispatchers.IO) { runCatching { syncEngine.pushSpaceNote(noteId) } }
+                    showError(if (prevIsSpace) "已切换" else "已加入")
+                } else if (prevIsSpace) {
+                    showError("已移出")
+                }
+            }.onFailure { err ->
+                showError(err.message ?: "移动失败")
+            }
+        }
+    }
+
+    fun batchAddNotesToSpace(spaceId: String, noteIds: List<String>) {
+        if (noteIds.isEmpty()) return
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            var moved = 0
+            val movedIds = ArrayList<String>(noteIds.size)
+            saveCoordinator.mutex.withLock {
+                withContext(Dispatchers.IO) {
+                    for (nid in noteIds) {
+                        runCatching {
+                            val existing = vault.getNote(nid)
+                            if (NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) == null && existing.notebookId != spaceId) {
+                                val updated = existing.copy(notebookId = spaceId)
+                                vault.saveNote(updated)
+                                moved++
+                                movedIds.add(nid)
+                            }
+                        }
+                    }
+                }
+            }
+            if (moved > 0) {
+                refreshData()
+                scope.launch(Dispatchers.IO) {
+                    for (nid in movedIds) {
+                        runCatching { syncEngine.pushSpaceNote(nid) }
+                    }
+                }
+                showError("已加入 $moved 篇")
+            }
+        }
     }
 
     fun cancelAllAutoPush() {
@@ -1387,6 +1482,10 @@ private fun RunNoteApp(
                     onOpenTodoBoard = {
                         navigateTo(AppRoute.TodoBoard)
                     },
+                    onMoveNoteToSpace = { nid, sid -> moveNoteToSpace(nid, sid) },
+                    onBatchAddNotesToSpace = { sid, nids -> batchAddNotesToSpace(sid, nids) },
+                    loadCandidateNotesForSpace = { sid -> loadCandidateNotesForSpace(sid) },
+                    onOpenSpacesTab = { autoCreate -> openShareSheetFor(null, initialTab = "spaces", autoCreateSpace = autoCreate) },
                     onOpenQuickCapture = {
                         quickCaptureToken++
                         showQuickCaptureSheet = true
@@ -1766,6 +1865,10 @@ private fun RunNoteApp(
                                 showSetNoteLockDialog = true
                             }
                         },
+                        onOpenCreateSpace = {
+                            editorFlushRegistry.flushAll()
+                            openShareSheetFor(null, initialTab = "spaces", autoCreateSpace = true)
+                        },
                     )
 
                     ProvideEditorChromeHost(hostCallbacks) {
@@ -2043,6 +2146,11 @@ private fun RunNoteApp(
                 syncEngine = syncEngine,
                 noteToShare = shareTargetNote,
                 initialInboxCount = inboxCount,
+                initialTab = shareInitialTab,
+                autoOpenCreateSpace = shareAutoCreateSpace,
+                onMoveNoteToSpace = { nid, sid -> moveNoteToSpace(nid, sid) },
+                onBatchAddNotesToSpace = { sid, nids -> batchAddNotesToSpace(sid, nids) },
+                loadCandidateNotesForSpace = { sid -> loadCandidateNotesForSpace(sid) },
                 onOpenReceivedNote = { noteId ->
                     closeShareSheet()
                     scope.launch {

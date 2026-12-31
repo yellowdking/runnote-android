@@ -16,7 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -49,6 +49,8 @@ internal fun SharedSpaceTabContent(
     invites: List<IncomingSpaceInvite>,
     devices: List<PairedDevice>,
     busy: Boolean,
+    autoOpenCreate: Boolean = false,
+    onOpenBatchAdd: ((SharedSpaceRecord) -> Unit)? = null,
     onCreateSpace: (name: String, deviceIds: List<String>) -> Unit,
     onRespondInvite: (spaceId: String, accept: Boolean) -> Unit,
     onInviteDevices: (spaceId: String, deviceIds: List<String>) -> Unit,
@@ -57,7 +59,7 @@ internal fun SharedSpaceTabContent(
     onLeaveSpace: (spaceId: String) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
-    var createOpen by remember { mutableStateOf(false) }
+    var createOpen by remember(autoOpenCreate) { mutableStateOf(autoOpenCreate) }
     var nameDraft by remember { mutableStateOf("") }
     var selectedCreateDevs by remember { mutableStateOf<Set<String>>(emptySet()) }
     var inviteTargetSpaceId by remember { mutableStateOf<String?>(null) }
@@ -220,10 +222,18 @@ internal fun SharedSpaceTabContent(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
                                 Text(sp.name, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (onOpenBatchAdd != null) {
+                                    TextButton(
+                                        onClick = { onOpenBatchAdd(sp) },
+                                        enabled = !busy,
+                                    ) {
+                                        Text("移入", color = colors.accent)
+                                    }
+                                }
                                 if (availDevs.isNotEmpty()) {
                                     TextButton(
                                         onClick = {

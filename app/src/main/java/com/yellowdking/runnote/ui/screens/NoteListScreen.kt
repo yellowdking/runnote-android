@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
@@ -69,6 +71,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -90,6 +93,10 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -104,6 +111,8 @@ import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.RunNoteBrandMark
 import com.yellowdking.runnote.ui.components.TagChip
 import com.yellowdking.runnote.ui.components.formatRelativeTime
+import com.yellowdking.runnote.ui.sync.QuickAddNotesToSpaceSheet
+import com.yellowdking.runnote.ui.sync.SpacePickerSheet
 import com.yellowdking.runnote.ui.theme.MorandiPalette
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -153,17 +162,34 @@ fun NoteListScreen(
     onEmptyTrash: () -> Unit = {},
     onOpenTodoBoard: () -> Unit = {},
     onOpenQuickCapture: () -> Unit = {},
+    onMoveNoteToSpace: (noteId: String, spaceId: String?) -> Unit = { _, _ -> },
+    onBatchAddNotesToSpace: (spaceId: String, noteIds: List<String>) -> Unit = { _, _ -> },
+    loadCandidateNotesForSpace: (suspend (spaceId: String) -> List<NoteSummary>)? = null,
+    onOpenSpacesTab: (autoCreate: Boolean) -> Unit = {},
     onOpenSync: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
     var showCreateSheet by remember { mutableStateOf(false) }
     var showNotebookManage by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
     var searchBarFocused by remember { mutableStateOf(false) }
     var actionNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var spacePickerNote by remember { mutableStateOf<NoteSummary?>(null) }
+    var batchAddSpaceTarget by remember { mutableStateOf<Notebook?>(null) }
+    var batchAddCandidates by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var pendingPurgeNote by remember { mutableStateOf<NoteSummary?>(null) }
     var showEmptyTrashConfirm by remember { mutableStateOf(false) }
+
+    val localNotebooks = notebooks.filterNot { it.id.startsWith("space_") }
+    val spaceNotebooks = notebooks.filter { it.id.startsWith("space_") }
+    val spaceNameById = spaceNotebooks.associate { it.id to it.name }
+    val activeSpaceFilter = if (!trashedOnly && selectedNotebookId?.startsWith("space_") == true) {
+        spaceNotebooks.firstOrNull { it.id == selectedNotebookId }
+    } else {
+        null
+    }
 
     val displayItems: List<Triple<NoteSummary, String, String?>> = if (searchResults != null && searchQuery.isNotBlank()) {
         searchResults.map { Triple(it.summary, it.snippet.ifBlank { it.summary.excerpt }, it.matchSource) }
@@ -574,7 +600,7 @@ fun NoteListScreen(
                         selectedLabelColor = colors.accent,
                     ),
                 )
-                notebooks.forEach { nb ->
+                localNotebooks.forEach { nb ->
                     val selected = selectedNotebookId == nb.id && !trashedOnly
                     FilterChip(
                         selected = selected,
@@ -583,21 +609,12 @@ fun NoteListScreen(
                             onSelectNotebook(if (selected) null else nb.id)
                         },
                         leadingIcon = {
-                            if (nb.id.startsWith("space_")) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Sync,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(parseHexColor(nb.color, colors.accent)),
-                                )
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(parseHexColor(nb.color, colors.accent)),
+                            )
                         },
                         label = { Text(nb.name) },
                         shape = RoundedCornerShape(RunNoteRadii.pill),
@@ -609,6 +626,62 @@ fun NoteListScreen(
                         ),
                     )
                 }
+                if (spaceNotebooks.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(16.dp)
+                            .background(colors.borderSubtle),
+                    )
+                    spaceNotebooks.forEach { sp ->
+                        val selected = selectedNotebookId == sp.id && !trashedOnly
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                if (trashedOnly) onToggleTrashedOnly()
+                                onSelectNotebook(if (selected) null else sp.id)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Groups,
+                                    contentDescription = null,
+                                    tint = if (selected) colors.onAccent else colors.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            },
+                            label = { Text(sp.name) },
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) colors.accent else colors.accent.copy(alpha = 0.28f),
+                            ),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.accentSoft.copy(alpha = 0.55f),
+                                labelColor = colors.accent,
+                                selectedContainerColor = colors.accent,
+                                selectedLabelColor = colors.onAccent,
+                            ),
+                        )
+                    }
+                }
+                FilterChip(
+                    selected = false,
+                    onClick = { onOpenSpacesTab(spaceNotebooks.isEmpty()) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Groups,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = colors.accent,
+                        )
+                    },
+                    label = { Text("空间") },
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = colors.bgInset,
+                        labelColor = colors.accent,
+                    ),
+                )
                 FilterChip(
                     selected = false,
                     onClick = { showNotebookManage = true },
@@ -705,11 +778,57 @@ fun NoteListScreen(
                         .padding(32.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = if (trashedOnly) "废纸篓为空" else if (searchQuery.isNotBlank()) "未找到匹配笔记" else "暂无笔记",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textMuted,
-                    )
+                    if (activeSpaceFilter != null && searchQuery.isBlank()) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Groups,
+                                contentDescription = null,
+                                tint = colors.accent.copy(alpha = 0.72f),
+                                modifier = Modifier.size(30.dp),
+                            )
+                            Text(
+                                text = "暂无笔记",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textMuted,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { showCreateSheet = true },
+                                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.accent,
+                                        contentColor = colors.onAccent,
+                                    ),
+                                ) {
+                                    Text("新建")
+                                }
+                                if (loadCandidateNotesForSpace != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val sp = activeSpaceFilter
+                                            scope.launch {
+                                                batchAddCandidates = loadCandidateNotesForSpace(sp.id)
+                                                batchAddSpaceTarget = sp
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                                    ) {
+                                        Text("移入笔记", color = colors.accent)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = if (trashedOnly) "废纸篓为空" else if (searchQuery.isNotBlank()) "未找到匹配笔记" else "暂无笔记",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textMuted,
+                        )
+                    }
                 }
             } else {
                 LazyColumn(
@@ -718,10 +837,13 @@ fun NoteListScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(displayItems, key = { it.first.id }) { (summary, snippet, matchSource) ->
+                        val cardSpaceName = if (!summary.trashed) summary.notebookId?.let { spaceNameById[it] } else null
                         NoteCard(
                             summary = summary,
                             snippet = snippet,
                             matchSource = matchSource,
+                            spaceName = cardSpaceName,
+                            inSpaceFilter = activeSpaceFilter != null && summary.notebookId == activeSpaceFilter.id,
                             selectedTag = selectedTag,
                             onTagClick = { clickedTag ->
                                 onSelectTag(if (clickedTag == selectedTag) null else clickedTag)
@@ -815,6 +937,53 @@ fun NoteListScreen(
                 )
                 if (!target.trashed) {
                     if (!target.noteLocked) {
+                        val curSpaceName = target.notebookId?.let { spaceNameById[it] }
+                        val spaceRowLabel = when {
+                            spaceNotebooks.size == 1 && curSpaceName != null -> "移出空间"
+                            curSpaceName != null -> "切换空间"
+                            else -> "加入空间"
+                        }
+                        ListItem(
+                            headlineContent = {
+                                Text(spaceRowLabel, style = MaterialTheme.typography.bodyLarge, color = colors.accent)
+                            },
+                            leadingContent = {
+                                Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent)
+                            },
+                            trailingContent = if (curSpaceName != null || spaceNotebooks.size == 1) {
+                                {
+                                    Surface(
+                                        shape = RoundedCornerShape(RunNoteRadii.pill),
+                                        color = colors.accentSoft,
+                                    ) {
+                                        Text(
+                                            text = curSpaceName ?: spaceNotebooks[0].name,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                .widthIn(max = 96.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            modifier = Modifier.clickable {
+                                actionNote = null
+                                when {
+                                    spaceNotebooks.isEmpty() -> onOpenSpacesTab(true)
+                                    spaceNotebooks.size == 1 -> {
+                                        val nextSpace = if (target.notebookId == spaceNotebooks[0].id) null else spaceNotebooks[0].id
+                                        onMoveNoteToSpace(target.id, nextSpace)
+                                    }
+                                    else -> spacePickerNote = target
+                                }
+                            },
+                        )
                         SheetActionRow(Icons.Rounded.Share, "分享与同步", colors.accent) {
                             actionNote = null
                             onShareNote(target)
@@ -936,9 +1105,28 @@ fun NoteListScreen(
         )
     }
 
+    spacePickerNote?.let { target ->
+        SpacePickerSheet(
+            spaces = spaceNotebooks,
+            currentNotebookId = target.notebookId,
+            onSelectSpace = { sid -> onMoveNoteToSpace(target.id, sid) },
+            onCreateSpace = { onOpenSpacesTab(true) },
+            onDismiss = { spacePickerNote = null },
+        )
+    }
+
+    batchAddSpaceTarget?.let { sp ->
+        QuickAddNotesToSpaceSheet(
+            spaceName = sp.name,
+            candidates = batchAddCandidates,
+            onConfirm = { noteIds -> onBatchAddNotesToSpace(sp.id, noteIds) },
+            onDismiss = { batchAddSpaceTarget = null },
+        )
+    }
+
     if (showNotebookManage) {
         NotebookManageSheet(
-            notebooks = notebooks,
+            notebooks = localNotebooks,
             onAddNotebook = onAddNotebook,
             onRenameNotebook = onRenameNotebook,
             onDeleteNotebook = onDeleteNotebook,
@@ -1165,6 +1353,8 @@ private fun NoteCard(
     summary: NoteSummary,
     snippet: String,
     matchSource: String? = null,
+    spaceName: String? = null,
+    inSpaceFilter: Boolean = false,
     selectedTag: String? = null,
     onTagClick: (String) -> Unit = {},
     onClick: () -> Unit,
@@ -1172,6 +1362,7 @@ private fun NoteCard(
     onQuickShare: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
+    val inSpace = !spaceName.isNullOrBlank()
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1179,10 +1370,24 @@ private fun NoteCard(
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,
-            ),
+            )
+            .drawWithContent {
+                drawContent()
+                if (inSpace) {
+                    val barW = 3.dp.toPx()
+                    val insetY = 10.dp.toPx()
+                    val barH = (size.height - insetY * 2f).coerceAtLeast(12.dp.toPx())
+                    drawRoundRect(
+                        color = colors.accent,
+                        topLeft = Offset(0f, insetY),
+                        size = Size(barW, barH),
+                        cornerRadius = CornerRadius(barW, barW),
+                    )
+                }
+            },
         shape = RoundedCornerShape(RunNoteRadii.card),
         color = colors.bgSurface,
-        border = BorderStroke(1.dp, colors.borderSubtle),
+        border = BorderStroke(1.dp, if (inSpace) colors.accent.copy(alpha = 0.25f) else colors.borderSubtle),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -1218,6 +1423,34 @@ private fun NoteCard(
                             )
                         }
                     }
+                    if (inSpace && !inSpaceFilter) {
+                        Surface(
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            color = colors.accentSoft,
+                            border = BorderStroke(0.5.dp, colors.accent.copy(alpha = 0.28f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Groups,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                                Text(
+                                    text = spaceName!!,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 84.dp),
+                                )
+                            }
+                        }
+                    }
                     if (summary.noteLocked) {
                         Icon(
                             imageVector = Icons.Outlined.Lock,
@@ -1242,7 +1475,7 @@ private fun NoteCard(
                             modifier = Modifier.size(14.dp),
                         )
                     }
-                    if (summary.syncBadge != "none") {
+                    if (summary.syncBadge == "dirty" || (!inSpace && summary.syncBadge != "none")) {
                         val dotColor = if (summary.syncBadge == "dirty") colors.amber else colors.success
                         Box(
                             modifier = Modifier

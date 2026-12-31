@@ -9,8 +9,8 @@ val appVersionName: String = rootProject.file("VERSION")
     .takeIf { it.isFile }
     ?.readText()
     ?.trim()
-    ?.ifEmpty { "4.9.22" }
-    ?: "4.9.22"
+    ?.ifEmpty { "4.9.23" }
+    ?: "4.9.23"
 
 android {
     namespace = "com.yellowdking.runnote"
@@ -20,8 +20,8 @@ android {
         applicationId = "com.yellowdking.runnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 63
-        versionName = "4.9.22"
+        versionCode = 64
+        versionName = "4.9.23"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

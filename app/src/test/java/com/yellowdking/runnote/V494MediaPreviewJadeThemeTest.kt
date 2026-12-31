@@ -86,10 +86,10 @@ class V494MediaPreviewJadeThemeTest {
     fun previewGesturesNoCloseXDownloadAndJadeIceThemeAreWiredInV494() {
         val root = resolveProjectRoot()
 
-        assertEquals("4.9.22", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.23", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 63"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.22""""))
+        assertTrue(gradleSrc.contains("versionCode = 64"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.23""""))
         assertTrue(gradleSrc.contains("enableV1Signing = true"))
         assertTrue(gradleSrc.contains("enableV2Signing = true"))
         assertTrue(gradleSrc.contains("enableV3Signing = true"))
