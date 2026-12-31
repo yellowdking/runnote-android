@@ -25,6 +25,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
+import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
 import okhttp3.Headers
 import okhttp3.MediaType
@@ -115,9 +116,11 @@ internal object SyncTransportTls {
         sharedClient: OkHttpClient?,
     ): OkHttpClient {
         val builder = (sharedClient?.newBuilder() ?: OkHttpClient.Builder())
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .writeTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 25, TimeUnit.SECONDS))
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .followSslRedirects(false)

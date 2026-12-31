@@ -33,6 +33,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -113,6 +114,8 @@ class SyncTransport(
 
         httpClient = SyncTransportTls.buildOkHttpClient(scheme, normalizedTlsMode, validatedPins, sharedHttpClient)
         sseHttpClient = httpClient.newBuilder()
+            .connectionPool(ConnectionPool(2, 45, TimeUnit.SECONDS))
+            .pingInterval(15, TimeUnit.SECONDS)
             .readTimeout(SSE_READ_IDLE_TIMEOUT_SEC, TimeUnit.SECONDS)
             .build()
     }
@@ -496,6 +499,7 @@ class SyncTransport(
             httpClient.dispatcher.cancelAll()
             sseHttpClient.dispatcher.cancelAll()
             httpClient.connectionPool.evictAll()
+            sseHttpClient.connectionPool.evictAll()
             httpClient.dispatcher.executorService.shutdown()
         }
     }
@@ -510,7 +514,7 @@ class SyncTransport(
     companion object {
         const val CLIENT_AGENT_HEADER: String = "synctool-kotlin/1.0"
         private const val MAX_CONTROL_RESPONSE_BYTES: Int = 4 * 1024 * 1024
-        private const val SSE_READ_IDLE_TIMEOUT_SEC: Long = 60L
+        private const val SSE_READ_IDLE_TIMEOUT_SEC: Long = 35L
         internal const val MAX_CALIBRATED_OFFSET_SEC: Long = 365L * 86_400L
         private val METHODS_REQUIRING_BODY = setOf("POST", "PUT", "PATCH")
 

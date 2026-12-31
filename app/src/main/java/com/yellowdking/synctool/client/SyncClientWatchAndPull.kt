@@ -34,6 +34,7 @@ internal suspend fun SyncClient.watchInboxInternal(
         ?: (transport.relayAuthUnixNow() - 1L).coerceAtLeast(0L)
     val seenItems = LinkedHashSet<String>()
     var usePoll = false
+    var sseConsecFailures = 0
     var pollCyclesSinceSse = 0
     var healed404 = false
     var backoffMs = 250L
@@ -65,6 +66,7 @@ internal suspend fun SyncClient.watchInboxInternal(
                     opts = mailboxAuthOpts(st, acceptSse = true),
                 ) { httpResp ->
                     healed404 = false
+                    sseConsecFailures = 0
                     backoffMs = 250L
                     transport.consumeSseStream(httpResp) { ev ->
                         when (ev.event) {
@@ -100,24 +102,30 @@ internal suspend fun SyncClient.watchInboxInternal(
                 ) {
                     throw se
                 }
-                usePoll = true
-                pollCyclesSinceSse = 0
+                sseConsecFailures++
+                if (sseConsecFailures >= 2) {
+                    usePoll = true
+                    pollCyclesSinceSse = 0
+                }
                 delayWithRetryAfter(se, backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(5_000L)
+                backoffMs = (backoffMs * 2).coerceAtMost(3_000L)
                 continue
             }
 
             if (!gotReconnect && System.currentTimeMillis() - streamStartMs < 1_000L) {
-                usePoll = true
-                pollCyclesSinceSse = 0
+                sseConsecFailures++
+                if (sseConsecFailures >= 2) {
+                    usePoll = true
+                    pollCyclesSinceSse = 0
+                }
                 delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(5_000L)
+                backoffMs = (backoffMs * 2).coerceAtMost(3_000L)
             }
             continue
         }
 
-        // Long-Poll fallback (periodically re-attempts SSE every 6 cycles)
-        val pollPath = "/v1/mailboxes/${st.mailboxKeys.mailboxId}/events?mode=poll&wait_sec=20&since_ts=$querySince"
+        // Short Long-Poll fallback (returns to SSE quickly after 2 cycles)
+        val pollPath = "/v1/mailboxes/${st.mailboxKeys.mailboxId}/events?mode=poll&wait_sec=10&since_ts=$querySince"
         val resp = try {
             transport.doControl("GET", pollPath, opts = mailboxAuthOpts(st))
         } catch (ce: CancellationException) {
@@ -159,8 +167,9 @@ internal suspend fun SyncClient.watchInboxInternal(
             sinceTs = out.serverTs
         }
         pollCyclesSinceSse++
-        if (pollCyclesSinceSse >= 6) {
+        if (pollCyclesSinceSse >= 2) {
             usePoll = false
+            sseConsecFailures = 0
             pollCyclesSinceSse = 0
         }
     }

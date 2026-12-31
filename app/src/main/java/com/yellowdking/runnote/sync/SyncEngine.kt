@@ -165,6 +165,11 @@ class SyncEngine(
         _relayEpoch.value = _relayEpoch.value + 1
     }
 
+    suspend fun reconnectAfterResume() {
+        resetActiveClientInternal()
+        bumpRelayEpoch()
+    }
+
     internal suspend fun getOrCreateClientInternal(forceRecreate: Boolean = false): SyncClient =
         getOrCreateClient(forceRecreate)
 

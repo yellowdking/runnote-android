@@ -271,6 +271,12 @@ class MainActivity : ComponentActivity() {
         }
         isPrivacyShieldVisible = false
         if (bg > 0L && curUnlocked) {
+            val awayMs = SystemClock.elapsedRealtime() - bg
+            if (awayMs >= 8_000L) {
+                saveCoordinator.scope.launch(Dispatchers.IO) {
+                    runCatching { syncEngine.reconnectAfterResume() }
+                }
+            }
             foregroundTrigger++
         }
     }

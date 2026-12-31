@@ -195,70 +195,83 @@ internal class PeerPullCoordinator(
             if (ParcelCodec.isPullControlSchema(schema)) {
                 if (!processingPullIds.add(preview.itemId)) continue
                 try {
-                    val rec = runCatching {
-                        client.fetchParcel(
-                            itemId = preview.itemId,
-                            appId = RelayConfig.SYNCTOOL_APP_ID,
-                            autoAck = true,
-                        )
-                    }.getOrNull() ?: continue
-                    try {
-                        if (senderId.isEmpty() || !isActivePairedDevice(senderId)) continue
-                        val op = inline?.get("op")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        when (op) {
-                            "catalog_req" -> handleCatalogReq(senderId, inline)
-                            "note_req" -> handleNoteReq(senderId, inline)
-                            "catalog_resp" -> {
-                                val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                val expectedDev = catalogTargets[reqId]
-                                val doc = if (expectedDev == null || expectedDev == senderId) decodeCatalogBlob(rec) else null
-                                if (reqId.isNotEmpty() && doc != null) {
-                                    catalogWaiters[reqId]?.complete(doc)
-                                }
-                            }
-                            "note_batch" -> {
-                                val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                val expectedDev = activeNotePulls[reqId]
-                                if (reqId.isNotEmpty() && vault.isUnlocked && expectedDev != null && expectedDev == senderId) {
-                                    engine.observeVerifiedSenderManifest(rec.manifest)
-                                    val batchRes = PeerPullBatchCodec.importNoteBatchParcel(
-                                        vault = vault,
-                                        received = rec,
-                                        senderIsPaired = true,
-                                    )
-                                    keyStore.recordDeviceTransfer(senderId, System.currentTimeMillis() / 1000L)
-                                    if (batchRes.presentAssetIds.isNotEmpty()) {
-                                        keyStore.recordPeerKnownAssets(senderId, batchRes.presentAssetIds)
+                    val op = inline?.get("op")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (manifest.blobs.isEmpty()) {
+                        // Zero-blob control frames (`catalog_req`, `note_req`, `pull_done`) already have verified manifest from listInbox!
+                        // Dispatch immediately BEFORE ack to cut round-trip latency in half.
+                        try {
+                            if (senderId.isNotEmpty() && isActivePairedDevice(senderId)) {
+                                when (op) {
+                                    "catalog_req" -> handleCatalogReq(senderId, inline)
+                                    "note_req" -> handleNoteReq(senderId, inline)
+                                    "pull_done" -> {
+                                        val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                        val expectedDev = activeNotePulls[reqId]
+                                        if (reqId.isNotEmpty() && (expectedDev == null || expectedDev == senderId)) {
+                                            pullDoneMeta[reqId] = PullDoneInfo(
+                                                senderId = senderId,
+                                                sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                                skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                            )
+                                            pullSignals[reqId]?.trySend(Unit)
+                                        }
                                     }
-                                    val bucket = pullImported.computeIfAbsent(reqId) { ArrayList() }
-                                    synchronized(bucket) { bucket.addAll(batchRes.results) }
-                                    val isFinal = inline?.get("isFinal")?.jsonPrimitive?.booleanOrNull == true
-                                    if (isFinal) {
-                                        val totalGot = synchronized(bucket) { bucket.size }
-                                        pullDoneMeta[reqId] = PullDoneInfo(
-                                            senderId = senderId,
-                                            sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: totalGot,
-                                            skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
-                                        )
-                                    }
-                                    pullSignals[reqId]?.trySend(Unit)
                                 }
                             }
-                            "pull_done" -> {
-                                val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                val expectedDev = activeNotePulls[reqId]
-                                if (reqId.isNotEmpty() && (expectedDev == null || expectedDev == senderId)) {
-                                    pullDoneMeta[reqId] = PullDoneInfo(
-                                        senderId = senderId,
-                                        sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: 0,
-                                        skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
-                                    )
-                                    pullSignals[reqId]?.trySend(Unit)
-                                }
-                            }
+                        } finally {
+                            burnPreviewBestEffort(client, preview)
                         }
-                    } finally {
-                        ParcelCodec.cleanupReceivedParcel(rec, tempDir)
+                    } else {
+                        val rec = runCatching {
+                            client.fetchParcel(
+                                itemId = preview.itemId,
+                                appId = RelayConfig.SYNCTOOL_APP_ID,
+                                autoAck = true,
+                            )
+                        }.getOrNull() ?: continue
+                        try {
+                            if (senderId.isEmpty() || !isActivePairedDevice(senderId)) continue
+                            when (op) {
+                                "catalog_resp" -> {
+                                    val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                    val expectedDev = catalogTargets[reqId]
+                                    val doc = if (expectedDev == null || expectedDev == senderId) decodeCatalogBlob(rec) else null
+                                    if (reqId.isNotEmpty() && doc != null) {
+                                        catalogWaiters[reqId]?.complete(doc)
+                                    }
+                                }
+                                "note_batch" -> {
+                                    val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                    val expectedDev = activeNotePulls[reqId]
+                                    if (reqId.isNotEmpty() && vault.isUnlocked && expectedDev != null && expectedDev == senderId) {
+                                        engine.observeVerifiedSenderManifest(rec.manifest)
+                                        val batchRes = PeerPullBatchCodec.importNoteBatchParcel(
+                                            vault = vault,
+                                            received = rec,
+                                            senderIsPaired = true,
+                                        )
+                                        keyStore.recordDeviceTransfer(senderId, System.currentTimeMillis() / 1000L)
+                                        if (batchRes.presentAssetIds.isNotEmpty()) {
+                                            keyStore.recordPeerKnownAssets(senderId, batchRes.presentAssetIds)
+                                        }
+                                        val bucket = pullImported.computeIfAbsent(reqId) { ArrayList() }
+                                        synchronized(bucket) { bucket.addAll(batchRes.results) }
+                                        val isFinal = inline?.get("isFinal")?.jsonPrimitive?.booleanOrNull == true
+                                        if (isFinal) {
+                                            val totalGot = synchronized(bucket) { bucket.size }
+                                            pullDoneMeta[reqId] = PullDoneInfo(
+                                                senderId = senderId,
+                                                sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: totalGot,
+                                                skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                            )
+                                        }
+                                        pullSignals[reqId]?.trySend(Unit)
+                                    }
+                                }
+                            }
+                        } finally {
+                            ParcelCodec.cleanupReceivedParcel(rec, tempDir)
+                        }
                     }
                 } finally {
                     processingPullIds.remove(preview.itemId)

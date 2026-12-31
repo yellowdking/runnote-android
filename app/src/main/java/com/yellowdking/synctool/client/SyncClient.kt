@@ -78,6 +78,8 @@ class SyncClient(
 
     // Tracks verified (msgId, createdAt) for two-step fetchParcel(..., autoAck=false) -> ackItem(itemId)
     internal val pendingAckItems = ConcurrentHashMap<String, Pair<String, Long>>()
+    @Volatile
+    private var cachedCaps: Pair<Long, RelayCaps>? = null
 
     val relayProfile: RelayProfile
         get() = transport.profile
@@ -196,6 +198,11 @@ class SyncClient(
     }
 
     suspend fun capabilities(): RelayCaps = withActiveCall {
+        val nowMs = System.currentTimeMillis()
+        val hit = cachedCaps
+        if (hit != null && (nowMs - hit.first) < 300_000L) {
+            return@withActiveCall hit.second
+        }
         val resp = transport.doControl("GET", "/v1/caps")
         val parsed = try {
             ManifestCodec.json.decodeFromString(
@@ -211,6 +218,7 @@ class SyncClient(
             )
         }
         checkCertRotation(parsed.certExpiresAt, parsed.certRotateRecommended)
+        cachedCaps = nowMs to parsed
         parsed
     }
 
