@@ -9,6 +9,7 @@ import com.yellowdking.synctool.envelope.ReceivedBlob
 import com.yellowdking.synctool.envelope.ReceivedParcel
 import com.yellowdking.synctool.envelope.SenderInfo
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
