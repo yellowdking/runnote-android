@@ -520,18 +520,30 @@ private fun RunNoteApp(
 
     suspend fun refreshInboxBadge() {
         if (!vaultStatus.unlocked) return
-        syncEngine.listInbox().onSuccess { items ->
-            inboxCount = items.size
+        val inboxRes = syncEngine.listInbox()
+        val inviteCount = runCatching { syncEngine.listSpaces().invites.size }.getOrDefault(0)
+        inboxRes.onSuccess { items ->
+            inboxCount = items.size + inviteCount
+        }.onFailure {
+            if (inviteCount > 0) inboxCount = inviteCount
         }
     }
 
     fun scheduleAutoPushIfNeeded(summary: NoteSummary) {
-        if (!summary.autoPush || summary.syncBadge != "dirty") return
+        val isSpaceNote = summary.notebookId?.trim()?.lowercase()?.startsWith("space_") == true && !summary.noteLocked
+        val isAutoPeer = summary.autoPush && summary.syncBadge == "dirty"
+        if (!isSpaceNote && !isAutoPeer) return
         autoPushJobs.remove(summary.id)?.cancel()
         autoPushJobs[summary.id] = scope.launch {
-            delay(5_000L)
+            delay(if (isSpaceNote) 3_000L else 5_000L)
             if (!vault.isUnlocked) return@launch
-            val pushed = runCatching { syncEngine.pushAutoPeersForNote(summary.id) }.getOrDefault(0)
+            var pushed = 0
+            if (isSpaceNote) {
+                pushed += runCatching { syncEngine.pushSpaceNote(summary.id) }.getOrDefault(0)
+            }
+            if (isAutoPeer) {
+                pushed += runCatching { syncEngine.pushAutoPeersForNote(summary.id) }.getOrDefault(0)
+            }
             if (pushed > 0 && vault.isUnlocked) {
                 refreshData()
             }
@@ -823,6 +835,7 @@ private fun RunNoteApp(
             refreshData()
             withContext(Dispatchers.IO) {
                 runCatching { syncEngine.consumeAndReconnectAfterResume() }
+                runCatching { syncEngine.reconcileSpaces() }
             }
             refreshInboxBadge()
             if (route is AppRoute.List) {
@@ -927,6 +940,7 @@ private fun RunNoteApp(
             refreshData()
             withContext(Dispatchers.IO) {
                 runCatching { syncEngine.consumeAndReconnectAfterResume() }
+                runCatching { syncEngine.reconcileSpaces() }
             }
             refreshInboxBadge()
         }
@@ -942,6 +956,18 @@ private fun RunNoteApp(
             }
             refreshData()
             navigateTo(AppRoute.TodoBoard)
+        }
+    }
+
+    // Collect live Shared Space events (incoming invites, member changes, auto-synced notes)
+    LaunchedEffect(vaultStatus.unlocked) {
+        if (!vaultStatus.unlocked) return@LaunchedEffect
+        syncEngine.spaceEvents.collect { ev ->
+            refreshData()
+            refreshInboxBadge()
+            if (ev.kind == "invite") {
+                showError("收到共享空间邀请")
+            }
         }
     }
 
@@ -1258,6 +1284,7 @@ private fun RunNoteApp(
                             }
                             openingNote = false
                             res.onSuccess { created ->
+                                scheduleAutoPushIfNeeded(com.yellowdking.runnote.data.makeNoteSummary(created))
                                 latestEditedNotes[created.id] = created
                                 editorMountToken++
                                 refreshData()
@@ -1317,7 +1344,12 @@ private fun RunNoteApp(
                                     runCatching { vault.deleteNote(summary.id, permanent) }
                                 }
                             }
-                            res.onSuccess { refreshData() }
+                            res.onSuccess {
+                                if (!permanent && summary.notebookId?.trim()?.lowercase()?.startsWith("space_") == true) {
+                                    scope.launch(Dispatchers.IO) { runCatching { syncEngine.pushSpaceNote(summary.id) } }
+                                }
+                                refreshData()
+                            }
                                 .onFailure { showError(it.message ?: "删除失败") }
                         }
                     },
@@ -1328,7 +1360,12 @@ private fun RunNoteApp(
                                     runCatching { vault.restoreNote(summary.id) }
                                 }
                             }
-                            res.onSuccess { refreshData() }
+                            res.onSuccess {
+                                if (summary.notebookId?.trim()?.lowercase()?.startsWith("space_") == true) {
+                                    scope.launch(Dispatchers.IO) { runCatching { syncEngine.pushSpaceNote(summary.id) } }
+                                }
+                                refreshData()
+                            }
                                 .onFailure { showError(it.message ?: "恢复失败") }
                         }
                     },

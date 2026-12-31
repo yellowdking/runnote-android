@@ -100,8 +100,11 @@ object ParcelCodec {
         return clean in CONTROL_SCHEMAS
     }
 
-    fun isPullControlSchema(schema: String?): Boolean =
-        schema?.trim()?.lowercase() == RelayConfig.SYNCTOOL_PULL_SCHEMA
+    fun isSpaceControlSchema(schema: String?): Boolean =
+        schema?.trim()?.lowercase() == RelayConfig.SYNCTOOL_SPACE_SCHEMA
+
+    fun isLegacyPullSchema(schema: String?): Boolean =
+        schema?.trim()?.lowercase() == "runnote.pull.v1"
 
     fun encodeProfileUnpairParcel(
         deviceId: String,
@@ -575,6 +578,8 @@ object ParcelCodec {
         deleteTempFiles: Boolean = false,
         rootTempDir: File? = null,
         senderIsPaired: Boolean = true,
+        forceNotebookId: String? = null,
+        forceTrashed: Boolean? = null,
     ): IncomingMergeResult? {
         try {
             if (isProfileControlSchema(received.manifest.schema)) return null
@@ -618,11 +623,15 @@ object ParcelCodec {
                 }
             }
 
-            val normalizedNote = if (baseNote.type == "text") {
+            val baseNormalized = if (baseNote.type == "text") {
                 baseNote.copy(content = com.yellowdking.runnote.data.sanitizeTextNoteContent(baseNote.content))
             } else {
                 baseNote
             }
+            val normalizedNote = baseNormalized.copy(
+                notebookId = forceNotebookId?.takeIf { it.isNotBlank() } ?: baseNormalized.notebookId,
+                trashed = forceTrashed ?: baseNormalized.trashed,
+            )
 
             val candidateAssetIds = if (inlineMeta.allAssetIds.isNotEmpty()) {
                 inlineMeta.allAssetIds + inlineMeta.reusedAssetIds + collectNoteAssetIds(normalizedNote)

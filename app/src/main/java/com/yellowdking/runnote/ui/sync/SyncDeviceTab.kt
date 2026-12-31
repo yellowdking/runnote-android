@@ -43,7 +43,6 @@ internal fun SyncDeviceTabContent(
     onPairAcceptInputChange: (String) -> Unit,
     onScanPairQr: () -> Unit,
     onSubmitPairAccept: () -> Unit,
-    onPullFromDevice: (PairedDevice) -> Unit,
     onRevokeDevice: (PairedDevice) -> Unit,
 ) {
     val colors = RunNoteTheme.colors
@@ -115,19 +114,11 @@ internal fun SyncDeviceTabContent(
                                 Text(dev.platform, style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
                             }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(
-                                onClick = { onPullFromDevice(dev) },
-                                enabled = !busy,
-                            ) {
-                                Text("获取", color = colors.accent)
-                            }
-                            IconButton(
-                                onClick = { onRevokeDevice(dev) },
-                                enabled = !busy,
-                            ) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除", tint = colors.danger)
-                            }
+                        IconButton(
+                            onClick = { onRevokeDevice(dev) },
+                            enabled = !busy,
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除", tint = colors.danger)
                         }
                     }
                 }

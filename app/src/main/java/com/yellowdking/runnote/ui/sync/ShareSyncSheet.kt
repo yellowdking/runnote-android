@@ -80,6 +80,7 @@ import com.yellowdking.runnote.sync.PairedDevice
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.sync.RelayMode
 import com.yellowdking.runnote.sync.RelayStatus
+import com.yellowdking.runnote.sync.SpacesSnapshot
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.NoteTypeBadge
 import com.yellowdking.runnote.ui.components.PillToggleGroup
@@ -118,6 +119,7 @@ fun ShareSyncSheet(
 
     var devices by remember { mutableStateOf<List<PairedDevice>>(emptyList()) }
     var inbox by remember { mutableStateOf<List<InboxItem>>(emptyList()) }
+    var spacesSnapshot by remember { mutableStateOf(SpacesSnapshot(emptyList(), emptyList())) }
     var autoPushPeers by remember { mutableStateOf<Set<String>>(emptySet()) }
     var inboxRefreshing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -138,7 +140,6 @@ fun ShareSyncSheet(
 
     var liveIncomingPreview by remember { mutableStateOf<IncomingNotePreview?>(null) }
     var lastReceivedSummary by remember { mutableStateOf<NoteSummary?>(null) }
-    var pullTargetDevice by remember { mutableStateOf<PairedDevice?>(null) }
     var showWebShareDialog by remember { mutableStateOf(false) }
 
     // Responder SAS display (Android displays 6 digits, zero second click needed)
@@ -186,6 +187,10 @@ fun ShareSyncSheet(
         }
         syncEngine.listInbox().onSuccess { items ->
             inbox = items
+        }
+        spacesSnapshot = runCatching { syncEngine.listSpaces() }.getOrDefault(SpacesSnapshot(emptyList(), emptyList()))
+        if (noteToShare == null && spacesSnapshot.invites.isNotEmpty() && activeTab == "inbox" && inbox.isEmpty()) {
+            activeTab = "spaces"
         }
     }
 
@@ -591,10 +596,11 @@ fun ShareSyncSheet(
                 }
             }
 
-            // Unified function tabs: 发送 / 接收 / 设备
+            // Unified function tabs: 发送 / 接收 / 空间 / 设备
             val tabs = buildList {
                 if (noteToShare != null) add("send" to "发送")
                 add("inbox" to if (inbox.isNotEmpty()) "接收 (${inbox.size})" else "接收")
+                add("spaces" to if (spacesSnapshot.invites.isNotEmpty()) "空间 (${spacesSnapshot.invites.size})" else "空间")
                 add("pair" to "设备")
             }
             PillToggleGroup(
@@ -604,6 +610,92 @@ fun ShareSyncSheet(
             )
 
             when (activeTab) {
+                "spaces" -> {
+                    SharedSpaceTabContent(
+                        spaces = spacesSnapshot.spaces,
+                        invites = spacesSnapshot.invites,
+                        devices = devices,
+                        busy = busy,
+                        onCreateSpace = { name, devIds ->
+                            scope.launch {
+                                busy = true
+                                val res = syncEngine.createSpace(name, "#4B8B78", devIds)
+                                busy = false
+                                res.onSuccess {
+                                    postStatus(if (devIds.isNotEmpty()) "已创建并发送邀请" else "已创建")
+                                    onNotesChanged()
+                                    refreshAll(preservePing = true)
+                                }.onFailure { err ->
+                                    postStatus(err.message ?: "创建失败", isErr = true)
+                                }
+                            }
+                        },
+                        onRespondInvite = { spaceId, accept ->
+                            scope.launch {
+                                busy = true
+                                val res = syncEngine.respondSpaceInvite(spaceId, accept)
+                                busy = false
+                                res.onSuccess { joined ->
+                                    postStatus(if (joined) "已加入" else "已拒绝")
+                                    onNotesChanged()
+                                    refreshAll(preservePing = true)
+                                }.onFailure { err ->
+                                    postStatus(err.message ?: "操作失败", isErr = true)
+                                }
+                            }
+                        },
+                        onInviteDevices = { spaceId, devIds ->
+                            scope.launch {
+                                busy = true
+                                val res = syncEngine.inviteToSpace(spaceId, devIds)
+                                busy = false
+                                res.onSuccess {
+                                    postStatus("已发送邀请")
+                                    refreshAll(preservePing = true)
+                                }.onFailure { err ->
+                                    postStatus(err.message ?: "邀请失败", isErr = true)
+                                }
+                            }
+                        },
+                        onRemoveMember = { spaceId, memberId ->
+                            scope.launch {
+                                busy = true
+                                val res = syncEngine.leaveSpace(spaceId, memberId)
+                                busy = false
+                                res.onSuccess {
+                                    postStatus("已移除")
+                                    refreshAll(preservePing = true)
+                                }.onFailure { err ->
+                                    postStatus(err.message ?: "移除失败", isErr = true)
+                                }
+                            }
+                        },
+                        onReconcileSpace = { spaceId ->
+                            scope.launch {
+                                busy = true
+                                syncEngine.reconcileSpaces(spaceId)
+                                busy = false
+                                postStatus("已同步")
+                                onNotesChanged()
+                                refreshAll(preservePing = true)
+                            }
+                        },
+                        onLeaveSpace = { spaceId ->
+                            scope.launch {
+                                busy = true
+                                val res = syncEngine.leaveSpace(spaceId)
+                                busy = false
+                                res.onSuccess {
+                                    postStatus("已退出空间")
+                                    onNotesChanged()
+                                    refreshAll(preservePing = true)
+                                }.onFailure { err ->
+                                    postStatus(err.message ?: "退出失败", isErr = true)
+                                }
+                            }
+                        },
+                    )
+                }
                 "send" -> if (noteToShare != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (devices.isEmpty()) {
@@ -982,7 +1074,6 @@ fun ShareSyncSheet(
                         onSubmitPairAccept = {
                             runStrictPairAccept(pairAcceptInput) { pairAcceptInput = "" }
                         },
-                        onPullFromDevice = { dev -> pullTargetDevice = dev },
                         onRevokeDevice = { dev ->
                             scope.launch {
                                 syncEngine.revokeDevice(dev.deviceId)
@@ -994,26 +1085,6 @@ fun ShareSyncSheet(
                 }
             }
         }
-    }
-
-    pullTargetDevice?.let { dev ->
-        PeerPullDialog(
-            device = dev,
-            syncEngine = syncEngine,
-            onPulled = { count, skipped ->
-                when {
-                    count > 1 -> postStatus("已获取 $count 篇")
-                    count == 1 -> postStatus("已获取")
-                    skipped > 0 -> postStatus("所选笔记不可获取")
-                }
-                if (count > 0) onNotesChanged()
-                scope.launch { refreshAll(preservePing = true) }
-            },
-            onDismiss = {
-                pullTargetDevice = null
-                scope.launch { refreshAll(preservePing = true) }
-            },
-        )
     }
 
     if (showWebShareDialog && noteToShare != null) {

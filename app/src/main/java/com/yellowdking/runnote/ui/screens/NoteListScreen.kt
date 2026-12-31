@@ -583,12 +583,21 @@ fun NoteListScreen(
                             onSelectNotebook(if (selected) null else nb.id)
                         },
                         leadingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(parseHexColor(nb.color, colors.accent)),
-                            )
+                            if (nb.id.startsWith("space_")) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sync,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(parseHexColor(nb.color, colors.accent)),
+                                )
+                            }
                         },
                         label = { Text(nb.name) },
                         shape = RoundedCornerShape(RunNoteRadii.pill),

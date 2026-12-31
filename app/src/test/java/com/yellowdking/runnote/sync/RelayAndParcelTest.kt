@@ -1064,20 +1064,29 @@ class RelayAndParcelTest {
     }
 
     @Test
-    fun lockedVaultSilentPullExcludesPrivacyLockedAndTrashedNotesAndStrictPurposeRejectsMismatch() = runBlocking {
-        val passDir = File(tempDir, "locked_pull_vault").apply { mkdirs() }
+    fun strictPurposeRejectsMismatchAndPrivacyLockBlockedFromSharedSpace() = runBlocking {
+        val passDir = File(tempDir, "space_guard_vault").apply { mkdirs() }
         val passVault = VaultManager(passDir, kdfIterations = 2_000)
         passVault.initVault("password", "Master123!")
 
-        val normalNote = passVault.createNote(type = "text", title = "公开笔记")
-        val trashedNote = passVault.createNote(type = "text", title = "回收站笔记")
-        passVault.deleteNote(trashedNote.id, permanent = false)
+        val spaceId = "space_0123456789abcdef"
+        passVault.ensureSpaceNotebook(spaceId, "工作共享", "#4B8B78")
+        assertTrue(passVault.getConfig().notebooks.any { it.id == spaceId && it.name == "工作共享" })
+
+        val normalNote = passVault.createNote(type = "text", title = "空间笔记", notebookId = spaceId)
         val lockedNote = passVault.createNote(type = "text", title = "隐私笔记")
         passVault.setNoteLock(lockedNote.id, "Secret99!")
 
-        val eng = SyncEngine(passVault, File(tempDir, "sync_locked_tmp").apply { mkdirs() })
+        // Moving a privacy-locked note into a shared space MUST be hard-rejected!
+        val lockedDoc = passVault.getNote(lockedNote.id)
+        assertTrue(runCatching { passVault.saveNote(lockedDoc.copy(notebookId = spaceId)) }.isFailure)
+
+        // Manifest entries list only non-locked notes inside the space
+        val entries = passVault.listSpaceManifestEntries(spaceId)
+        assertEquals(listOf(normalNote.id), entries.map { it.id })
+
+        val eng = SyncEngine(passVault, File(tempDir, "sync_guard_tmp").apply { mkdirs() })
         try {
-            // Strict separation: pairAccept rejects oneshot URI, recvOneshot rejects pair URI!
             val badPair = eng.pairAccept("synctool://oneshot?r=ABCD1234&m=1&v=1#s=0123456789abcdefghijkl")
             assertTrue(badPair.isFailure)
             assertTrue(badPair.exceptionOrNull()?.message?.contains("接收页") == true)
@@ -1098,324 +1107,88 @@ class RelayAndParcelTest {
                 recordPeer = false,
             )
             assertTrue(incoming.note.syncMeta.peers.isEmpty())
-
-            // Lock vault with preserveBgSync = true: UI vault is locked, bg catalog/note read works & hides locked/trashed!
-            passVault.lock(preserveBgSync = true)
-            assertFalse(passVault.isUnlocked)
-            assertTrue(passVault.hasBgSyncAccess)
-            assertTrue(runCatching { passVault.listNotes() }.isFailure)
-
-            val catIds = passVault.bgListPullableCatalog().map { it.id }.toSet()
-            assertTrue(normalNote.id in catIds)
-            assertFalse(trashedNote.id in catIds)
-            assertFalse(lockedNote.id in catIds)
-
-            assertEquals("公开笔记", passVault.bgGetPullableNote(normalNote.id).first.title)
-            assertTrue(runCatching { passVault.bgGetPullableNote(lockedNote.id) }.isFailure)
-            assertTrue(runCatching { passVault.bgGetPullableNote(trashedNote.id) }.isFailure)
-
-            // forceClearMemory wipes bgSyncDek completely
-            passVault.forceClearMemory()
-            assertFalse(passVault.hasBgSyncAccess)
-            assertTrue(runCatching { passVault.bgListPullableCatalog() }.isFailure)
         } finally {
             eng.close()
         }
     }
 
     @Test
-    fun lockedVaultBgAssetReadAndCatalogContentHashAndPeerLastHashParity() = runBlocking {
-        val passDir = File(tempDir, "locked_asset_vault").apply { mkdirs() }
-        val passVault = VaultManager(passDir, kdfIterations = 2_000)
-        passVault.initVault("password", "Master123!")
+    fun sharedSpaceEncryptedStorePersistenceTrashSyncAndPeerRevokeCleanup() = runBlocking {
+        val devA = "a".repeat(32)
+        val dir = File(tempDir, "space_store_vault").apply { mkdirs() }
+        val v = VaultManager(dir, kdfIterations = 2_000).apply { initVault("password", "Pass123!") }
+        val sid = "space_abcdef0123456789"
+        val ks = VaultKeyStore(v)
 
+        ks.putSharedSpace(
+            SharedSpaceRecord(
+                id = sid,
+                name = "日常共享",
+                color = "#4B8B78",
+                ownerDeviceId = devA,
+                createdAt = 1_798_700_000L,
+                members = mapOf(devA to SharedSpaceMember(devA, "润记 Windows", "windows", "active", 1_798_700_000L)),
+            )
+        )
+        ks.putIncomingSpaceInvite(
+            IncomingSpaceInvite(
+                spaceId = "space_1111222233334444",
+                name = "待同意空间",
+                color = "#5B7C99",
+                fromDeviceId = devA,
+                fromLabel = "润记 Windows",
+                fromPlatform = "windows",
+                receivedAt = 1_798_700_001L,
+            )
+        )
+
+        // Reload keystore from encrypted sync_state.enc -> both space & invite survive intact
+        val ks2 = VaultKeyStore(v)
+        val (spaces, invites) = ks2.getSpacesSnapshot()
+        assertEquals("日常共享", spaces[sid]?.name)
+        assertEquals("active", spaces[sid]?.members?.get(devA)?.status)
+        assertEquals("待同意空间", invites["space_1111222233334444"]?.name)
+
+        // Incoming space note pins notebookId = sid and syncs trashed=true cleanly even when content hash is unchanged!
+        v.ensureSpaceNotebook(sid, "日常共享", "#4B8B78")
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
-        val (aid, _) = passVault.saveAsset(pngBytes, "image/png")
-        val merged = passVault.applyIncomingSyncNote(
+        val (aid, _) = v.saveAsset(pngBytes, "image/png")
+        val first = v.applyIncomingSyncNote(
             incomingNote = com.yellowdking.runnote.data.Note(
-                id = "cross-plat-hash-1",
+                id = "sp-note-1",
                 type = "text",
-                title = "跨端哈希与附件",
-                updatedAt = "2026-12-30T10:00:00Z",
+                title = "空间共享笔记",
+                notebookId = sid,
+                updatedAt = "2026-12-31T10:00:00Z",
                 content = kotlinx.serialization.json.buildJsonObject {
-                    put("markdown", kotlinx.serialization.json.JsonPrimitive("![img](asset://$aid)"))
+                    put("markdown", kotlinx.serialization.json.JsonPrimitive("hello ![img](asset://$aid)"))
                 },
             ),
-            senderId = "a".repeat(32),
+            senderId = devA,
             senderLabel = "润记 Windows",
             senderPlatform = "windows",
-            incomingRev = 2,
-            incomingContentHash = "deadbeef".repeat(8),
+            incomingRev = 1,
             recordPeer = true,
         )
-        assertTrue(merged.summary.contentHash.isNotBlank())
-        assertEquals("deadbeef".repeat(8), merged.summary.syncedPeers.firstOrNull()?.peerLastHash)
+        assertEquals(sid, first.note.notebookId)
+        assertFalse(first.note.trashed)
 
-        // Lock preserving bg sync -> bgListPullableCatalog exposes contentHash and bgGetAssetBytes decrypts attachment
-        passVault.lock(preserveBgSync = true)
-        assertFalse(passVault.isUnlocked)
-        val bgCat = passVault.bgListPullableCatalog()
-        val entry = bgCat.first { it.id == "cross-plat-hash-1" }
-        assertTrue(entry.contentHash.isNotBlank())
-        val (rawBytes, mime) = passVault.bgGetAssetBytes(aid)
-        assertArrayEquals(pngBytes, rawBytes)
-        assertEquals("image/png", mime)
-
-        // Desktop catalog.json wire format decodes cleanly into RemoteCatalogDoc
-        val desktopJson = """{"version":1,"reqId":"req_1","deviceId":"${"a".repeat(32)}","deviceLabel":"润记 Windows","notes":[{"id":"cross-plat-hash-1","title":"跨端哈希与附件","type":"text","updatedAt":"2026-12-30T10:00:00Z","rev":2,"contentHash":"${"deadbeef".repeat(8)}","tags":["work"]}]}"""
-        val decodedDoc = com.yellowdking.runnote.data.RunNoteJson.decodeFromString(RemoteCatalogDoc.serializer(), desktopJson)
-        assertEquals(1, decodedDoc.notes.size)
-        assertEquals("deadbeef".repeat(8), decodedDoc.notes[0].contentHash)
-
-        // Relay epoch increments when relay settings change
-        passVault.unlock("Master123!")
-        val eng = SyncEngine(passVault, File(tempDir, "sync_epoch_tmp").apply { mkdirs() })
-        try {
-            val e0 = eng.relayEpoch.value
-            eng.useDefaultRelay()
-            assertTrue(eng.relayEpoch.value > e0)
-        } finally {
-            eng.close()
-        }
-    }
-
-    @Test
-    fun twoVaultEndToEndLockedPeerPullAttachmentsStateTransitionsAndUnpair() = runBlocking {
-        val devA = "a".repeat(32)
-        val dirA = File(tempDir, "e2e_vault_a").apply { mkdirs() }
-        val dirB = File(tempDir, "e2e_vault_b").apply { mkdirs() }
-        val vaultA = VaultManager(dirA, kdfIterations = 2_000).apply { initVault("password", "PassA123!") }
-        val vaultB = VaultManager(dirB, kdfIterations = 2_000).apply { initVault("password", "PassB456!") }
-
-        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 10, 20, 30, 40, 50)
-        val (aid, _) = vaultA.saveAsset(pngBytes, "image/png")
-        val openNote = vaultA.createNote(
-            type = "text",
-            title = "双库端到端笔记",
-            content = kotlinx.serialization.json.buildJsonObject {
-                put("markdown", kotlinx.serialization.json.JsonPrimitive("初始正文\n\n![img](asset://$aid)"))
-            },
+        val trashedMerge = v.applyIncomingSyncNote(
+            incomingNote = first.note.copy(trashed = true, updatedAt = "2026-12-31T10:05:00Z"),
+            senderId = devA,
+            senderLabel = "润记 Windows",
+            senderPlatform = "windows",
+            incomingRev = 1,
+            recordPeer = true,
         )
-        val secretNote = vaultA.createNote(type = "text", title = "绝密笔记")
-        vaultA.setNoteLock(secretNote.id, "Lock999!")
-        val trashNote = vaultA.createNote(type = "text", title = "回收站笔记")
-        vaultA.deleteNote(trashNote.id, permanent = false)
+        assertTrue(trashedMerge.note.trashed)
+        assertEquals(sid, trashedMerge.note.notebookId)
 
-        // 1. Lock Vault A preserving bg read-only sync -> UI blocked, bg catalog hides secret & trashed
-        vaultA.lock(preserveBgSync = true)
-        assertFalse(vaultA.isUnlocked)
-        assertTrue(vaultA.hasBgSyncAccess)
-        assertTrue(runCatching { vaultA.listNotes() }.isFailure)
-        val cat1 = vaultA.bgListPullableCatalog()
-        val cat1Ids = cat1.map { it.id }.toSet()
-        assertTrue(openNote.id in cat1Ids)
-        assertFalse(secretNote.id in cat1Ids)
-        assertFalse(trashNote.id in cat1Ids)
-        val cat1Open = cat1.first { it.id == openNote.id }
-        assertTrue(cat1Open.contentHash.isNotBlank())
-
-        // Helper to transfer note from locked Vault A to unlocked Vault B using real ParcelCodec
-        fun transferNoteFromLockedA(noteId: String, reqId: String, paired: Boolean): com.yellowdking.runnote.data.IncomingMergeResult {
-            val (note, ocrText) = vaultA.bgGetPullableNote(noteId)
-            val encoded = ParcelCodec.encodeNoteParcel(
-                note = note,
-                ocrText = ocrText,
-                originDeviceId = devA,
-                assetLoader = { id -> runCatching { vaultA.bgGetAssetBytes(id) }.getOrNull() },
-                pullReqId = reqId,
-            )
-            assertEquals(reqId, encoded.inlineMeta.pullReqId)
-            val stageDir = File(tempDir, "stage_$reqId").apply { mkdirs() }
-            val receivedBlobs = encoded.parcelInput.blobs.mapIndexed { idx, bi ->
-                val f = File(stageDir, bi.name)
-                val raw = bi.openStream().first.use { it.readBytes() }
-                f.writeBytes(raw)
-                ReceivedBlob(
-                    descriptor = BlobDescriptor(
-                        partId = idx + 1,
-                        role = bi.role,
-                        name = bi.name,
-                        mime = bi.mime,
-                        size = f.length(),
-                        sha256 = com.yellowdking.runnote.data.sha256Hex(raw),
-                        key = "A".repeat(43),
-                    ),
-                    safeFile = f,
-                    safeName = bi.name,
-                )
-            }
-            val manifest = Manifest(
-                msgId = reqId.padEnd(32, '0').take(32),
-                appId = encoded.parcelInput.appId,
-                schema = encoded.parcelInput.schema,
-                createdAt = System.currentTimeMillis() / 1000L,
-                sender = SenderInfo(deviceId = devA, label = "润记 Windows", platform = "windows"),
-                inlinePayload = encoded.parcelInput.inlinePayload,
-                blobs = emptyList(),
-            )
-            val rec = ReceivedParcel(itemId = "itm_$reqId", manifest = manifest, blobs = receivedBlobs)
-            return ParcelCodec.importReceivedParcel(
-                vault = vaultB,
-                received = rec,
-                deleteTempFiles = true,
-                rootTempDir = tempDir,
-                senderIsPaired = paired,
-            )!!
-        }
-
-        // 2. Pull openNote + PNG attachment from locked Vault A -> Vault B gets exact bytes, top sortOrder & SYNCED state
-        val merged1 = transferNoteFromLockedA(openNote.id, "req_e2e_1", paired = true)
-        assertEquals("created", merged1.action)
-        val (bPng, bMime) = vaultB.getAssetBytes(aid)
-        assertArrayEquals(pngBytes, bPng)
-        assertEquals("image/png", bMime)
-        val bNotes1 = vaultB.listNotes()
-        val bUnpinned1 = bNotes1.filterNot { it.pinned }
-        assertEquals(openNote.id, bUnpinned1.first().id)
-        val bSum1 = bNotes1.first { it.id == openNote.id }
-        assertTrue(
-            bSum1.contentHash == cat1Open.contentHash ||
-                bSum1.syncedPeers.any { it.lastSyncedHash == cat1Open.contentHash || it.peerLastHash == cat1Open.contentHash }
-        )
-
-        // 3. Vault A unlocks, edits openNote, locks again -> catalog hash changes (UPDATED) -> Vault B pulls fast-forward -> SYNCED
-        vaultA.unlock("PassA123!")
-        val curA = vaultA.getNote(openNote.id)
-        vaultA.saveNote(
-            curA.copy(
-                content = kotlinx.serialization.json.buildJsonObject {
-                    put("markdown", kotlinx.serialization.json.JsonPrimitive("更新后正文\n\n![img](asset://$aid)"))
-                }
-            )
-        )
-        vaultA.lock(preserveBgSync = true)
-        val cat2Open = vaultA.bgListPullableCatalog().first { it.id == openNote.id }
-        assertFalse(cat1Open.contentHash == cat2Open.contentHash)
-        assertFalse(
-            bSum1.contentHash == cat2Open.contentHash ||
-                bSum1.syncedPeers.any { it.lastSyncedHash == cat2Open.contentHash || it.peerLastHash == cat2Open.contentHash }
-        )
-
-        val merged2 = transferNoteFromLockedA(openNote.id, "req_e2e_2", paired = true)
-        assertEquals("updated", merged2.action)
-        assertTrue(vaultB.getNote(openNote.id).content.toString().contains("更新后正文"))
-        val bSum2 = vaultB.listNotes().first { it.id == openNote.id }
-        assertTrue(
-            bSum2.contentHash == cat2Open.contentHash ||
-                bSum2.syncedPeers.any { it.lastSyncedHash == cat2Open.contentHash || it.peerLastHash == cat2Open.contentHash }
-        )
-
-        // 4. Unpaired one-shot transfer NEVER populates syncMeta.peers
-        val oneshotNote = vaultA.run {
-            unlock("PassA123!")
-            createNote(type = "text", title = "单次分享不配对").also { lock(preserveBgSync = true) }
-        }
-        val mergedOneshot = transferNoteFromLockedA(oneshotNote.id, "req_oneshot_1", paired = false)
-        assertTrue(mergedOneshot.note.syncMeta.peers.isEmpty())
-
-        // 5. Mutual unpair clears bg sync key immediately -> locked Vault A rejects all further bg reads
-        vaultA.clearBgSyncKey()
-        assertFalse(vaultA.hasBgSyncAccess)
-        assertTrue(runCatching { vaultA.bgListPullableCatalog() }.isFailure)
-        assertTrue(runCatching { vaultA.bgGetPullableNote(openNote.id) }.isFailure)
-    }
-
-    @Test
-    fun noteBatchMultiNoteDeduplicatesSharedAssetAndMatchesDesktopWireFormat() = runBlocking {
-        val devA = "a".repeat(32)
-        val dirA = File(tempDir, "batch_vault_a").apply { mkdirs() }
-        val dirB = File(tempDir, "batch_vault_b").apply { mkdirs() }
-        val vaultA = VaultManager(dirA, kdfIterations = 2_000).apply { initVault("password", "PassA123!") }
-        val vaultB = VaultManager(dirB, kdfIterations = 2_000).apply { initVault("password", "PassB456!") }
-
-        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6)
-        val (aid, _) = vaultA.saveAsset(pngBytes, "image/png")
-        val ids = (1..3).map { idx ->
-            vaultA.createNote(
-                type = "text",
-                title = "批量笔记 $idx",
-                content = kotlinx.serialization.json.buildJsonObject {
-                    put("markdown", kotlinx.serialization.json.JsonPrimitive("第 $idx 篇\n\n![img](asset://$aid)"))
-                },
-            ).id
-        }
-        val lockedNote = vaultA.createNote(type = "text", title = "加锁跳过")
-        vaultA.setNoteLock(lockedNote.id, "Lock123!")
-        vaultA.lock(preserveBgSync = true)
-
-        val plan = PeerPullBatchCodec.buildNoteBatchPlan(
-            noteIds = ids + lockedNote.id,
-            noteLoader = { nid -> runCatching { vaultA.bgGetPullableNote(nid) }.getOrNull() },
-            assetLoader = { id -> runCatching { vaultA.bgGetAssetBytes(id) }.getOrNull() },
-            knownAssetIds = emptySet(),
-        )
-        assertEquals(1, plan.chunks.size)
-        assertEquals(3, plan.chunks[0].items.size)
-        assertEquals(1, plan.chunks[0].assets.size)
-        assertEquals(1, plan.skippedCount)
-
-        val parcel = PeerPullBatchCodec.encodeBatchParcel(
-            reqId = "req_batch_1",
-            chunk = plan.chunks[0],
-            batchIndex = 0,
-            batchTotal = 1,
-            sentCountAfter = 3,
-            skippedCount = plan.skippedCount,
-            isFinal = true,
-        )
-        assertEquals(RelayConfig.SYNCTOOL_PULL_SCHEMA, parcel.schema)
-        assertEquals("note_batch", parcel.inlinePayload?.get("op")?.let { (it as kotlinx.serialization.json.JsonPrimitive).content })
-        // 1 batch.json + 1 deduplicated asset blob!
-        assertEquals(2, parcel.blobs.size)
-
-        val stageDir = File(tempDir, "stage_batch_1").apply { mkdirs() }
-        val receivedBlobs = parcel.blobs.mapIndexed { idx, bi ->
-            val f = File(stageDir, bi.name)
-            val raw = bi.openStream().first.use { it.readBytes() }
-            f.writeBytes(raw)
-            ReceivedBlob(
-                descriptor = BlobDescriptor(
-                    partId = idx + 1,
-                    role = bi.role,
-                    name = bi.name,
-                    mime = bi.mime,
-                    size = f.length(),
-                    sha256 = com.yellowdking.runnote.data.sha256Hex(raw),
-                    key = "A".repeat(43),
-                ),
-                safeFile = f,
-                safeName = bi.name,
-            )
-        }
-        val manifest = Manifest(
-            msgId = "b".repeat(32),
-            appId = parcel.appId,
-            schema = parcel.schema,
-            createdAt = System.currentTimeMillis() / 1000L,
-            sender = SenderInfo(deviceId = devA, label = "润记 Windows", platform = "windows"),
-            inlinePayload = parcel.inlinePayload,
-            blobs = emptyList(),
-        )
-        val imported = PeerPullBatchCodec.importNoteBatchParcel(
-            vault = vaultB,
-            received = ReceivedParcel("itm_b1", manifest, receivedBlobs),
-            senderIsPaired = true,
-        )
-        assertEquals(3, imported.results.size)
-        assertEquals(listOf(aid), imported.presentAssetIds)
-        val (bPng, bMime) = vaultB.getAssetBytes(aid)
-        assertArrayEquals(pngBytes, bPng)
-        assertEquals("image/png", bMime)
-        for (nid in ids) {
-            assertTrue(vaultB.getNote(nid).syncMeta.peers.containsKey(devA))
-        }
-
-        // Verify Desktop's exact batch.json wire format decodes cleanly
-        val desktopBatchJson = """{"version":1,"reqId":"req_d1","items":[{"note":{"id":"n_desk_1","type":"text","title":"桌面发来","content":{"html":"<p>hi</p>","markdown":"hi","embeds":[]}},"meta":{"noteId":"n_desk_1","title":"桌面发来","noteType":"text","rev":2,"contentHash":"${"ab".repeat(32)}","localContentHash":"${"cd".repeat(32)}","baseHash":"","updatedAt":"2026-12-31T00:00:00Z","allAssetIds":[],"reusedAssetIds":[],"ocrText":"","ocrAssetIds":[]}}],"assets":[]}"""
-        val decoded = com.yellowdking.runnote.data.RunNoteJson.decodeFromString(NoteBatchDoc.serializer(), desktopBatchJson)
-        assertEquals(1, decoded.items.size)
-        assertEquals("n_desk_1", decoded.items[0].note.id)
-        assertEquals("cd".repeat(32), decoded.items[0].meta.localContentHash)
+        // Unpairing peer removes them from all spaces and pending invites
+        ks2.removePeerFromSpaces(devA)
+        val (spacesAfter, invitesAfter) = ks2.getSpacesSnapshot()
+        assertTrue(spacesAfter[sid]?.members.orEmpty().isEmpty())
+        assertTrue(invitesAfter.isEmpty())
     }
 
     @Test

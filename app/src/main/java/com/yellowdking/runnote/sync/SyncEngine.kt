@@ -103,7 +103,8 @@ class SyncEngine(
     }
 
     internal val keyStore = VaultKeyStore(vault)
-    internal val peerPull = PeerPullCoordinator(vault, keyStore, tempDir, this)
+    internal val sharedSpaces = SharedSpaceCoordinator(vault, keyStore, tempDir, this)
+    val spaceEvents = sharedSpaces.spaceEvents
     private val deviceManager = SyncDeviceManager(vault, keyStore, this)
     private val relayManager = SyncRelayManager(keyStore, this)
     private val clientMutex = Mutex()
@@ -347,11 +348,25 @@ class SyncEngine(
         runCatching { keyStore.listDevices().isNotEmpty() }.getOrDefault(false)
     }
 
-    suspend fun fetchPeerCatalog(deviceId: String): Result<PeerCatalogResult> =
-        peerPull.fetchPeerCatalog(deviceId)
+    suspend fun listSpaces(): SpacesSnapshot = sharedSpaces.listSpaces()
 
-    suspend fun pullPeerNotes(deviceId: String, noteIds: List<String>): Result<PeerPullNotesResult> =
-        peerPull.pullPeerNotes(deviceId, noteIds)
+    suspend fun createSpace(name: String, color: String = "#4B8B78", deviceIds: List<String> = emptyList()): Result<SharedSpaceRecord> =
+        sharedSpaces.createSpace(name, color, deviceIds)
+
+    suspend fun inviteToSpace(spaceId: String, deviceIds: List<String>): Result<Int> =
+        sharedSpaces.inviteToSpace(spaceId, deviceIds)
+
+    suspend fun respondSpaceInvite(spaceId: String, accept: Boolean): Result<Boolean> =
+        sharedSpaces.respondSpaceInvite(spaceId, accept)
+
+    suspend fun leaveSpace(spaceId: String, targetDeviceId: String = ""): Result<Unit> =
+        sharedSpaces.leaveSpace(spaceId, targetDeviceId)
+
+    suspend fun pushSpaceNote(noteId: String): Int =
+        sharedSpaces.pushSpaceNote(noteId)
+
+    suspend fun reconcileSpaces(spaceId: String? = null): Int =
+        sharedSpaces.reconcileSpaces(spaceId)
 
     suspend fun createWebShare(
         noteId: String,
@@ -377,7 +392,7 @@ class SyncEngine(
         runCatching {
             val client = getOrCreateClient()
             val previews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
-            val remaining = peerPull.processInboxPreviews(client, previews)
+            val remaining = sharedSpaces.processInboxPreviews(client, previews)
             remaining.size
         }.getOrDefault(0)
     }
@@ -747,7 +762,7 @@ class SyncEngine(
                     try {
                         observeVerifiedSenderManifest(received.manifest)
                         val sid = received.manifest.sender.deviceId.trim().lowercase()
-                        val isPaired = sid.isNotEmpty() && peerPull.isActivePairedDevice(sid)
+                        val isPaired = sid.isNotEmpty() && sharedSpaces.isActivePairedDevice(sid)
                         val merged = ParcelCodec.importReceivedParcel(
                             vault = vault,
                             received = received,
@@ -790,7 +805,7 @@ class SyncEngine(
         try {
             val client = getOrCreateClient()
             val rawPreviews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
-            val previews = peerPull.processInboxPreviews(client, rawPreviews)
+            val previews = sharedSpaces.processInboxPreviews(client, rawPreviews)
             val items = ArrayList<InboxItem>()
             for (preview in previews) {
                 val inline = preview.manifest.inlinePayload
@@ -838,7 +853,7 @@ class SyncEngine(
             )
             try {
                 observeVerifiedSenderManifest(received.manifest)
-                if (ParcelCodec.isProfileControlSchema(received.manifest.schema) || ParcelCodec.isPullControlSchema(received.manifest.schema)) {
+                if (ParcelCodec.isProfileControlSchema(received.manifest.schema) || ParcelCodec.isSpaceControlSchema(received.manifest.schema) || ParcelCodec.isLegacyPullSchema(received.manifest.schema)) {
                     runCatching { client.ackItem(itemId) }
                     return@withContext Result.failure(IllegalStateException("控制帧已同步"))
                 }

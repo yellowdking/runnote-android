@@ -1302,6 +1302,10 @@ class VaultManager internal constructor(
                 null
             }
 
+            val normalizedLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock)
+            if (normalizedLock != null && note.notebookId?.trim()?.lowercase()?.startsWith("space_") == true) {
+                throw SecurityException("隐私锁笔记不可移入共享空间")
+            }
             val cleanBase = note.copy(
                 schemaVersion = 2,
                 type = ntype,
@@ -1312,7 +1316,7 @@ class VaultManager internal constructor(
                 updatedAt = now,
                 sortOrder = sortVal,
                 conflictOf = note.conflictOf ?: existingDisk?.conflictOf,
-                noteLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock),
+                noteLock = normalizedLock,
             )
 
             val prevSync = normalizeSyncMeta(existingDisk?.syncMeta ?: note.syncMeta, existingDisk ?: cleanBase)
@@ -1827,42 +1831,37 @@ class VaultManager internal constructor(
         }
     }
 
-    /** Read-only pullable note catalog (strictly excludes trashed and privacy-locked notes; works while UI-locked). */
-    fun bgListPullableCatalog(): List<NoteSummary> = lock.withLock {
-        withBgSyncDek { key ->
-            val entries: Collection<NoteSummary> = if (dek != null && index.isNotEmpty()) {
-                index.values
-            } else if (indexFile.isFile) {
-                runCatching {
-                    VaultCrypto.decryptJson<IndexEnvelope>(indexFile.readBytes(), key, VaultCrypto.KIND_INDEX, "index").notes.values
-                }.getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
-            entries
-                .filter { !it.trashed && !it.noteLocked && SAFE_ID_REGEX.matches(it.id) }
-                .sortedByDescending { it.updatedAt }
+    /** Ensure a Shared Space notebook exists in config (creating or updating its display name). */
+    fun ensureSpaceNotebook(spaceId: String, name: String, color: String = "#4B8B78"): Unit = lock.withLock {
+        if (!isUnlocked) return@withLock
+        val cleanId = spaceId.trim().lowercase()
+        val cleanName = name.trim().take(48).ifEmpty { "共享空间" }
+        val cleanColor = color.trim().ifEmpty { "#4B8B78" }
+        val list = config.notebooks.toMutableList()
+        val idx = list.indexOfFirst { it.id == cleanId }
+        val changed = if (idx >= 0) {
+            if (list[idx].name != cleanName) {
+                list[idx] = list[idx].copy(name = cleanName)
+                true
+            } else false
+        } else {
+            list.add(Notebook(id = cleanId, name = cleanName, color = cleanColor))
+            true
+        }
+        if (changed) {
+            config = config.copy(notebooks = list)
+            persistConfig()
         }
     }
 
-    /** Read-only single note decrypt for remote peer-pull; hard-rejects trashed or privacy-locked notes. */
-    fun bgGetPullableNote(noteId: String): Pair<Note, String> = lock.withLock {
-        withBgSyncDek { key ->
-            val cleanId = noteId.trim()
-            if (cleanId.isEmpty() || !SAFE_ID_REGEX.matches(cleanId)) {
-                throw IllegalArgumentException("找不到该笔记")
-            }
-            val file = File(notesDir, "$cleanId.rn")
-            if (!file.isFile) throw IllegalArgumentException("找不到该笔记")
-            val note = VaultCrypto.decryptJson<Note>(file.readBytes(), key, VaultCrypto.KIND_NOTE, cleanId)
-            if (note.trashed || NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null) {
-                throw SecurityException("该笔记受隐私锁保护或不可获取")
-            }
-            val ocrText = (if (dek != null) index[cleanId]?.ocrText else null)
-                ?.ifBlank { null }
-                ?: note.syncMeta.ocrText
-            note to ocrText.take(4000)
-        }
+    /** Lightweight digest entries for all non-locked notes (including trashed) belonging to [spaceId]. */
+    fun listSpaceManifestEntries(spaceId: String, limit: Int = 500): List<NoteSummary> = lock.withLock {
+        if (!isUnlocked) return@withLock emptyList()
+        val cleanId = spaceId.trim().lowercase()
+        index.values
+            .filter { it.notebookId?.trim()?.lowercase() == cleanId && !it.noteLocked && SAFE_ID_REGEX.matches(it.id) }
+            .sortedByDescending { it.updatedAt }
+            .take(limit)
     }
 
     fun bgGetAssetBytes(assetId: String): Pair<ByteArray, String> = lock.withLock {

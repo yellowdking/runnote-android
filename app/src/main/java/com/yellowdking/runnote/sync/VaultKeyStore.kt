@@ -38,6 +38,8 @@ data class PersistedSyncState(
     val deviceTransferInitialized: Boolean = false,
     val peerKnownAssets: Map<String, List<String>> = emptyMap(),
     val webShares: List<WebShareRecord> = emptyList(),
+    val sharedSpaces: Map<String, SharedSpaceRecord> = emptyMap(),
+    val incomingSpaceInvites: Map<String, IncomingSpaceInvite> = emptyMap(),
 )
 
 private val SHA256_HEX_RE = Regex("^[a-f0-9]{64}$")
@@ -75,6 +77,8 @@ class VaultKeyStore(
     private val deviceLabelUpdatedAt = LinkedHashMap<String, Long>()
     private val peerKnownAssets = LinkedHashMap<String, LinkedHashSet<String>>()
     private val webShares = ArrayList<WebShareRecord>()
+    private val sharedSpaces = LinkedHashMap<String, SharedSpaceRecord>()
+    private val incomingSpaceInvites = LinkedHashMap<String, IncomingSpaceInvite>()
     private var deviceTransferInitialized: Boolean = false
 
     private fun resetInMemoryFields() {
@@ -97,6 +101,8 @@ class VaultKeyStore(
         deviceLabelUpdatedAt.clear()
         peerKnownAssets.clear()
         webShares.clear()
+        sharedSpaces.clear()
+        incomingSpaceInvites.clear()
         deviceTransferInitialized = false
         loaded = false
         loadedEpoch = -1L
@@ -166,6 +172,16 @@ class VaultKeyStore(
                 }
                 webShares.clear()
                 webShares.addAll(state.webShares.filter { it.id.isNotBlank() })
+                sharedSpaces.clear()
+                state.sharedSpaces.forEach { (k, v) ->
+                    val cid = k.trim().lowercase()
+                    if (SharedSpaceCoordinator.isValidSpaceId(cid)) sharedSpaces[cid] = v.copy(id = cid)
+                }
+                incomingSpaceInvites.clear()
+                state.incomingSpaceInvites.forEach { (k, v) ->
+                    val cid = k.trim().lowercase()
+                    if (SharedSpaceCoordinator.isValidSpaceId(cid)) incomingSpaceInvites[cid] = v.copy(spaceId = cid)
+                }
                 deviceTransferInitialized = state.deviceTransferInitialized
             }
         }
@@ -212,6 +228,8 @@ class VaultKeyStore(
             deviceTransferInitialized = deviceTransferInitialized,
             peerKnownAssets = peerKnownAssets.mapValues { it.value.toList() },
             webShares = webShares.toList(),
+            sharedSpaces = LinkedHashMap(sharedSpaces),
+            incomingSpaceInvites = LinkedHashMap(incomingSpaceInvites),
         )
         val jsonBytes = RunNoteJson.encodeToString(state).toByteArray(StandardCharsets.UTF_8)
         try {
@@ -700,5 +718,77 @@ class VaultKeyStore(
         if (webShares.size != before) {
             persistLocked()
         }
+    }
+
+    suspend fun getSpacesSnapshot(): Pair<Map<String, SharedSpaceRecord>, Map<String, IncomingSpaceInvite>> = mutex.withLock {
+        ensureLoadedLocked()
+        LinkedHashMap(sharedSpaces) to LinkedHashMap(incomingSpaceInvites)
+    }
+
+    suspend fun getSharedSpace(spaceId: String): SharedSpaceRecord? = mutex.withLock {
+        ensureLoadedLocked()
+        sharedSpaces[spaceId.trim().lowercase()]
+    }
+
+    suspend fun putSharedSpace(record: SharedSpaceRecord) = mutex.withLock {
+        ensureLoadedLocked()
+        val cid = record.id.trim().lowercase()
+        if (!SharedSpaceCoordinator.isValidSpaceId(cid)) return@withLock
+        sharedSpaces[cid] = record.copy(id = cid)
+        persistLocked()
+    }
+
+    suspend fun deleteSharedSpace(spaceId: String) = mutex.withLock {
+        ensureLoadedLocked()
+        if (sharedSpaces.remove(spaceId.trim().lowercase()) != null) {
+            persistLocked()
+        }
+    }
+
+    suspend fun putIncomingSpaceInvite(invite: IncomingSpaceInvite) = mutex.withLock {
+        ensureLoadedLocked()
+        val cid = invite.spaceId.trim().lowercase()
+        if (!SharedSpaceCoordinator.isValidSpaceId(cid)) return@withLock
+        incomingSpaceInvites[cid] = invite.copy(spaceId = cid)
+        persistLocked()
+    }
+
+    suspend fun removeIncomingSpaceInvite(spaceId: String): IncomingSpaceInvite? = mutex.withLock {
+        ensureLoadedLocked()
+        val removed = incomingSpaceInvites.remove(spaceId.trim().lowercase())
+        if (removed != null) persistLocked()
+        removed
+    }
+
+    suspend fun removeIncomingSpaceInviteIfFrom(spaceId: String, fromDeviceId: String) = mutex.withLock {
+        ensureLoadedLocked()
+        val cid = spaceId.trim().lowercase()
+        val inv = incomingSpaceInvites[cid]
+        if (inv != null && inv.fromDeviceId.equals(fromDeviceId, ignoreCase = true)) {
+            incomingSpaceInvites.remove(cid)
+            persistLocked()
+        }
+    }
+
+    suspend fun removePeerFromSpaces(peerId: String) = mutex.withLock {
+        ensureLoadedLocked()
+        val clean = peerId.trim().lowercase()
+        if (clean.isEmpty()) return@withLock
+        var dirty = false
+        for (sid in sharedSpaces.keys.toList()) {
+            val sp = sharedSpaces[sid] ?: continue
+            if (clean in sp.members) {
+                val updated = LinkedHashMap(sp.members)
+                updated.remove(clean)
+                sharedSpaces[sid] = sp.copy(members = updated)
+                dirty = true
+            }
+        }
+        val toDrop = incomingSpaceInvites.values.filter { it.fromDeviceId.equals(clean, ignoreCase = true) }.map { it.spaceId }
+        for (sid in toDrop) {
+            incomingSpaceInvites.remove(sid)
+            dirty = true
+        }
+        if (dirty) persistLocked()
     }
 }

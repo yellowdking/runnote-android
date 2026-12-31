@@ -131,7 +131,7 @@ internal class SyncDeviceManager(
             val activeSenders: Set<String> = protectedSenderIds ?: runCatching {
                 val client = engine.getOrCreateClientInternal()
                 client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
-                    .filterNot { ParcelCodec.isProfileControlSchema(it.manifest.schema) || ParcelCodec.isPullControlSchema(it.manifest.schema) }
+                    .filterNot { ParcelCodec.isProfileControlSchema(it.manifest.schema) || ParcelCodec.isSpaceControlSchema(it.manifest.schema) || ParcelCodec.isLegacyPullSchema(it.manifest.schema) }
                     .map { it.manifest.sender.deviceId.trim().lowercase() }
                     .filter { it.isNotEmpty() }
                     .toSet()
@@ -176,7 +176,7 @@ internal class SyncDeviceManager(
         try {
             val card = keyStore.getDevice(deviceId)
             if (notifyPeer && card != null && !card.revoked) {
-                runCatching { engine.peerPull.sendDeviceUnpairBestEffort(card.deviceId) }
+                runCatching { engine.sharedSpaces.sendDeviceUnpairBestEffort(card.deviceId) }
             }
             if (card != null) {
                 revokeDeviceBestEffort(card)
@@ -185,6 +185,7 @@ internal class SyncDeviceManager(
                 runCatching { client?.revokeDevice(deviceId) }
                 keyStore.clearPeerKnownAssets(deviceId)
             }
+            runCatching { engine.sharedSpaces.removePeerFromAllSpaces(deviceId) }
             if (vault.isUnlocked) {
                 runCatching { vault.clearPeerAutoPush(deviceId) }
             }

@@ -1004,13 +1004,16 @@ internal fun mergeIncomingSyncNoteInternal(
     ) {
         val mergedAids = (localSync.ocrAssetIds + incOcrAids).distinct()
         val trashedChanged = inc.trashed != localNote.trashed
+        val spaceNb = inc.notebookId?.takeIf { it.startsWith("space_") }
+        val nbChanged = spaceNb != null && localNote.notebookId != spaceNb
         val resolvedTrashedAt = if (inc.trashed) {
             inc.trashedAt?.takeIf { it.isNotBlank() } ?: localNote.trashedAt?.takeIf { it.isNotBlank() } ?: utcNowIso()
         } else {
             null
         }
-        val updated = if (trashedChanged) {
+        val updated = if (trashedChanged || nbChanged) {
             localNote.copy(
+                notebookId = spaceNb ?: localNote.notebookId,
                 trashed = inc.trashed,
                 trashedAt = resolvedTrashedAt,
                 pinned = if (inc.trashed) false else localNote.pinned,
@@ -1033,7 +1036,7 @@ internal fun mergeIncomingSyncNoteInternal(
             s
         }
         return IncomingMergeResult(
-            action = if (trashedChanged) "updated" else "unchanged",
+            action = if (trashedChanged || nbChanged) "updated" else "unchanged",
             note = getNoteFn(cleanId),
             summary = summary,
         )
@@ -1052,7 +1055,9 @@ internal fun mergeIncomingSyncNoteInternal(
         } else {
             null
         }
+        val spaceNb = inc.notebookId?.takeIf { it.startsWith("space_") }
         val mergedNoteBase = localNote.copy(
+            notebookId = spaceNb ?: localNote.notebookId,
             title = inc.title.trim().ifEmpty { localNote.title },
             tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
             content = inc.content,
