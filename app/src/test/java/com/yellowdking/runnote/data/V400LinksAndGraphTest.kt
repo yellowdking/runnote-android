@@ -339,29 +339,13 @@ class V400LinksAndGraphTest {
             title = "独立草图",
         )
 
-        val graph = NoteLinkGraphEngine.buildKnowledgeGraph(vm)
-        assertEquals(4, graph.nodes.size)
-        // Directed edges: alpha -> topo, alpha -> checklist, topo -> checklist (3 edges)
-        assertEquals(3, graph.edges.size)
+        val checklistRel = NoteLinkGraphEngine.getRelationsForNote(vm, checklist.id)
+        assertEquals(2, checklistRel.backlinks.size)
+        assertTrue(checklistRel.backlinks.any { it.sourceNoteId == alpha.id && it.kind == NoteLinkGraphEngine.KIND_WIKILINK })
+        assertTrue(checklistRel.backlinks.any { it.sourceNoteId == topo.id && it.kind == NoteLinkGraphEngine.KIND_NODE_MOUNT && it.viaNodeLabel == "核心网关" })
 
-        val nodeById = graph.nodes.associateBy { it.id }
-        assertEquals(2, nodeById.getValue(alpha.id).outDegree)
-        assertEquals(0, nodeById.getValue(alpha.id).inDegree)
-        assertEquals(2, nodeById.getValue(alpha.id).degree)
-
-        assertEquals(1, nodeById.getValue(topo.id).outDegree)
-        assertEquals(1, nodeById.getValue(topo.id).inDegree)
-        assertEquals(2, nodeById.getValue(topo.id).degree)
-
-        assertEquals(0, nodeById.getValue(checklist.id).outDegree)
-        assertEquals(2, nodeById.getValue(checklist.id).inDegree)
-        assertEquals(2, nodeById.getValue(checklist.id).degree)
-
-        assertEquals(0, nodeById.getValue(isolated.id).degree)
-
-        val mountEdge = graph.edges.first { it.sourceId == topo.id && it.targetId == checklist.id }
-        assertEquals(NoteLinkGraphEngine.KIND_NODE_MOUNT, mountEdge.kind)
-        assertEquals("核心网关", mountEdge.viaNodeLabel)
+        val isolatedRel = NoteLinkGraphEngine.getRelationsForNote(vm, isolated.id)
+        assertTrue(isolatedRel.outgoing.isEmpty() && isolatedRel.backlinks.isEmpty())
 
         vm.forceClearMemory()
     }

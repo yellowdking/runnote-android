@@ -1262,13 +1262,16 @@ class RelayAndParcelTest {
             )!!
         }
 
-        // 2. Pull openNote + PNG attachment from locked Vault A -> Vault B gets exact bytes & SYNCED state
+        // 2. Pull openNote + PNG attachment from locked Vault A -> Vault B gets exact bytes, top sortOrder & SYNCED state
         val merged1 = transferNoteFromLockedA(openNote.id, "req_e2e_1", paired = true)
         assertEquals("created", merged1.action)
         val (bPng, bMime) = vaultB.getAssetBytes(aid)
         assertArrayEquals(pngBytes, bPng)
         assertEquals("image/png", bMime)
-        val bSum1 = vaultB.listNotes().first { it.id == openNote.id }
+        val bNotes1 = vaultB.listNotes()
+        val bUnpinned1 = bNotes1.filterNot { it.pinned }
+        assertEquals(openNote.id, bUnpinned1.first().id)
+        val bSum1 = bNotes1.first { it.id == openNote.id }
         assertTrue(
             bSum1.contentHash == cat1Open.contentHash ||
                 bSum1.syncedPeers.any { it.lastSyncedHash == cat1Open.contentHash || it.peerLastHash == cat1Open.contentHash }

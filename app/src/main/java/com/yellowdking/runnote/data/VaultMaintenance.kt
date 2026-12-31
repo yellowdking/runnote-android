@@ -956,7 +956,7 @@ internal fun mergeIncomingSyncNoteInternal(
     val noteFile = File(notesDir, "$cleanId.rn")
 
     if (!noteFile.isFile) {
-        val created = createNoteInternalFn(inc, incOcrText, false)
+        val created = createNoteInternalFn(inc.copy(sortOrder = Double.NaN), incOcrText, false)
         val savedHash = computeNoteContentHash(created)
         val peerRec = SyncPeerInfo(
             label = senderLabel.ifBlank { "已配对设备" },

@@ -152,7 +152,6 @@ fun NoteListScreen(
     onRestoreNote: (NoteSummary) -> Unit,
     onEmptyTrash: () -> Unit = {},
     onOpenTodoBoard: () -> Unit = {},
-    onOpenKnowledgeGraph: () -> Unit = {},
     onOpenQuickCapture: () -> Unit = {},
     onOpenSync: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -230,18 +229,6 @@ fun NoteListScreen(
                                 }
                             }
                         }
-                    }
-
-                    IconButton(
-                        onClick = onOpenKnowledgeGraph,
-                        enabled = !openingNote,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Hub,
-                            contentDescription = "图谱",
-                            tint = colors.info,
-                        )
                     }
 
                     IconButton(

@@ -1001,7 +1001,7 @@ class VaultManager internal constructor(
             val ntype = if (NoteBlockRegistry.isValidNoteType(raw.type)) raw.type else "text"
             val now = utcNowIso()
             val nid = if (raw.id.isNotBlank() && SAFE_ID_REGEX.matches(raw.id)) raw.id else UUID.randomUUID().toString()
-            val sortVal = if (raw.sortOrder == 0.0 && index.isNotEmpty() && raw.createdAt.isBlank()) {
+            val sortVal = if (raw.sortOrder.isNaN() || (raw.sortOrder == 0.0 && index.isNotEmpty() && raw.createdAt.isBlank())) {
                 nextTopSortOrder(raw.pinned)
             } else {
                 raw.sortOrder

@@ -78,7 +78,6 @@ import com.yellowdking.runnote.ui.editors.VoiceNoteEditor
 import com.yellowdking.runnote.ui.quick.QUICK_MODE_TEXT
 import com.yellowdking.runnote.ui.quick.QuickCapturePanel
 import com.yellowdking.runnote.ui.screens.AuthScreen
-import com.yellowdking.runnote.ui.screens.KnowledgeGraphScreen
 import com.yellowdking.runnote.ui.screens.NoteListScreen
 import com.yellowdking.runnote.ui.screens.SettingsScreen
 import com.yellowdking.runnote.ui.screens.TodoBoardScreen
@@ -104,7 +103,6 @@ import java.io.File
 private sealed interface AppRoute {
     data object List : AppRoute
     data object TodoBoard : AppRoute
-    data object KnowledgeGraph : AppRoute
     data class Editor(val note: Note) : AppRoute
     data object Settings : AppRoute
 }
@@ -322,7 +320,6 @@ private fun RunNoteApp(
     var savedRouteKind by rememberSaveable { mutableStateOf("list") }
     var savedNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var returnToTodoFromEditor by rememberSaveable { mutableStateOf(false) }
-    var returnToGraphFromEditor by rememberSaveable { mutableStateOf(false) }
     val editorBackStack = remember { mutableStateListOf<String>() }
     var route by remember { mutableStateOf<AppRoute>(AppRoute.List) }
     var editorMountToken by remember { mutableIntStateOf(0) }
@@ -368,16 +365,10 @@ private fun RunNoteApp(
                 savedRouteKind = "list"
                 savedNoteId = null
                 returnToTodoFromEditor = false
-                returnToGraphFromEditor = false
                 editorBackStack.clear()
             }
             is AppRoute.TodoBoard -> {
                 savedRouteKind = "todo"
-                savedNoteId = null
-                editorBackStack.clear()
-            }
-            is AppRoute.KnowledgeGraph -> {
-                savedRouteKind = "graph"
                 savedNoteId = null
                 editorBackStack.clear()
             }
@@ -549,7 +540,7 @@ private fun RunNoteApp(
         res.fold(
             onSuccess = { summary ->
                 scheduleAutoPushIfNeeded(summary)
-                if (route is AppRoute.List || route is AppRoute.TodoBoard || route is AppRoute.KnowledgeGraph) {
+                if (route is AppRoute.List || route is AppRoute.TodoBoard) {
                     latestEditedNotes.remove(updated.id)
                     refreshData()
                 } else {
@@ -832,7 +823,6 @@ private fun RunNoteApp(
                         navigateTo(AppRoute.TodoBoard)
                     }
                     savedRouteKind == "todo" -> navigateTo(AppRoute.TodoBoard)
-                    savedRouteKind == "graph" -> navigateTo(AppRoute.KnowledgeGraph)
                     savedRouteKind == "settings" -> navigateTo(AppRoute.Settings)
                     savedRouteKind == "editor" && !savedNoteId.isNullOrBlank() -> {
                         val restoredNote = withContext(Dispatchers.IO) {
@@ -1068,16 +1058,11 @@ private fun RunNoteApp(
                         navigateTo(AppRoute.Editor(prevNote))
                         refreshData()
                     } else {
-                        val fallbackDest = when {
-                            returnToGraphFromEditor -> {
-                                returnToGraphFromEditor = false
-                                AppRoute.KnowledgeGraph
-                            }
-                            returnToTodoFromEditor -> {
-                                returnToTodoFromEditor = false
-                                AppRoute.TodoBoard
-                            }
-                            else -> AppRoute.List
+                        val fallbackDest = if (returnToTodoFromEditor) {
+                            returnToTodoFromEditor = false
+                            AppRoute.TodoBoard
+                        } else {
+                            AppRoute.List
                         }
                         latestEditedNotes.remove(closingId)
                         navigateTo(fallbackDest)
@@ -1087,16 +1072,11 @@ private fun RunNoteApp(
                 return
             }
 
-            val dest = when {
-                returnToGraphFromEditor -> {
-                    returnToGraphFromEditor = false
-                    AppRoute.KnowledgeGraph
-                }
-                returnToTodoFromEditor -> {
-                    returnToTodoFromEditor = false
-                    AppRoute.TodoBoard
-                }
-                else -> AppRoute.List
+            val dest = if (returnToTodoFromEditor) {
+                returnToTodoFromEditor = false
+                AppRoute.TodoBoard
+            } else {
+                AppRoute.List
             }
             navigateTo(dest)
             scope.launch {
@@ -1345,9 +1325,6 @@ private fun RunNoteApp(
                     onOpenTodoBoard = {
                         navigateTo(AppRoute.TodoBoard)
                     },
-                    onOpenKnowledgeGraph = {
-                        navigateTo(AppRoute.KnowledgeGraph)
-                    },
                     onOpenQuickCapture = {
                         quickCaptureToken++
                         showQuickCaptureSheet = true
@@ -1444,40 +1421,7 @@ private fun RunNoteApp(
                             openingNote = false
                             res.onSuccess { full ->
                                 editorBackStack.clear()
-                                returnToGraphFromEditor = false
                                 returnToTodoFromEditor = true
-                                if (!vault.isNoteLockedEffective(full.id)) {
-                                    latestEditedNotes[full.id] = full
-                                } else {
-                                    latestEditedNotes.remove(full.id)
-                                }
-                                editorMountToken++
-                                navigateTo(AppRoute.Editor(full))
-                            }.onFailure { err ->
-                                showError(err.message ?: "打开笔记失败")
-                            }
-                        }
-                    },
-                )
-            }
-
-            is AppRoute.KnowledgeGraph -> {
-                KnowledgeGraphScreen(
-                    vault = vault,
-                    onBack = { navigateTo(AppRoute.List) },
-                    onOpenNote = { targetNoteId ->
-                        if (openingNote) return@KnowledgeGraphScreen
-                        scope.launch {
-                            openingNote = true
-                            saveCoordinator.awaitIdle()
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.getNote(targetNoteId) }
-                            }
-                            openingNote = false
-                            res.onSuccess { full ->
-                                editorBackStack.clear()
-                                returnToTodoFromEditor = false
-                                returnToGraphFromEditor = true
                                 if (!vault.isNoteLockedEffective(full.id)) {
                                     latestEditedNotes[full.id] = full
                                 } else {
