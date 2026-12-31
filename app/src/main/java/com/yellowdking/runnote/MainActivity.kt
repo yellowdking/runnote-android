@@ -420,91 +420,6 @@ private fun RunNoteApp(
         scope.launch { snackbarHostState.showSnackbar(msg) }
     }
 
-    suspend fun loadCandidateNotesForSpace(spaceId: String): List<NoteSummary> =
-        withContext(Dispatchers.IO) {
-            if (!vault.isUnlocked) return@withContext emptyList()
-            runCatching {
-                vault.listNotes(trashed = false)
-                    .filter { !it.noteLocked && it.notebookId != spaceId }
-            }.getOrDefault(emptyList())
-        }
-
-    fun moveNoteToSpace(noteId: String, targetSpaceId: String?) {
-        scope.launch {
-            saveCoordinator.awaitIdle()
-            val res = saveCoordinator.mutex.withLock {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val existing = vault.getNote(noteId)
-                        if (targetSpaceId != null && NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) != null) {
-                            throw SecurityException("已加锁")
-                        }
-                        val prevNb = existing.notebookId
-                        val updated = existing.copy(notebookId = targetSpaceId)
-                        val summary = vault.saveNote(updated)
-                        Triple(prevNb, updated, summary)
-                    }
-                }
-            }
-            res.onSuccess { (prevNb, updated, summary) ->
-                if (latestEditedNotes.containsKey(noteId)) {
-                    latestEditedNotes[noteId] = updated
-                }
-                val curRoute = route
-                if (curRoute is AppRoute.Editor && curRoute.note.id == noteId) {
-                    navigateTo(AppRoute.Editor(updated))
-                }
-                if (shareTargetNote?.id == noteId) {
-                    shareTargetNote = summary
-                }
-                refreshData()
-                val targetIsSpace = targetSpaceId?.startsWith("space_") == true
-                val prevIsSpace = prevNb?.startsWith("space_") == true
-                if (targetIsSpace) {
-                    scope.launch(Dispatchers.IO) { runCatching { syncEngine.pushSpaceNote(noteId) } }
-                    showError(if (prevIsSpace) "已切换" else "已加入")
-                } else if (prevIsSpace) {
-                    showError("已移出")
-                }
-            }.onFailure { err ->
-                showError(err.message ?: "移动失败")
-            }
-        }
-    }
-
-    fun batchAddNotesToSpace(spaceId: String, noteIds: List<String>) {
-        if (noteIds.isEmpty()) return
-        scope.launch {
-            saveCoordinator.awaitIdle()
-            var moved = 0
-            val movedIds = ArrayList<String>(noteIds.size)
-            saveCoordinator.mutex.withLock {
-                withContext(Dispatchers.IO) {
-                    for (nid in noteIds) {
-                        runCatching {
-                            val existing = vault.getNote(nid)
-                            if (NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) == null && existing.notebookId != spaceId) {
-                                val updated = existing.copy(notebookId = spaceId)
-                                vault.saveNote(updated)
-                                moved++
-                                movedIds.add(nid)
-                            }
-                        }
-                    }
-                }
-            }
-            if (moved > 0) {
-                refreshData()
-                scope.launch(Dispatchers.IO) {
-                    for (nid in movedIds) {
-                        runCatching { syncEngine.pushSpaceNote(nid) }
-                    }
-                }
-                showError("已加入 $moved 篇")
-            }
-        }
-    }
-
     fun cancelAllAutoPush() {
         autoPushJobs.values.forEach { it.cancel() }
         autoPushJobs.clear()
@@ -621,6 +536,91 @@ private fun RunNoteApp(
             inboxCount = items.size + inviteCount
         }.onFailure {
             if (inviteCount > 0) inboxCount = inviteCount
+        }
+    }
+
+    suspend fun loadCandidateNotesForSpace(spaceId: String): List<NoteSummary> =
+        withContext(Dispatchers.IO) {
+            if (!vault.isUnlocked) return@withContext emptyList()
+            runCatching {
+                vault.listNotes(trashed = false)
+                    .filter { !it.noteLocked && it.notebookId != spaceId }
+            }.getOrDefault(emptyList())
+        }
+
+    fun moveNoteToSpace(noteId: String, targetSpaceId: String?) {
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            val res = saveCoordinator.mutex.withLock {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val existing = vault.getNote(noteId)
+                        if (targetSpaceId != null && NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) != null) {
+                            throw SecurityException("已加锁")
+                        }
+                        val prevNb = existing.notebookId
+                        val updated = existing.copy(notebookId = targetSpaceId)
+                        val summary = vault.saveNote(updated)
+                        Triple(prevNb, updated, summary)
+                    }
+                }
+            }
+            res.onSuccess { (prevNb, updated, summary) ->
+                if (latestEditedNotes.containsKey(noteId)) {
+                    latestEditedNotes[noteId] = updated
+                }
+                val curRoute = route
+                if (curRoute is AppRoute.Editor && curRoute.note.id == noteId) {
+                    navigateTo(AppRoute.Editor(updated))
+                }
+                if (shareTargetNote?.id == noteId) {
+                    shareTargetNote = summary
+                }
+                refreshData()
+                val targetIsSpace = targetSpaceId?.startsWith("space_") == true
+                val prevIsSpace = prevNb?.startsWith("space_") == true
+                if (targetIsSpace) {
+                    scope.launch(Dispatchers.IO) { runCatching { syncEngine.pushSpaceNote(noteId) } }
+                    showError(if (prevIsSpace) "已切换" else "已加入")
+                } else if (prevIsSpace) {
+                    showError("已移出")
+                }
+            }.onFailure { err ->
+                showError(err.message ?: "移动失败")
+            }
+        }
+    }
+
+    fun batchAddNotesToSpace(spaceId: String, noteIds: List<String>) {
+        if (noteIds.isEmpty()) return
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            var moved = 0
+            val movedIds = ArrayList<String>(noteIds.size)
+            saveCoordinator.mutex.withLock {
+                withContext(Dispatchers.IO) {
+                    for (nid in noteIds) {
+                        runCatching {
+                            val existing = vault.getNote(nid)
+                            if (NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) == null && existing.notebookId != spaceId) {
+                                val updated = existing.copy(notebookId = spaceId)
+                                vault.saveNote(updated)
+                                moved++
+                                movedIds.add(nid)
+                            }
+                        }
+                    }
+                }
+            }
+            if (moved > 0) {
+                refreshData()
+                scope.launch(Dispatchers.IO) {
+                    for (nid in movedIds) {
+                        runCatching { syncEngine.pushSpaceNote(nid) }
+                    }
+                }
+                showError("已加入 $moved 篇")
+            }
         }
     }
 
