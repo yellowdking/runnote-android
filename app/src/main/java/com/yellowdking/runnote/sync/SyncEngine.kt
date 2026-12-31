@@ -345,6 +345,9 @@ class SyncEngine(
     suspend fun revokeWebShare(shareId: String): Result<Unit> =
         WebShareClient.revokeWebShare(keyStore, shareId)
 
+    suspend fun revokeAllWebShares(noteId: String? = null): Result<Int> =
+        WebShareClient.revokeAllWebShares(keyStore, noteId)
+
     internal suspend fun handlePeerTokenRevoked(deviceId: String) {
         runCatching { revokeDevice(deviceId, notifyPeer = false) }
     }

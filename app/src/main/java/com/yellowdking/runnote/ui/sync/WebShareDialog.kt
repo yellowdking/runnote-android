@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -65,6 +67,56 @@ private fun formatWebShareExpire(expiresAt: Long, burnAfterRead: Boolean): Strin
 }
 
 @Composable
+private fun WebShareItemCard(
+    item: WebShareRecord,
+    showNoteTitle: Boolean,
+    busy: Boolean,
+    onCopy: () -> Unit,
+    onRevoke: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.card),
+        color = colors.bgInset,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = if (showNoteTitle) item.title.ifBlank { "无标题" } else item.url,
+                style = if (showNoteTitle) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+                fontFamily = if (showNoteTitle) null else FontFamily.Monospace,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = formatWebShareExpire(item.expiresAt, item.burnAfterRead),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onCopy) {
+                        Text("复制", color = colors.accent)
+                    }
+                    TextButton(enabled = !busy, onClick = onRevoke) {
+                        Text("撤销", color = colors.danger)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun WebShareDialog(
     syncEngine: SyncEngine,
     note: NoteSummary,
@@ -82,6 +134,7 @@ fun WebShareDialog(
     var statusErr by remember { mutableStateOf(false) }
     var latestShare by remember { mutableStateOf<WebShareRecord?>(null) }
     var shares by remember { mutableStateOf<List<WebShareRecord>>(emptyList()) }
+    var historyExpanded by remember { mutableStateOf(false) }
 
     suspend fun refreshList() {
         shares = syncEngine.listWebShares(note.id)
@@ -241,68 +294,198 @@ fun WebShareDialog(
                 }
 
                 if (shares.isNotEmpty()) {
-                    Text("已生成的链接", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
-                    shares.forEach { item ->
-                        Surface(
-                            shape = RoundedCornerShape(RunNoteRadii.card),
-                            color = colors.bgInset,
-                            border = BorderStroke(1.dp, colors.borderSubtle),
+                    TextButton(
+                        onClick = { historyExpanded = !historyExpanded },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = item.url,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                            Text(
+                                text = "已生成 ${shares.size} 条链接",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                            Icon(
+                                imageVector = if (historyExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    if (historyExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            shares.forEach { item ->
+                                WebShareItemCard(
+                                    item = item,
+                                    showNoteTitle = false,
+                                    busy = busy,
+                                    onCopy = {
+                                        clipboard.setText(AnnotatedString(item.url))
+                                        statusMsg = "已复制链接"
+                                        statusErr = false
+                                    },
+                                    onRevoke = {
+                                        scope.launch {
+                                            busy = true
+                                            val res = syncEngine.revokeWebShare(item.id)
+                                            busy = false
+                                            res.onSuccess {
+                                                if (latestShare?.id == item.id) latestShare = null
+                                                statusMsg = "已撤销"
+                                                statusErr = false
+                                                refreshList()
+                                            }.onFailure { err ->
+                                                statusMsg = err.message ?: "撤销失败"
+                                                statusErr = true
+                                            }
+                                        }
+                                    },
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = formatWebShareExpire(item.expiresAt, item.burnAfterRead),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.textMuted,
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        TextButton(onClick = {
-                                            clipboard.setText(AnnotatedString(item.url))
-                                            statusMsg = "已复制链接"
-                                            statusErr = false
-                                        }) {
-                                            Text("复制", color = colors.accent)
-                                        }
-                                        TextButton(
-                                            enabled = !busy,
-                                            onClick = {
-                                                scope.launch {
-                                                    busy = true
-                                                    val res = syncEngine.revokeWebShare(item.id)
-                                                    busy = false
-                                                    res.onSuccess {
-                                                        if (latestShare?.id == item.id) latestShare = null
-                                                        statusMsg = "已撤销"
-                                                        statusErr = false
-                                                        refreshList()
-                                                    }.onFailure { err ->
-                                                        statusMsg = err.message ?: "撤销失败"
-                                                        statusErr = true
-                                                    }
-                                                }
-                                            },
-                                        ) {
-                                            Text("撤销", color = colors.danger)
-                                        }
-                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) {
+                Text("关闭", color = colors.textSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+fun AllWebSharesDialog(
+    syncEngine: SyncEngine,
+    onDismiss: () -> Unit,
+) {
+    val colors = RunNoteTheme.colors
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+
+    var loading by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var statusErr by remember { mutableStateOf(false) }
+    var shares by remember { mutableStateOf<List<WebShareRecord>>(emptyList()) }
+
+    suspend fun refreshAll() {
+        loading = true
+        shares = syncEngine.listWebShares(null)
+        loading = false
+    }
+
+    LaunchedEffect(Unit) {
+        refreshAll()
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = colors.bgSurface,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.Link, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                    Text("分享链接", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                }
+                if (!loading && shares.size >= 2) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                val res = syncEngine.revokeAllWebShares(null)
+                                busy = false
+                                res.onSuccess {
+                                    shares = emptyList()
+                                    statusMsg = "已全部撤销"
+                                    statusErr = false
+                                }.onFailure { err ->
+                                    statusMsg = err.message ?: "撤销失败"
+                                    statusErr = true
                                 }
                             }
+                        },
+                    ) {
+                        Text("全部撤销", color = colors.danger)
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (!statusMsg.isNullOrBlank()) {
+                    Text(
+                        text = statusMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (statusErr) colors.danger else colors.accent,
+                    )
+                }
+                when {
+                    loading -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.accent)
+                            Spacer(Modifier.width(8.dp))
+                            Text("正在检查…", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                        }
+                    }
+                    shares.isEmpty() -> {
+                        Text(
+                            text = "暂无有效链接",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textMuted,
+                            modifier = Modifier.padding(vertical = 20.dp),
+                        )
+                    }
+                    else -> {
+                        shares.forEach { item ->
+                            WebShareItemCard(
+                                item = item,
+                                showNoteTitle = true,
+                                busy = busy,
+                                onCopy = {
+                                    clipboard.setText(AnnotatedString(item.url))
+                                    statusMsg = "已复制链接"
+                                    statusErr = false
+                                },
+                                onRevoke = {
+                                    scope.launch {
+                                        busy = true
+                                        val res = syncEngine.revokeWebShare(item.id)
+                                        busy = false
+                                        res.onSuccess {
+                                            shares = shares.filterNot { it.id == item.id }
+                                            statusMsg = "已撤销"
+                                            statusErr = false
+                                        }.onFailure { err ->
+                                            statusMsg = err.message ?: "撤销失败"
+                                            statusErr = true
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                 }

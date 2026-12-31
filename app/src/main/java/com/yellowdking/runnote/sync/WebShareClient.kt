@@ -324,10 +324,47 @@ internal object WebShareClient {
         }
     }
 
+    private fun fetchRemoteActiveIds(shareIds: List<String>): Set<String>? {
+        if (shareIds.isEmpty()) return emptySet()
+        return runCatching {
+            val (base, tok) = unsealShareService()
+            val bodyJson = buildJsonObject {
+                put("ids", buildJsonArray { shareIds.take(200).forEach { add(JsonPrimitive(it)) } })
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+            val conn = (URL("$base/api/v1/shares/status").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                doOutput = true
+                setFixedLengthStreamingMode(bodyJson.size)
+                setRequestProperty("Authorization", "Bearer $tok")
+                setRequestProperty("Content-Type", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write(bodyJson) }
+                if (conn.responseCode !in 200..299) return null
+                val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                val obj = RunNoteJson.parseToJsonElement(text).jsonObject
+                val arr = obj["active"] as? JsonArray ?: return null
+                arr.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }.toSet()
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
     suspend fun listWebShares(
         keyStore: VaultKeyStore,
         noteId: String? = null,
+        syncRemote: Boolean = true,
     ): List<WebShareRecord> = withContext(Dispatchers.IO) {
+        val allLocal = keyStore.listWebShares(null)
+        if (syncRemote && allLocal.isNotEmpty()) {
+            val active = fetchRemoteActiveIds(allLocal.map { it.id })
+            if (active != null) {
+                keyStore.retainWebShares(active)
+            }
+        }
         keyStore.listWebShares(noteId)
     }
 
@@ -359,6 +396,21 @@ internal object WebShareClient {
                 }
             }
             keyStore.deleteWebShare(sid)
+        }
+    }
+
+    suspend fun revokeAllWebShares(
+        keyStore: VaultKeyStore,
+        noteId: String? = null,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targets = keyStore.listWebShares(noteId)
+            var count = 0
+            for (rec in targets) {
+                revokeWebShare(keyStore, rec.id).getOrThrow()
+                count++
+            }
+            count
         }
     }
 }

@@ -691,4 +691,14 @@ class VaultKeyStore(
             persistLocked()
         }
     }
+
+    suspend fun retainWebShares(activeIds: Set<String>) = mutex.withLock {
+        ensureLoadedLocked()
+        val nowSec = nowSecProvider()
+        val before = webShares.size
+        webShares.removeAll { it.id !in activeIds || it.expiresAt in 1L..nowSec }
+        if (webShares.size != before) {
+            persistLocked()
+        }
+    }
 }

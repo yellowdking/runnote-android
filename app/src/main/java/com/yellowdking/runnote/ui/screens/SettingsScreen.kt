@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -70,6 +71,7 @@ import com.yellowdking.runnote.sync.RelayStatus
 import com.yellowdking.runnote.sync.SyncEngine
 import com.yellowdking.runnote.ui.components.PillToggleGroup
 import com.yellowdking.runnote.ui.components.SyncRelayConfigCard
+import com.yellowdking.runnote.ui.sync.AllWebSharesDialog
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
@@ -113,6 +115,7 @@ fun SettingsScreen(
     var showPasswords by remember { mutableStateOf(false) }
     var passwordBusy by remember { mutableStateOf(false) }
     var showRemovePasswordConfirm by remember { mutableStateOf(false) }
+    var showAllWebSharesDialog by remember { mutableStateOf(false) }
 
     var ocrAutoIndex by remember(config.ocr.autoIndex) { mutableStateOf(config.ocr.autoIndex) }
 
@@ -492,6 +495,15 @@ fun SettingsScreen(
                         showToast("已复制命令")
                     },
                 )
+                OutlinedButton(
+                    onClick = { showAllWebSharesDialog = true },
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Link, contentDescription = null, tint = colors.accent)
+                    Spacer(Modifier.height(0.dp))
+                    Text(" 分享链接", color = colors.textPrimary)
+                }
             }
 
             // Backup, Cache & Diagnostics
@@ -523,6 +535,13 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (showAllWebSharesDialog) {
+        AllWebSharesDialog(
+            syncEngine = syncEngine,
+            onDismiss = { showAllWebSharesDialog = false },
+        )
     }
 
     if (showRemovePasswordConfirm) {

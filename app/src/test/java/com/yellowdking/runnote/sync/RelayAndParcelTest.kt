@@ -1470,7 +1470,10 @@ class RelayAndParcelTest {
             )
         )
         assertEquals(1, ks.listWebShares(openNote.id).size)
-        ks.deleteWebShare("shr_android_1")
+        // Remote status reconciliation retains only active IDs, auto-pruning burned links
+        ks.retainWebShares(setOf("shr_android_1"))
+        assertEquals(1, ks.listWebShares(openNote.id).size)
+        ks.retainWebShares(emptySet())
         assertTrue(ks.listWebShares(openNote.id).isEmpty())
     }
 }
