@@ -341,7 +341,6 @@ class SyncEngine(
         if (!vault.hasBgSyncAccess) return@withContext 0
         runCatching {
             val client = getOrCreateClient()
-            runCatching { client.syncMailbox() }
             val previews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
             val remaining = peerPull.processInboxPreviews(client, previews)
             remaining.size
@@ -755,7 +754,6 @@ class SyncEngine(
     suspend fun listInbox(): Result<List<InboxItem>> = withContext(Dispatchers.IO) {
         try {
             val client = getOrCreateClient()
-            runCatching { client.syncMailbox() }
             val rawPreviews = client.listInbox(filterAppId = RelayConfig.SYNCTOOL_APP_ID)
             val previews = peerPull.processInboxPreviews(client, rawPreviews)
             val items = ArrayList<InboxItem>()

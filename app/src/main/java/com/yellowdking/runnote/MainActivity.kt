@@ -90,6 +90,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -933,20 +934,14 @@ private fun RunNoteApp(
         }
     }
 
-    // Real-time inbox watch with exponential backoff reconnect while unlocked OR locked with paired background responder active
+    // Real-time inbox watch with exponential backoff reconnect; decoupled via conflated Channel so SSE never stalls on heavy pull/inbox I/O
     val syncRelayEpoch by syncEngine.relayEpoch.collectAsState()
     LaunchedEffect(vaultStatus.unlocked, syncEngine.isBgResponderActive, syncRelayEpoch) {
         if (!vaultStatus.unlocked && !syncEngine.isBgResponderActive) return@LaunchedEffect
-        var backoffMs = 2_000L
-        while (vault.isUnlocked || syncEngine.isBgResponderActive) {
-            runCatching {
-                if (vault.isUnlocked) {
-                    refreshInboxBadge()
-                } else if (syncEngine.isBgResponderActive) {
-                    syncEngine.pollInboxControlsOnly()
-                }
-                syncEngine.watchInbox().collect {
-                    backoffMs = 2_000L
+        val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+        val consumerJob = launch(Dispatchers.IO) {
+            for (ignored in wakeChannel) {
+                runCatching {
                     if (vault.isUnlocked) {
                         refreshInboxBadge()
                     } else if (syncEngine.isBgResponderActive) {
@@ -954,9 +949,24 @@ private fun RunNoteApp(
                     }
                 }
             }
-            if (!vault.isUnlocked && !syncEngine.isBgResponderActive) break
-            delay(backoffMs)
-            backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
+        }
+        try {
+            var backoffMs = 2_000L
+            while (vault.isUnlocked || syncEngine.isBgResponderActive) {
+                runCatching {
+                    wakeChannel.trySend(Unit)
+                    syncEngine.watchInbox().collect {
+                        backoffMs = 2_000L
+                        wakeChannel.trySend(Unit)
+                    }
+                }
+                if (!vault.isUnlocked && !syncEngine.isBgResponderActive) break
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
+            }
+        } finally {
+            wakeChannel.close()
+            consumerJob.cancel()
         }
     }
 

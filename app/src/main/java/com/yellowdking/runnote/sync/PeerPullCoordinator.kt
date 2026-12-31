@@ -13,17 +13,20 @@ import com.yellowdking.synctool.envelope.ParcelInput
 import com.yellowdking.synctool.envelope.SyncError
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -98,6 +101,37 @@ internal class PeerPullCoordinator(
     private val activeNotePulls = ConcurrentHashMap<String, String>()
     private val pullDoneMeta = ConcurrentHashMap<String, PullDoneInfo>()
     private val pullImported = ConcurrentHashMap<String, MutableList<IncomingMergeResult>>()
+    private val pullSignals = ConcurrentHashMap<String, Channel<Unit>>()
+
+    private fun isTransientSendFailure(err: Throwable?): Boolean {
+        if (err is IOException) return true
+        if (err is SyncError) {
+            return err.code == ErrorCode.ERR_RELAY_UNREACHABLE ||
+                err.code == ErrorCode.ERR_PIPE_PEER_TIMEOUT ||
+                err.code == ErrorCode.ERR_STREAM_TRUNCATED
+        }
+        return false
+    }
+
+    private suspend fun <T> sendWithTransientRetry(
+        targetDeviceId: String,
+        block: suspend (SyncClient) -> T,
+    ): Result<T> {
+        var lastErr: Throwable? = null
+        for (attempt in 0..1) {
+            val res = runCatching { engine.withClientForDeviceInternal(targetDeviceId, block) }
+            if (res.isSuccess) return res
+            val err = res.exceptionOrNull()
+            lastErr = err
+            if (attempt == 0 && isTransientSendFailure(err)) {
+                runCatching { engine.resetActiveClientInternal() }
+                delay(500L)
+                continue
+            }
+            return res
+        }
+        return Result.failure(lastErr ?: IllegalStateException("发送失败"))
+    }
 
     internal suspend fun isActivePairedDevice(deviceId: String): Boolean {
         val clean = deviceId.trim().lowercase()
@@ -182,6 +216,34 @@ internal class PeerPullCoordinator(
                                     catalogWaiters[reqId]?.complete(doc)
                                 }
                             }
+                            "note_batch" -> {
+                                val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val expectedDev = activeNotePulls[reqId]
+                                if (reqId.isNotEmpty() && vault.isUnlocked && expectedDev != null && expectedDev == senderId) {
+                                    engine.observeVerifiedSenderManifest(rec.manifest)
+                                    val batchRes = PeerPullBatchCodec.importNoteBatchParcel(
+                                        vault = vault,
+                                        received = rec,
+                                        senderIsPaired = true,
+                                    )
+                                    keyStore.recordDeviceTransfer(senderId, System.currentTimeMillis() / 1000L)
+                                    if (batchRes.presentAssetIds.isNotEmpty()) {
+                                        keyStore.recordPeerKnownAssets(senderId, batchRes.presentAssetIds)
+                                    }
+                                    val bucket = pullImported.computeIfAbsent(reqId) { ArrayList() }
+                                    synchronized(bucket) { bucket.addAll(batchRes.results) }
+                                    val isFinal = inline?.get("isFinal")?.jsonPrimitive?.booleanOrNull == true
+                                    if (isFinal) {
+                                        val totalGot = synchronized(bucket) { bucket.size }
+                                        pullDoneMeta[reqId] = PullDoneInfo(
+                                            senderId = senderId,
+                                            sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: totalGot,
+                                            skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
+                                        )
+                                    }
+                                    pullSignals[reqId]?.trySend(Unit)
+                                }
+                            }
                             "pull_done" -> {
                                 val reqId = inline?.get("reqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val expectedDev = activeNotePulls[reqId]
@@ -191,6 +253,7 @@ internal class PeerPullCoordinator(
                                         sentCount = inline?.get("sentCount")?.jsonPrimitive?.intOrNull ?: 0,
                                         skippedCount = inline?.get("skippedCount")?.jsonPrimitive?.intOrNull ?: 0,
                                     )
+                                    pullSignals[reqId]?.trySend(Unit)
                                 }
                             }
                         }
@@ -203,12 +266,17 @@ internal class PeerPullCoordinator(
                 continue
             }
 
-            // 3. Incoming notes requested by an active `pullReqId`
+            // 3. Any parcel tagged with `pullReqId` is a peer-pull response and MUST NEVER enter user-facing "待接收"!
             val pullReqId = inline?.get("pullReqId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val expectedPullDev = if (pullReqId.isNotEmpty()) activeNotePulls[pullReqId] else null
-            if (pullReqId.isNotEmpty() && vault.isUnlocked && expectedPullDev != null && (senderId.isEmpty() || expectedPullDev == senderId)) {
+            if (pullReqId.isNotEmpty()) {
                 if (!processingPullIds.add(preview.itemId)) continue
                 try {
+                    val expectedPullDev = activeNotePulls[pullReqId]
+                    val isActiveMatch = vault.isUnlocked && expectedPullDev != null && (senderId.isEmpty() || expectedPullDev == senderId)
+                    if (!isActiveMatch) {
+                        burnPreviewBestEffort(client, preview)
+                        continue
+                    }
                     val rec = runCatching {
                         client.fetchParcel(
                             itemId = preview.itemId,
@@ -232,7 +300,9 @@ internal class PeerPullCoordinator(
                                 if (paired && senderId.isNotEmpty()) {
                                     keyStore.recordDeviceTransfer(senderId, System.currentTimeMillis() / 1000L)
                                 }
-                                pullImported.computeIfAbsent(pullReqId) { ArrayList() }.add(merged)
+                                val bucket = pullImported.computeIfAbsent(pullReqId) { ArrayList() }
+                                synchronized(bucket) { bucket.add(merged) }
+                                pullSignals[pullReqId]?.trySend(Unit)
                             }
                         } finally {
                             ParcelCodec.cleanupReceivedParcel(rec, tempDir)
@@ -288,47 +358,44 @@ internal class PeerPullCoordinator(
             )
         }
 
-        try {
-            engine.withClientForDeviceInternal(senderId) { targetClient ->
-                val identity = targetClient.getIdentity()
-                val doc = RemoteCatalogDoc(
-                    version = 1,
-                    reqId = reqId,
-                    deviceId = identity.deviceId,
-                    deviceLabel = identity.label.ifBlank { RelayConfig.DEFAULT_DEVICE_LABEL },
-                    notes = items,
-                )
-                val docBytes = RunNoteJson.encodeToString(doc).toByteArray(StandardCharsets.UTF_8)
-                val payload = buildJsonObject {
-                    put("op", "catalog_resp")
-                    put("reqId", reqId)
-                    put("respondedAt", System.currentTimeMillis() / 1000L)
-                    put("noteCount", items.size)
-                }
-                val parcel = ParcelInput(
-                    appId = RelayConfig.SYNCTOOL_APP_ID,
-                    schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
-                    inlinePayload = payload,
-                    blobs = listOf(
-                        BlobInput(
-                            role = "catalog",
-                            name = "catalog.json",
-                            mime = "application/json",
-                            opener = { ByteArrayInputStream(docBytes) to docBytes.size.toLong() },
-                        )
-                    ),
-                )
-                targetClient.sendToDevice(
-                    targetDeviceId = senderId,
-                    parcel = parcel,
-                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
-                )
+        val sendRes = sendWithTransientRetry(senderId) { targetClient ->
+            val identity = targetClient.getIdentity()
+            val doc = RemoteCatalogDoc(
+                version = 1,
+                reqId = reqId,
+                deviceId = identity.deviceId,
+                deviceLabel = identity.label.ifBlank { RelayConfig.DEFAULT_DEVICE_LABEL },
+                notes = items,
+            )
+            val docBytes = RunNoteJson.encodeToString(doc).toByteArray(StandardCharsets.UTF_8)
+            val payload = buildJsonObject {
+                put("op", "catalog_resp")
+                put("reqId", reqId)
+                put("respondedAt", System.currentTimeMillis() / 1000L)
+                put("noteCount", items.size)
             }
-        } catch (se: SyncError) {
-            if (se.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
-                engine.handlePeerTokenRevoked(senderId)
-            }
-        } catch (_: Exception) {
+            val parcel = ParcelInput(
+                appId = RelayConfig.SYNCTOOL_APP_ID,
+                schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
+                inlinePayload = payload,
+                blobs = listOf(
+                    BlobInput(
+                        role = "catalog",
+                        name = "catalog.json",
+                        mime = "application/json",
+                        opener = { ByteArrayInputStream(docBytes) to docBytes.size.toLong() },
+                    )
+                ),
+            )
+            targetClient.sendToDevice(
+                targetDeviceId = senderId,
+                parcel = parcel,
+                options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+            )
+        }
+        val err = sendRes.exceptionOrNull()
+        if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
+            engine.handlePeerTokenRevoked(senderId)
         }
     }
 
@@ -346,60 +413,22 @@ internal class PeerPullCoordinator(
             .take(MAX_PULL_BATCH)
         if (noteIds.isEmpty()) return
 
-        var sentCount = 0
-        var skippedCount = 0
         val cleanPeerId = senderId.trim().lowercase()
+        val knownAssets = keyStore.getPeerKnownAssets(cleanPeerId)
+        val plan = PeerPullBatchCodec.buildNoteBatchPlan(
+            noteIds = noteIds,
+            noteLoader = { nid -> runCatching { vault.bgGetPullableNote(nid) }.getOrNull() },
+            assetLoader = { aid -> runCatching { vault.bgGetAssetBytes(aid) }.getOrNull() },
+            knownAssetIds = knownAssets,
+        )
 
-        for (nid in noteIds) {
-            if (!isActivePairedDevice(cleanPeerId)) return
-            val notePair = runCatching { vault.bgGetPullableNote(nid) }.getOrNull()
-            if (notePair == null) {
-                skippedCount++
-                continue
-            }
-            val (note, ocrText) = notePair
-            val sendRes = runCatching {
-                engine.withClientForDeviceInternal(cleanPeerId) { targetClient ->
-                    val identity = targetClient.getIdentity()
-                    val knownAssets = keyStore.getPeerKnownAssets(cleanPeerId)
-                    val encoded = ParcelCodec.encodeNoteParcel(
-                        note = note,
-                        ocrText = ocrText,
-                        originDeviceId = identity.deviceId,
-                        assetLoader = { aid -> runCatching { vault.bgGetAssetBytes(aid) }.getOrNull() },
-                        knownAssetIds = knownAssets,
-                        pullReqId = reqId,
-                    )
-                    targetClient.sendToDevice(
-                        targetDeviceId = cleanPeerId,
-                        parcel = encoded.parcelInput,
-                        options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
-                    )
-                    keyStore.recordDeviceTransfer(cleanPeerId, System.currentTimeMillis() / 1000L)
-                    if (encoded.inlineMeta.allAssetIds.isNotEmpty()) {
-                        keyStore.recordPeerKnownAssets(cleanPeerId, encoded.inlineMeta.allAssetIds)
-                    }
-                }
-            }
-            if (sendRes.isSuccess) {
-                sentCount++
-            } else {
-                val err = sendRes.exceptionOrNull()
-                if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
-                    engine.handlePeerTokenRevoked(cleanPeerId)
-                    return
-                }
-                skippedCount++
-            }
-        }
-
-        runCatching {
-            engine.withClientForDeviceInternal(cleanPeerId) { targetClient ->
+        if (plan.chunks.isEmpty()) {
+            sendWithTransientRetry(cleanPeerId) { targetClient ->
                 val donePayload = buildJsonObject {
                     put("op", "pull_done")
                     put("reqId", reqId)
-                    put("sentCount", sentCount)
-                    put("skippedCount", skippedCount)
+                    put("sentCount", 0)
+                    put("skippedCount", plan.skippedCount)
                     put("respondedAt", System.currentTimeMillis() / 1000L)
                 }
                 targetClient.sendToDevice(
@@ -413,6 +442,46 @@ internal class PeerPullCoordinator(
                     options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
                 )
             }
+            return
+        }
+
+        var sentTotal = 0
+        var skippedCount = plan.skippedCount
+        val batchTotal = plan.chunks.size
+        for ((bIdx, chunk) in plan.chunks.withIndex()) {
+            if (!isActivePairedDevice(cleanPeerId)) return
+            val isFinal = bIdx == (batchTotal - 1)
+            val nextSent = sentTotal + chunk.items.size
+            val parcel = PeerPullBatchCodec.encodeBatchParcel(
+                reqId = reqId,
+                chunk = chunk,
+                batchIndex = bIdx,
+                batchTotal = batchTotal,
+                sentCountAfter = nextSent,
+                skippedCount = skippedCount,
+                isFinal = isFinal,
+            )
+            val sendRes = sendWithTransientRetry(cleanPeerId) { targetClient ->
+                targetClient.sendToDevice(
+                    targetDeviceId = cleanPeerId,
+                    parcel = parcel,
+                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+                )
+            }
+            if (sendRes.isSuccess) {
+                sentTotal = nextSent
+                keyStore.recordDeviceTransfer(cleanPeerId, System.currentTimeMillis() / 1000L)
+            } else {
+                val err = sendRes.exceptionOrNull()
+                if (err is SyncError && err.code == ErrorCode.ERR_UNAUTHORIZED_TOKEN) {
+                    engine.handlePeerTokenRevoked(cleanPeerId)
+                    return
+                }
+                skippedCount += chunk.items.size
+            }
+        }
+        if (plan.allAssetIds.isNotEmpty() && sentTotal > 0) {
+            keyStore.recordPeerKnownAssets(cleanPeerId, plan.allAssetIds)
         }
     }
 
@@ -431,7 +500,7 @@ internal class PeerPullCoordinator(
 
     suspend fun fetchPeerCatalog(
         deviceId: String,
-        timeoutMs: Long = 18_000L,
+        timeoutMs: Long = 25_000L,
     ): Result<PeerCatalogResult> = withContext(Dispatchers.IO) {
         val cleanId = deviceId.trim().lowercase()
         if (cleanId.isEmpty() || !isActivePairedDevice(cleanId)) {
@@ -442,24 +511,22 @@ internal class PeerPullCoordinator(
         catalogWaiters[reqId] = deferred
         catalogTargets[reqId] = cleanId
         try {
-            val sendRes = runCatching {
-                engine.withClientForDeviceInternal(cleanId) { client ->
-                    val payload = buildJsonObject {
-                        put("op", "catalog_req")
-                        put("reqId", reqId)
-                        put("requestedAt", System.currentTimeMillis() / 1000L)
-                    }
-                    client.sendToDevice(
-                        targetDeviceId = cleanId,
-                        parcel = ParcelInput(
-                            appId = RelayConfig.SYNCTOOL_APP_ID,
-                            schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
-                            inlinePayload = payload,
-                            blobs = emptyList(),
-                        ),
-                        options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
-                    )
+            val sendRes = sendWithTransientRetry(cleanId) { client ->
+                val payload = buildJsonObject {
+                    put("op", "catalog_req")
+                    put("reqId", reqId)
+                    put("requestedAt", System.currentTimeMillis() / 1000L)
                 }
+                client.sendToDevice(
+                    targetDeviceId = cleanId,
+                    parcel = ParcelInput(
+                        appId = RelayConfig.SYNCTOOL_APP_ID,
+                        schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
+                        inlinePayload = payload,
+                        blobs = emptyList(),
+                    ),
+                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+                )
             }
             if (sendRes.isFailure) {
                 val err = sendRes.exceptionOrNull()
@@ -473,7 +540,7 @@ internal class PeerPullCoordinator(
             val deadline = System.currentTimeMillis() + timeoutMs
             var doc: RemoteCatalogDoc? = null
             while (System.currentTimeMillis() < deadline) {
-                doc = withTimeoutOrNull(1_100L) { deferred.await() }
+                doc = withTimeoutOrNull(2_500L) { deferred.await() }
                 if (doc != null) break
                 if (!vault.isUnlocked) return@withContext Result.failure(IllegalStateException("请先解锁"))
                 runCatching { engine.pollInboxControlsOnly() }
@@ -526,7 +593,7 @@ internal class PeerPullCoordinator(
     suspend fun pullPeerNotes(
         deviceId: String,
         noteIds: List<String>,
-        timeoutMs: Long = 45_000L,
+        timeoutMs: Long = 60_000L,
     ): Result<PeerPullNotesResult> = withContext(Dispatchers.IO) {
         val cleanId = deviceId.trim().lowercase()
         val cleanNoteIds = noteIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_PULL_BATCH)
@@ -538,28 +605,28 @@ internal class PeerPullCoordinator(
         }
 
         val reqId = UUID.randomUUID().toString().replace("-", "").take(24)
+        val signal = Channel<Unit>(Channel.CONFLATED)
         activeNotePulls[reqId] = cleanId
         pullImported[reqId] = ArrayList()
+        pullSignals[reqId] = signal
         try {
-            val sendRes = runCatching {
-                engine.withClientForDeviceInternal(cleanId) { client ->
-                    val payload = buildJsonObject {
-                        put("op", "note_req")
-                        put("reqId", reqId)
-                        put("noteIds", buildJsonArray { cleanNoteIds.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
-                        put("requestedAt", System.currentTimeMillis() / 1000L)
-                    }
-                    client.sendToDevice(
-                        targetDeviceId = cleanId,
-                        parcel = ParcelInput(
-                            appId = RelayConfig.SYNCTOOL_APP_ID,
-                            schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
-                            inlinePayload = payload,
-                            blobs = emptyList(),
-                        ),
-                        options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
-                    )
+            val sendRes = sendWithTransientRetry(cleanId) { client ->
+                val payload = buildJsonObject {
+                    put("op", "note_req")
+                    put("reqId", reqId)
+                    put("noteIds", buildJsonArray { cleanNoteIds.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+                    put("requestedAt", System.currentTimeMillis() / 1000L)
                 }
+                client.sendToDevice(
+                    targetDeviceId = cleanId,
+                    parcel = ParcelInput(
+                        appId = RelayConfig.SYNCTOOL_APP_ID,
+                        schema = RelayConfig.SYNCTOOL_PULL_SCHEMA,
+                        inlinePayload = payload,
+                        blobs = emptyList(),
+                    ),
+                    options = SendOptions(deliveryMode = DeliveryMode.SPOOL),
+                )
             }
             if (sendRes.isFailure) {
                 val err = sendRes.exceptionOrNull()
@@ -572,15 +639,22 @@ internal class PeerPullCoordinator(
 
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
+                val signaled = withTimeoutOrNull(2_500L) { signal.receive() } != null
                 if (!vault.isUnlocked) return@withContext Result.failure(IllegalStateException("请先解锁"))
-                runCatching { engine.pollInboxControlsOnly() }
                 val done = pullDoneMeta[reqId]
-                val got = pullImported[reqId]?.size ?: 0
+                val bucket = pullImported[reqId]
+                val got = if (bucket != null) synchronized(bucket) { bucket.size } else 0
                 if (done != null && got >= done.sentCount) break
-                delay(1_100L)
+                if (!signaled) {
+                    runCatching { engine.pollInboxControlsOnly() }
+                    val done2 = pullDoneMeta[reqId]
+                    val got2 = if (bucket != null) synchronized(bucket) { bucket.size } else 0
+                    if (done2 != null && got2 >= done2.sentCount) break
+                }
             }
 
-            val imported = pullImported.remove(reqId)?.toList().orEmpty()
+            val bucket = pullImported.remove(reqId)
+            val imported = if (bucket != null) synchronized(bucket) { bucket.toList() } else emptyList()
             val done = pullDoneMeta.remove(reqId)
             if (done == null && imported.isEmpty()) {
                 return@withContext Result.failure(IllegalStateException("获取超时，对方可能已离线"))
@@ -595,6 +669,7 @@ internal class PeerPullCoordinator(
             activeNotePulls.remove(reqId)
             pullDoneMeta.remove(reqId)
             pullImported.remove(reqId)
+            pullSignals.remove(reqId)?.close()
         }
     }
 }

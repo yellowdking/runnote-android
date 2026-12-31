@@ -1318,4 +1318,102 @@ class RelayAndParcelTest {
         assertTrue(runCatching { vaultA.bgListPullableCatalog() }.isFailure)
         assertTrue(runCatching { vaultA.bgGetPullableNote(openNote.id) }.isFailure)
     }
+
+    @Test
+    fun noteBatchMultiNoteDeduplicatesSharedAssetAndMatchesDesktopWireFormat() = runBlocking {
+        val devA = "a".repeat(32)
+        val dirA = File(tempDir, "batch_vault_a").apply { mkdirs() }
+        val dirB = File(tempDir, "batch_vault_b").apply { mkdirs() }
+        val vaultA = VaultManager(dirA, kdfIterations = 2_000).apply { initVault("password", "PassA123!") }
+        val vaultB = VaultManager(dirB, kdfIterations = 2_000).apply { initVault("password", "PassB456!") }
+
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6)
+        val (aid, _) = vaultA.saveAsset(pngBytes, "image/png")
+        val ids = (1..3).map { idx ->
+            vaultA.createNote(
+                type = "text",
+                title = "批量笔记 $idx",
+                content = kotlinx.serialization.json.buildJsonObject {
+                    put("markdown", kotlinx.serialization.json.JsonPrimitive("第 $idx 篇\n\n![img](asset://$aid)"))
+                },
+            ).id
+        }
+        val lockedNote = vaultA.createNote(type = "text", title = "加锁跳过")
+        vaultA.setNoteLock(lockedNote.id, "Lock123!")
+        vaultA.lock(preserveBgSync = true)
+
+        val plan = PeerPullBatchCodec.buildNoteBatchPlan(
+            noteIds = ids + lockedNote.id,
+            noteLoader = { nid -> runCatching { vaultA.bgGetPullableNote(nid) }.getOrNull() },
+            assetLoader = { id -> runCatching { vaultA.bgGetAssetBytes(id) }.getOrNull() },
+            knownAssetIds = emptySet(),
+        )
+        assertEquals(1, plan.chunks.size)
+        assertEquals(3, plan.chunks[0].items.size)
+        assertEquals(1, plan.chunks[0].assets.size)
+        assertEquals(1, plan.skippedCount)
+
+        val parcel = PeerPullBatchCodec.encodeBatchParcel(
+            reqId = "req_batch_1",
+            chunk = plan.chunks[0],
+            batchIndex = 0,
+            batchTotal = 1,
+            sentCountAfter = 3,
+            skippedCount = plan.skippedCount,
+            isFinal = true,
+        )
+        assertEquals(RelayConfig.SYNCTOOL_PULL_SCHEMA, parcel.schema)
+        assertEquals("note_batch", parcel.inlinePayload?.get("op")?.let { (it as kotlinx.serialization.json.JsonPrimitive).content })
+        // 1 batch.json + 1 deduplicated asset blob!
+        assertEquals(2, parcel.blobs.size)
+
+        val stageDir = File(tempDir, "stage_batch_1").apply { mkdirs() }
+        val receivedBlobs = parcel.blobs.mapIndexed { idx, bi ->
+            val f = File(stageDir, bi.name)
+            val raw = bi.openStream().first.use { it.readBytes() }
+            f.writeBytes(raw)
+            ReceivedBlob(
+                descriptor = BlobDescriptor(
+                    partId = idx + 1,
+                    role = bi.role,
+                    name = bi.name,
+                    mime = bi.mime,
+                    size = f.length(),
+                    sha256 = com.yellowdking.runnote.data.sha256Hex(raw),
+                    key = "A".repeat(43),
+                ),
+                safeFile = f,
+                safeName = bi.name,
+            )
+        }
+        val manifest = Manifest(
+            msgId = "b".repeat(32),
+            appId = parcel.appId,
+            schema = parcel.schema,
+            createdAt = System.currentTimeMillis() / 1000L,
+            sender = SenderInfo(deviceId = devA, label = "润记 Windows", platform = "windows"),
+            inlinePayload = parcel.inlinePayload,
+            blobs = emptyList(),
+        )
+        val imported = PeerPullBatchCodec.importNoteBatchParcel(
+            vault = vaultB,
+            received = ReceivedParcel("itm_b1", manifest, receivedBlobs),
+            senderIsPaired = true,
+        )
+        assertEquals(3, imported.results.size)
+        assertEquals(listOf(aid), imported.presentAssetIds)
+        val (bPng, bMime) = vaultB.getAssetBytes(aid)
+        assertArrayEquals(pngBytes, bPng)
+        assertEquals("image/png", bMime)
+        for (nid in ids) {
+            assertTrue(vaultB.getNote(nid).syncMeta.peers.containsKey(devA))
+        }
+
+        // Verify Desktop's exact batch.json wire format decodes cleanly
+        val desktopBatchJson = """{"version":1,"reqId":"req_d1","items":[{"note":{"id":"n_desk_1","type":"text","title":"桌面发来","content":{"html":"<p>hi</p>","markdown":"hi","embeds":[]}},"meta":{"noteId":"n_desk_1","title":"桌面发来","noteType":"text","rev":2,"contentHash":"${"ab".repeat(32)}","localContentHash":"${"cd".repeat(32)}","baseHash":"","updatedAt":"2026-12-31T00:00:00Z","allAssetIds":[],"reusedAssetIds":[],"ocrText":"","ocrAssetIds":[]}}],"assets":[]}"""
+        val decoded = com.yellowdking.runnote.data.RunNoteJson.decodeFromString(NoteBatchDoc.serializer(), desktopBatchJson)
+        assertEquals(1, decoded.items.size)
+        assertEquals("n_desk_1", decoded.items[0].note.id)
+        assertEquals("cd".repeat(32), decoded.items[0].meta.localContentHash)
+    }
 }
