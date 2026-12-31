@@ -333,6 +333,18 @@ class SyncEngine(
     suspend fun pullPeerNotes(deviceId: String, noteIds: List<String>): Result<PeerPullNotesResult> =
         peerPull.pullPeerNotes(deviceId, noteIds)
 
+    suspend fun createWebShare(
+        noteId: String,
+        ttlSec: Int = 86_400,
+        burnAfterRead: Boolean = false,
+    ): Result<WebShareRecord> = WebShareClient.createWebShare(vault, keyStore, noteId, ttlSec, burnAfterRead)
+
+    suspend fun listWebShares(noteId: String? = null): List<WebShareRecord> =
+        WebShareClient.listWebShares(keyStore, noteId)
+
+    suspend fun revokeWebShare(shareId: String): Result<Unit> =
+        WebShareClient.revokeWebShare(keyStore, shareId)
+
     internal suspend fun handlePeerTokenRevoked(deviceId: String) {
         runCatching { revokeDevice(deviceId, notifyPeer = false) }
     }

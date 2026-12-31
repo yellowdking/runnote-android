@@ -37,6 +37,7 @@ data class PersistedSyncState(
     val deviceLabelUpdatedAt: Map<String, Long> = emptyMap(),
     val deviceTransferInitialized: Boolean = false,
     val peerKnownAssets: Map<String, List<String>> = emptyMap(),
+    val webShares: List<WebShareRecord> = emptyList(),
 )
 
 private val SHA256_HEX_RE = Regex("^[a-f0-9]{64}$")
@@ -73,6 +74,7 @@ class VaultKeyStore(
     private val deviceLastTransferAt = LinkedHashMap<String, Long>()
     private val deviceLabelUpdatedAt = LinkedHashMap<String, Long>()
     private val peerKnownAssets = LinkedHashMap<String, LinkedHashSet<String>>()
+    private val webShares = ArrayList<WebShareRecord>()
     private var deviceTransferInitialized: Boolean = false
 
     private fun resetInMemoryFields() {
@@ -94,6 +96,7 @@ class VaultKeyStore(
         deviceLastTransferAt.clear()
         deviceLabelUpdatedAt.clear()
         peerKnownAssets.clear()
+        webShares.clear()
         deviceTransferInitialized = false
         loaded = false
         loadedEpoch = -1L
@@ -161,6 +164,8 @@ class VaultKeyStore(
                         }
                     }
                 }
+                webShares.clear()
+                webShares.addAll(state.webShares.filter { it.id.isNotBlank() })
                 deviceTransferInitialized = state.deviceTransferInitialized
             }
         }
@@ -206,6 +211,7 @@ class VaultKeyStore(
             deviceLabelUpdatedAt = LinkedHashMap(deviceLabelUpdatedAt),
             deviceTransferInitialized = deviceTransferInitialized,
             peerKnownAssets = peerKnownAssets.mapValues { it.value.toList() },
+            webShares = webShares.toList(),
         )
         val jsonBytes = RunNoteJson.encodeToString(state).toByteArray(StandardCharsets.UTF_8)
         try {
@@ -652,6 +658,36 @@ class VaultKeyStore(
         ensureLoadedLocked()
         val k = TransferCheckpoint.buildKey(direction, msgId, partId)
         if (sealedCheckpoints.remove(k) != null) {
+            persistLocked()
+        }
+    }
+
+    suspend fun listWebShares(noteId: String? = null): List<WebShareRecord> = mutex.withLock {
+        ensureLoadedLocked()
+        val nowSec = nowSecProvider()
+        val before = webShares.size
+        webShares.removeAll { it.expiresAt in 1L..nowSec }
+        if (webShares.size != before) {
+            persistLocked()
+        }
+        val cleanNote = noteId?.trim().orEmpty()
+        if (cleanNote.isEmpty()) webShares.toList() else webShares.filter { it.noteId == cleanNote }
+    }
+
+    suspend fun saveWebShare(record: WebShareRecord) = mutex.withLock {
+        ensureLoadedLocked()
+        val nowSec = nowSecProvider()
+        webShares.removeAll { it.id == record.id || it.expiresAt in 1L..nowSec }
+        webShares.add(0, record)
+        while (webShares.size > 100) {
+            webShares.removeAt(webShares.lastIndex)
+        }
+        persistLocked()
+    }
+
+    suspend fun deleteWebShare(shareId: String) = mutex.withLock {
+        ensureLoadedLocked()
+        if (webShares.removeAll { it.id == shareId }) {
             persistLocked()
         }
     }

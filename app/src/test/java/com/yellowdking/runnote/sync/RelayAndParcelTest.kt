@@ -1416,4 +1416,60 @@ class RelayAndParcelTest {
         assertEquals("n_desk_1", decoded.items[0].note.id)
         assertEquals("cd".repeat(32), decoded.items[0].meta.localContentHash)
     }
+
+    @Test
+    fun webShareAesGcmWireFormatParityNoteLockHardGuardAndEncryptedStore() = runBlocking {
+        val passDir = File(tempDir, "web_share_vault").apply { mkdirs() }
+        val passVault = VaultManager(passDir, kdfIterations = 2_000).apply { initVault("password", "SharePass1!") }
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6)
+        val (aid, _) = passVault.saveAsset(pngBytes, "image/png")
+        val openNote = passVault.createNote(
+            type = "text",
+            title = "网页链接分享测试",
+            content = kotlinx.serialization.json.buildJsonObject {
+                put("markdown", kotlinx.serialization.json.JsonPrimitive("加密正文\n\n![img](asset://$aid)"))
+            },
+        )
+        val lockedNote = passVault.createNote(type = "text", title = "绝密笔记")
+        passVault.setNoteLock(lockedNote.id, "Secret99!")
+
+        // 1. Sealed endpoint unseals cleanly without plaintext in source
+        val (svcBase, svcTok) = WebShareClient.unsealShareService()
+        assertEquals("https://runnote.146315.xyz", svcBase)
+        assertTrue(svcTok.length >= 24)
+
+        // 2. Privacy-locked note is unconditionally rejected
+        assertTrue(runCatching { WebShareClient.packNoteForWebShare(passVault, lockedNote.id) }.isFailure)
+
+        // 3. Encrypt + decrypt roundtrip matches Desktop/Web Viewer wire format (v=1, 12B iv, AAD=runnote.share.v1)
+        val bundle = WebShareClient.packNoteForWebShare(passVault, openNote.id)
+        val (wire, keyB64u) = WebShareClient.encryptBundle(bundle)
+        assertEquals(1.toByte(), wire[0])
+        assertTrue(keyB64u.length == 43)
+        assertFalse(String(wire, StandardCharsets.ISO_8859_1).contains("网页链接分享测试"))
+
+        val decrypted = WebShareClient.decryptPayload(wire, keyB64u)
+        assertEquals("网页链接分享测试", (decrypted["title"] as kotlinx.serialization.json.JsonPrimitive).content)
+        val assetsObj = decrypted["assets"] as kotlinx.serialization.json.JsonObject
+        assertTrue(assetsObj.containsKey(aid))
+
+        // 4. Encrypted VaultKeyStore persists & revokes WebShareRecord cleanly
+        val ks = VaultKeyStore(passVault)
+        val futureExp = System.currentTimeMillis() / 1000L + 3600L
+        ks.saveWebShare(
+            WebShareRecord(
+                id = "shr_android_1",
+                noteId = openNote.id,
+                title = openNote.title,
+                url = "https://runnote.146315.xyz/s/shr_android_1#$keyB64u",
+                deleteToken = "del_secret_1",
+                createdAt = System.currentTimeMillis() / 1000L,
+                expiresAt = futureExp,
+                burnAfterRead = true,
+            )
+        )
+        assertEquals(1, ks.listWebShares(openNote.id).size)
+        ks.deleteWebShare("shr_android_1")
+        assertTrue(ks.listWebShares(openNote.id).isEmpty())
+    }
 }

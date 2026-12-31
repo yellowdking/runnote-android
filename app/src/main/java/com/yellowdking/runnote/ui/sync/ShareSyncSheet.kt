@@ -139,6 +139,7 @@ fun ShareSyncSheet(
     var liveIncomingPreview by remember { mutableStateOf<IncomingNotePreview?>(null) }
     var lastReceivedSummary by remember { mutableStateOf<NoteSummary?>(null) }
     var pullTargetDevice by remember { mutableStateOf<PairedDevice?>(null) }
+    var showWebShareDialog by remember { mutableStateOf(false) }
 
     // Responder SAS display (Android displays 6 digits, zero second click needed)
     var displayingSasCode by remember { mutableStateOf<String?>(null) }
@@ -765,6 +766,16 @@ fun ShareSyncSheet(
                                 color = colors.textPrimary,
                             )
                         }
+                        OutlinedButton(
+                            onClick = { showWebShareDialog = true },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(RunNoteRadii.pill),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.accent)
+                            Spacer(Modifier.width(6.dp))
+                            Text("网页链接", color = colors.textPrimary)
+                        }
                     }
                 }
 
@@ -1002,6 +1013,14 @@ fun ShareSyncSheet(
                 pullTargetDevice = null
                 scope.launch { refreshAll(preservePing = true) }
             },
+        )
+    }
+
+    if (showWebShareDialog && noteToShare != null) {
+        WebShareDialog(
+            syncEngine = syncEngine,
+            note = noteToShare,
+            onDismiss = { showWebShareDialog = false },
         )
     }
 
