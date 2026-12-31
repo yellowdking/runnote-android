@@ -580,6 +580,7 @@ object ParcelCodec {
         senderIsPaired: Boolean = true,
         forceNotebookId: String? = null,
         forceTrashed: Boolean? = null,
+        forceSpaceOwnerId: String? = null,
     ): IncomingMergeResult? {
         try {
             if (isProfileControlSchema(received.manifest.schema)) return null
@@ -631,6 +632,7 @@ object ParcelCodec {
             val normalizedNote = baseNormalized.copy(
                 notebookId = forceNotebookId?.takeIf { it.isNotBlank() } ?: baseNormalized.notebookId,
                 trashed = forceTrashed ?: baseNormalized.trashed,
+                spaceOwnerId = forceSpaceOwnerId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: baseNormalized.spaceOwnerId,
             )
 
             val candidateAssetIds = if (inlineMeta.allAssetIds.isNotEmpty()) {

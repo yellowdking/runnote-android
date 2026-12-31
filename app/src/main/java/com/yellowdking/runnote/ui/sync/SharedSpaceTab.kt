@@ -231,7 +231,7 @@ internal fun SharedSpaceTabContent(
                                         onClick = { onOpenBatchAdd(sp) },
                                         enabled = !busy,
                                     ) {
-                                        Text("移入", color = colors.accent)
+                                        Text("共享笔记", color = colors.accent)
                                     }
                                 }
                                 if (availDevs.isNotEmpty()) {

@@ -141,6 +141,8 @@ data class Note(
     val sortOrder: Double = 0.0,
     val content: JsonObject = defaultContentForType(type),
     val conflictOf: String? = null,
+    val spaceOwnerId: String = "",
+    val spaceSourceNoteId: String = "",
     val noteLock: NoteLockInfo? = null,
     val syncMeta: SyncMeta = SyncMeta(),
 )
@@ -169,6 +171,9 @@ data class NoteSummary(
     val ocrText: String = "",
     val noteLocked: Boolean = false,
     val noteLockBiometric: Boolean = false,
+    val conflictOf: String? = null,
+    val spaceOwnerId: String = "",
+    val spaceSourceNoteId: String = "",
 )
 
 @Serializable
@@ -432,8 +437,17 @@ private fun appendCanonicalJson(element: JsonElement, sb: StringBuilder) {
     when (element) {
         is JsonNull -> sb.append("null")
         is JsonPrimitive -> {
-            val normalized = if (element.isString) JsonPrimitive(nfc(element.content)) else element
-            sb.append(RunNoteJson.encodeToString(JsonPrimitive.serializer(), normalized))
+            if (element.isString) {
+                sb.append(RunNoteJson.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(nfc(element.content))))
+            } else {
+                val raw = element.content
+                val d = raw.toDoubleOrNull()
+                if (d != null && d.isFinite() && d == kotlin.math.truncate(d) && d >= Long.MIN_VALUE.toDouble() && d <= Long.MAX_VALUE.toDouble()) {
+                    sb.append(d.toLong().toString())
+                } else {
+                    sb.append(RunNoteJson.encodeToString(JsonPrimitive.serializer(), element))
+                }
+            }
         }
         is JsonArray -> {
             sb.append('[')
@@ -599,6 +613,9 @@ fun makeNoteSummary(
         ocrText = if (isLocked) "" else prevOcrText.ifEmpty { normSync.ocrText }.take(4000),
         noteLocked = isLocked,
         noteLockBiometric = normLock?.biometricAllowed ?: false,
+        conflictOf = note.conflictOf,
+        spaceOwnerId = note.spaceOwnerId.trim().lowercase(),
+        spaceSourceNoteId = note.spaceSourceNoteId.trim(),
     )
 }
 

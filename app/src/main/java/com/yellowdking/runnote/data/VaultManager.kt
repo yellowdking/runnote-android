@@ -972,11 +972,21 @@ class VaultManager internal constructor(
         favoriteOnly: Boolean = false,
     ): List<NoteSummary> = lock.withLock {
         requireUnlocked()
+        val wantNb = notebookId?.trim()?.lowercase().orEmpty()
+        val wantSpace = wantNb.startsWith("space_")
         index.values
             .filter { entry ->
-                entry.trashed == trashed &&
+                val entryNb = entry.notebookId?.trim()?.lowercase().orEmpty()
+                val entryIsSpace = entryNb.startsWith("space_")
+                val nbMatch = if (wantSpace) {
+                    entryNb == wantNb && !entry.trashed
+                } else {
+                    !entryIsSpace &&
+                        entry.trashed == trashed &&
+                        (notebookId.isNullOrBlank() || entry.notebookId == notebookId)
+                }
+                nbMatch &&
                     (type.isNullOrBlank() || entry.type == type) &&
-                    (notebookId.isNullOrBlank() || entry.notebookId == notebookId) &&
                     (tag.isNullOrBlank() || tag in entry.tags) &&
                     (!favoriteOnly || entry.favorite)
             }
@@ -1316,6 +1326,8 @@ class VaultManager internal constructor(
                 updatedAt = now,
                 sortOrder = sortVal,
                 conflictOf = note.conflictOf ?: existingDisk?.conflictOf,
+                spaceOwnerId = note.spaceOwnerId.ifBlank { existingDisk?.spaceOwnerId.orEmpty() }.trim().lowercase(),
+                spaceSourceNoteId = note.spaceSourceNoteId.ifBlank { existingDisk?.spaceSourceNoteId.orEmpty() }.trim(),
                 noteLock = normalizedLock,
             )
 
@@ -1854,14 +1866,35 @@ class VaultManager internal constructor(
         }
     }
 
-    /** Lightweight digest entries for all non-locked notes (including trashed) belonging to [spaceId]. */
+    /** Remove a Shared Space notebook from config when leaving a space. */
+    fun removeSpaceNotebook(spaceId: String): Unit = lock.withLock {
+        if (!isUnlocked) return@withLock
+        val cleanId = spaceId.trim().lowercase()
+        val remaining = config.notebooks.filterNot { it.id.trim().lowercase() == cleanId }
+        if (remaining.size != config.notebooks.size) {
+            config = config.copy(notebooks = remaining)
+            persistConfig()
+        }
+    }
+
+    /** Lightweight digest entries for all non-locked, non-trashed notes belonging to [spaceId]. */
     fun listSpaceManifestEntries(spaceId: String, limit: Int = 500): List<NoteSummary> = lock.withLock {
         if (!isUnlocked) return@withLock emptyList()
         val cleanId = spaceId.trim().lowercase()
         index.values
-            .filter { it.notebookId?.trim()?.lowercase() == cleanId && !it.noteLocked && SAFE_ID_REGEX.matches(it.id) }
+            .filter {
+                it.notebookId?.trim()?.lowercase() == cleanId &&
+                    !it.noteLocked &&
+                    !it.trashed &&
+                    SAFE_ID_REGEX.matches(it.id)
+            }
             .sortedByDescending { it.updatedAt }
             .take(limit)
+    }
+
+    /** Create an encrypted note directly from a prepared [Note] template (used for space copy-publish & copy-to-local). */
+    fun createPreparedNote(note: Note, prevOcrText: String = ""): Note = lock.withLock {
+        createNoteInternal(note, prevOcrText = prevOcrText, persistIdx = true)
     }
 
     fun bgGetAssetBytes(assetId: String): Pair<ByteArray, String> = lock.withLock {

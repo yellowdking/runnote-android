@@ -735,7 +735,8 @@ fun ShareSyncSheet(
                 }
                 "send" -> if (noteToShare != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (onMoveNoteToSpace != null) {
+                        val isSpaceNote = noteToShare.notebookId?.startsWith("space_") == true
+                        if (onMoveNoteToSpace != null && !isSpaceNote) {
                             Surface(
                                 shape = RoundedCornerShape(RunNoteRadii.card),
                                 color = colors.bgInset,
@@ -756,7 +757,7 @@ fun ShareSyncSheet(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
                                             Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
-                                            Text("共享空间", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                                            Text("共享到空间", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
                                         }
                                         if (spacesSnapshot.spaces.isNotEmpty()) {
                                             TextButton(
@@ -789,21 +790,20 @@ fun ShareSyncSheet(
                                             verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
                                             spacesSnapshot.spaces.forEach { sp ->
-                                                val inThis = localNoteNbId == sp.id
+                                                val sharedHere = localNoteNbId == sp.id
                                                 FilterChip(
-                                                    selected = inThis,
+                                                    selected = sharedHere,
                                                     onClick = {
-                                                        val target = if (inThis) null else sp.id
-                                                        localNoteNbId = target
-                                                        onMoveNoteToSpace(noteToShare.id, target)
-                                                        postStatus(if (target == null) "已移出" else "已加入")
+                                                        localNoteNbId = sp.id
+                                                        onMoveNoteToSpace(noteToShare.id, sp.id)
+                                                        postStatus("已共享到「${sp.name}」")
                                                     },
                                                     leadingIcon = {
                                                         Icon(
-                                                            imageVector = if (inThis) Icons.Rounded.Check else Icons.Rounded.Groups,
+                                                            imageVector = if (sharedHere) Icons.Rounded.Check else Icons.Rounded.Groups,
                                                             contentDescription = null,
                                                             modifier = Modifier.size(14.dp),
-                                                            tint = if (inThis) colors.onAccent else colors.accent,
+                                                            tint = if (sharedHere) colors.onAccent else colors.accent,
                                                         )
                                                     },
                                                     label = { Text(sp.name) },
@@ -1225,7 +1225,7 @@ fun ShareSyncSheet(
                 candidates = batchAddCandidates,
                 onConfirm = { noteIds ->
                     onBatchAddNotesToSpace(targetSpace.id, noteIds)
-                    postStatus("已加入 ${noteIds.size} 篇")
+                    postStatus("已共享 ${noteIds.size} 篇")
                 },
                 onDismiss = { batchAddSpace = null },
             )

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Groups
@@ -161,6 +162,11 @@ data class EditorChromeHost(
     val onOpenOrCreateWikiLink: ((String) -> Unit)? = null,
     val isNoteLockedConfig: Boolean = false,
     val onLockActionClick: (() -> Unit)? = null,
+    val isReadOnlySpaceNote: Boolean = false,
+    val spaceOwnerLabel: String = "",
+    val onShareNoteToSpace: ((String) -> Unit)? = null,
+    val onUnshareSpaceNote: (() -> Unit)? = null,
+    val onCopySpaceNoteToLocal: (() -> Unit)? = null,
     val onOpenCreateSpace: (() -> Unit)? = null,
 )
 
@@ -272,6 +278,8 @@ fun EditorTopBar(
     val hasNoteLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null || host.isNoteLockedConfig
     val spaceNotebooks = notebooks.filter { it.id.startsWith("space_") }
     val curSpace = spaceNotebooks.firstOrNull { it.id == note.notebookId }
+    val inSpace = curSpace != null
+    val readOnlySpace = inSpace && host.isReadOnlySpaceNote
 
     var menuExpanded by remember { mutableStateOf(false) }
     var showMetaSheet by remember { mutableStateOf(false) }
@@ -309,31 +317,37 @@ fun EditorTopBar(
                 if (!note.trashed && !hasNoteLock && curSpace != null) {
                     Surface(
                         shape = RoundedCornerShape(RunNoteRadii.pill),
-                        color = colors.accentSoft,
+                        color = if (readOnlySpace) colors.accent else colors.accentSoft,
                         border = BorderStroke(0.5.dp, colors.accent.copy(alpha = 0.28f)),
                         modifier = Modifier
                             .clip(RoundedCornerShape(RunNoteRadii.pill))
-                            .clickable { showSpacePicker = true },
+                            .clickable {
+                                if (readOnlySpace) {
+                                    host.onCopySpaceNoteToLocal?.invoke()
+                                } else {
+                                    host.onUnshareSpaceNote?.invoke()
+                                }
+                            },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Groups,
+                                imageVector = if (readOnlySpace) Icons.Rounded.ContentCopy else Icons.Rounded.Groups,
                                 contentDescription = null,
-                                tint = colors.accent,
+                                tint = if (readOnlySpace) colors.onAccent else colors.accent,
                                 modifier = Modifier.size(12.dp),
                             )
                             Text(
-                                text = curSpace.name,
+                                text = if (readOnlySpace) "复制到笔记本" else curSpace.name,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.accent,
+                                color = if (readOnlySpace) colors.onAccent else colors.accent,
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 76.dp),
+                                modifier = Modifier.widthIn(max = 92.dp),
                             )
                         }
                     }
@@ -588,40 +602,47 @@ fun EditorTopBar(
                             },
                         )
                     }
-                    if (!hasNoteLock) {
+                    if (!hasNoteLock && !inSpace) {
                         DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = if (curSpace != null) "切换空间" else "加入空间",
-                                    color = colors.accent,
-                                )
-                            },
+                            text = { Text("共享到空间", color = colors.accent) },
                             leadingIcon = {
                                 Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent)
                             },
                             onClick = {
                                 menuExpanded = false
+                                effOnFlushPending?.invoke()
                                 when {
                                     spaceNotebooks.isEmpty() -> host.onOpenCreateSpace?.invoke()
-                                    spaceNotebooks.size == 1 -> {
-                                        val nextNb = if (curSpace != null) null else spaceNotebooks[0].id
-                                        onUpdateNoteMeta(note.copy(notebookId = nextNb))
-                                    }
+                                    spaceNotebooks.size == 1 -> host.onShareNoteToSpace?.invoke(spaceNotebooks[0].id)
                                     else -> showSpacePicker = true
                                 }
                             },
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("笔记本与标签", color = colors.textPrimary) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Folder, contentDescription = null, tint = colors.textSecondary)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            showMetaSheet = true
-                        },
-                    )
+                    if (inSpace && host.onCopySpaceNoteToLocal != null) {
+                        DropdownMenuItem(
+                            text = { Text("复制到笔记本", color = colors.accent) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = colors.accent)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                host.onCopySpaceNoteToLocal.invoke()
+                            },
+                        )
+                    }
+                    if (!inSpace) {
+                        DropdownMenuItem(
+                            text = { Text("笔记本与标签", color = colors.textPrimary) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = colors.textSecondary)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                showMetaSheet = true
+                            },
+                        )
+                    }
                     if (effVault != null) {
                         DropdownMenuItem(
                             text = { Text("版本历史", color = colors.textPrimary) },
@@ -674,18 +695,32 @@ fun EditorTopBar(
                             },
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("移入废纸篓", color = colors.danger) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            host.flushRegistry.discardOnDispose = true
-                            effOnFlushPending?.invoke()
-                            onDeleteNote()
-                        },
-                    )
+                    if (inSpace && !readOnlySpace && host.onUnshareSpaceNote != null) {
+                        DropdownMenuItem(
+                            text = { Text("取消共享", color = colors.danger) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Close, contentDescription = null, tint = colors.danger)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                host.flushRegistry.discardOnDispose = true
+                                host.onUnshareSpaceNote.invoke()
+                            },
+                        )
+                    } else if (!inSpace) {
+                        DropdownMenuItem(
+                            text = { Text("移入废纸篓", color = colors.danger) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                host.flushRegistry.discardOnDispose = true
+                                effOnFlushPending?.invoke()
+                                onDeleteNote()
+                            },
+                        )
+                    }
                 }
             }
         },
@@ -695,7 +730,7 @@ fun EditorTopBar(
         SpacePickerSheet(
             spaces = spaceNotebooks,
             currentNotebookId = note.notebookId,
-            onSelectSpace = { sid -> onUpdateNoteMeta(note.copy(notebookId = sid)) },
+            onSelectSpace = { sid -> if (sid != null) host.onShareNoteToSpace?.invoke(sid) },
             onCreateSpace = { host.onOpenCreateSpace?.invoke() },
             onDismiss = { showSpacePicker = false },
         )
@@ -705,8 +740,6 @@ fun EditorTopBar(
         NotebookAndTagsSheet(
             note = note,
             notebooks = notebooks,
-            hasNoteLock = hasNoteLock,
-            onOpenCreateSpace = host.onOpenCreateSpace,
             onUpdateNoteMeta = onUpdateNoteMeta,
             onDismiss = { showMetaSheet = false },
         )
@@ -770,14 +803,11 @@ fun EditorTopBar(
 private fun NotebookAndTagsSheet(
     note: Note,
     notebooks: List<Notebook>,
-    hasNoteLock: Boolean = false,
-    onOpenCreateSpace: (() -> Unit)? = null,
     onUpdateNoteMeta: (Note) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
     var newTag by remember { mutableStateOf("") }
-    val spaceNotebooks = notebooks.filter { it.id.startsWith("space_") }
     val localNotebooks = notebooks.filterNot { it.id.startsWith("space_") }
 
     fun commitPendingTags() {
@@ -825,56 +855,6 @@ private fun NotebookAndTagsSheet(
                     },
                 ) {
                     Text("完成", color = colors.accent)
-                }
-            }
-
-            Text("共享空间", style = MaterialTheme.typography.labelMedium, color = colors.accent)
-            if (hasNoteLock) {
-                Text("已加锁", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
-            } else {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    spaceNotebooks.forEach { sp ->
-                        val selected = note.notebookId == sp.id
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onUpdateNoteMeta(note.copy(notebookId = if (selected) null else sp.id)) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Groups,
-                                    contentDescription = null,
-                                    tint = if (selected) colors.onAccent else colors.accent,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            },
-                            label = { Text(sp.name) },
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = colors.accentSoft.copy(alpha = 0.55f),
-                                labelColor = colors.accent,
-                                selectedContainerColor = colors.accent,
-                                selectedLabelColor = colors.onAccent,
-                            ),
-                        )
-                    }
-                    if (onOpenCreateSpace != null) {
-                        FilterChip(
-                            selected = false,
-                            onClick = {
-                                commitPendingTags()
-                                onDismiss()
-                                onOpenCreateSpace()
-                            },
-                            label = { Text("+ 新建空间") },
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = colors.bgInset,
-                                labelColor = colors.accent,
-                            ),
-                        )
-                    }
                 }
             }
 

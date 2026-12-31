@@ -2,6 +2,7 @@ package com.yellowdking.runnote.sync
 
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
+import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.synctool.client.DeliveryMode
 import com.yellowdking.synctool.client.InboxPreview
@@ -13,6 +14,8 @@ import com.yellowdking.synctool.envelope.SyncError
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
+import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +35,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 @Serializable
@@ -51,6 +55,7 @@ data class SharedSpaceRecord(
     val ownerDeviceId: String = "",
     val createdAt: Long = 0L,
     val members: Map<String, SharedSpaceMember> = emptyMap(),
+    val tombstones: Map<String, Long> = emptyMap(),
 )
 
 @Serializable
@@ -72,6 +77,14 @@ data class SpaceEvent(
 data class SpacesSnapshot(
     val spaces: List<SharedSpaceRecord>,
     val invites: List<IncomingSpaceInvite>,
+    val localDeviceId: String = "",
+)
+
+data class ShareToSpaceResult(
+    val spaceId: String,
+    val noteId: String,
+    val updated: Boolean,
+    val pushedCount: Int,
 )
 
 internal class SharedSpaceCoordinator(
@@ -84,6 +97,8 @@ internal class SharedSpaceCoordinator(
         const val SPACE_ID_PREFIX: String = "space_"
         private val SPACE_ID_RE = Regex("^space_[a-f0-9]{12,32}$")
         private const val MAX_MANIFEST_ENTRIES = 500
+        private const val TOMBSTONE_TTL_SEC = 30L * 86400L
+        private const val MAX_TOMBSTONES = 500
         private val COLOR_KEY_TO_HEX = mapOf(
             "jade" to "#4B8B78",
             "slate" to "#5B7C99",
@@ -92,6 +107,15 @@ internal class SharedSpaceCoordinator(
             "plum" to "#7C6FA0",
         )
         private val RNG = SecureRandom()
+
+        fun pruneTombstones(raw: Map<String, Long>, nowSec: Long = System.currentTimeMillis() / 1000L): Map<String, Long> {
+            val cutoff = nowSec - TOMBSTONE_TTL_SEC
+            return raw.entries
+                .filter { it.key.isNotBlank() && it.value >= cutoff }
+                .sortedByDescending { it.value }
+                .take(MAX_TOMBSTONES)
+                .associate { it.key.trim() to it.value }
+        }
 
         fun isValidSpaceId(raw: String?): Boolean =
             SPACE_ID_RE.matches(raw?.trim()?.lowercase().orEmpty())
@@ -193,12 +217,13 @@ internal class SharedSpaceCoordinator(
         keyStore.removePeerFromSpaces(peerId)
     }
 
-    private suspend fun localDeviceId(): String = runCatching {
+    internal suspend fun localDeviceId(): String = runCatching {
         engine.getOrCreateClientInternal().getIdentity().deviceId.trim().lowercase()
     }.getOrDefault("")
 
     suspend fun listSpaces(): SpacesSnapshot = withContext(Dispatchers.IO) {
         val (rawSpaces, rawInvites) = keyStore.getSpacesSnapshot()
+        val myId = localDeviceId()
         val activeDevices = keyStore.listDevices().associateBy { it.deviceId.trim().lowercase() }
         val enrichedSpaces = rawSpaces.values.map { sp ->
             if (vault.isUnlocked) {
@@ -227,7 +252,7 @@ internal class SharedSpaceCoordinator(
                 fromPlatform = card.platform.ifBlank { inv.fromPlatform },
             )
         }.sortedByDescending { it.receivedAt }
-        SpacesSnapshot(enrichedSpaces, enrichedInvites)
+        SpacesSnapshot(enrichedSpaces, enrichedInvites, localDeviceId = myId)
     }
 
     suspend fun createSpace(
@@ -374,6 +399,7 @@ internal class SharedSpaceCoordinator(
             val members = LinkedHashMap(rec.members)
             members.remove(target)
             keyStore.putSharedSpace(rec.copy(members = members))
+            cleanupSpaceNotesOnLeave(sid, onlyOwnerId = target)
             if (isActivePairedDevice(target)) {
                 sendSpaceFrame(
                     target,
@@ -402,8 +428,173 @@ internal class SharedSpaceCoordinator(
             }
         }
         keyStore.deleteSharedSpace(sid)
+        cleanupSpaceNotesOnLeave(sid)
         _spaceEvents.tryEmit(SpaceEvent("space_left", sid))
         Result.success(Unit)
+    }
+
+    private suspend fun cleanupSpaceNotesOnLeave(spaceId: String, onlyOwnerId: String = "") {
+        if (!vault.isUnlocked) return
+        val sid = spaceId.trim().lowercase()
+        val myId = localDeviceId()
+        val targetOwner = onlyOwnerId.trim().lowercase()
+        val entries = vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES)
+        for (entry in entries) {
+            val owner = entry.spaceOwnerId.trim().lowercase()
+            if (targetOwner.isNotEmpty()) {
+                if (owner == targetOwner) {
+                    runCatching { vault.deleteNote(entry.id, permanent = true) }
+                }
+                continue
+            }
+            val isMine = owner.isEmpty() || (myId.isNotEmpty() && owner == myId)
+            val hasLocalSource = entry.spaceSourceNoteId.isNotBlank()
+            if (isMine && !hasLocalSource) {
+                runCatching {
+                    val n = vault.getNote(entry.id)
+                    vault.saveNote(
+                        n.copy(notebookId = null, spaceOwnerId = "", spaceSourceNoteId = ""),
+                        skipAutoHistory = true,
+                    )
+                }
+            } else {
+                runCatching { vault.deleteNote(entry.id, permanent = true) }
+            }
+        }
+        if (targetOwner.isEmpty()) {
+            runCatching { vault.removeSpaceNotebook(sid) }
+        }
+    }
+
+    suspend fun shareNoteToSpace(noteId: String, spaceId: String): Result<ShareToSpaceResult> = withContext(Dispatchers.IO) {
+        if (!vault.isUnlocked) return@withContext Result.failure(IllegalStateException("请先解锁润记"))
+        val nid = noteId.trim()
+        val sid = spaceId.trim().lowercase()
+        if (nid.isEmpty() || !isValidSpaceId(sid)) return@withContext Result.failure(IllegalArgumentException("无效的共享空间"))
+        val rec = keyStore.getSharedSpace(sid)
+            ?: return@withContext Result.failure(IllegalStateException("找不到该共享空间"))
+        val src = runCatching { vault.getNote(nid) }.getOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("找不到该笔记"))
+        if (src.trashed) return@withContext Result.failure(IllegalStateException("废纸篓笔记不可共享"))
+        if (NotePrivacyLockEngine.normalizeNoteLock(src.noteLock) != null) {
+            return@withContext Result.failure(SecurityException("已加锁"))
+        }
+        if (isValidSpaceId(src.notebookId)) {
+            return@withContext Result.failure(IllegalStateException("该笔记已在共享空间中"))
+        }
+        val myId = localDeviceId()
+        vault.ensureSpaceNotebook(sid, rec.name, normalizeColorHex(rec.color))
+        val existingEntries = vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES)
+        val existingCopy = existingEntries.firstOrNull {
+            it.spaceSourceNoteId == nid && (it.spaceOwnerId.isEmpty() || myId.isEmpty() || it.spaceOwnerId.equals(myId, ignoreCase = true))
+        }
+        val srcOcr = runCatching { vault.getNoteOcrText(nid) }.getOrDefault("")
+        val spaceNoteId: String
+        val updatedExisting: Boolean
+        if (existingCopy != null) {
+            val prev = vault.getNote(existingCopy.id)
+            vault.saveNote(
+                prev.copy(
+                    title = src.title,
+                    tags = src.tags,
+                    content = src.content,
+                    notebookId = sid,
+                    trashed = false,
+                    trashedAt = null,
+                    pinned = false,
+                    spaceOwnerId = myId,
+                    spaceSourceNoteId = nid,
+                ),
+                skipAutoHistory = true,
+            )
+            if (srcOcr.isNotBlank()) runCatching { vault.updateNoteOcrText(existingCopy.id, srcOcr, append = false) }
+            spaceNoteId = existingCopy.id
+            updatedExisting = true
+        } else {
+            val created = vault.createPreparedNote(
+                Note(
+                    id = UUID.randomUUID().toString(),
+                    type = src.type,
+                    title = src.title,
+                    notebookId = sid,
+                    tags = src.tags,
+                    content = src.content,
+                    spaceOwnerId = myId,
+                    spaceSourceNoteId = nid,
+                ),
+                prevOcrText = srcOcr,
+            )
+            spaceNoteId = created.id
+            updatedExisting = false
+        }
+        val prunedTombs = pruneTombstones(rec.tombstones)
+        if (spaceNoteId in prunedTombs) {
+            keyStore.putSharedSpace(rec.copy(tombstones = prunedTombs - spaceNoteId))
+        }
+        val pushed = pushSpaceNote(spaceNoteId)
+        _spaceEvents.tryEmit(SpaceEvent("space_updated", sid))
+        Result.success(ShareToSpaceResult(sid, spaceNoteId, updatedExisting, pushed))
+    }
+
+    suspend fun unshareSpaceNote(noteId: String): Result<Int> = withContext(Dispatchers.IO) {
+        if (!vault.isUnlocked) return@withContext Result.failure(IllegalStateException("请先解锁润记"))
+        val nid = noteId.trim()
+        val note = runCatching { vault.getNote(nid) }.getOrNull()
+            ?: return@withContext Result.success(0)
+        val sid = note.notebookId?.trim()?.lowercase().orEmpty()
+        if (!isValidSpaceId(sid)) return@withContext Result.failure(IllegalStateException("该笔记不在共享空间中"))
+        val myId = localDeviceId()
+        val owner = note.spaceOwnerId.trim().lowercase()
+        if (owner.isNotEmpty() && myId.isNotEmpty() && owner != myId) {
+            return@withContext Result.failure(SecurityException("仅共享发布方可取消共享"))
+        }
+        val now = System.currentTimeMillis() / 1000L
+        val rec = keyStore.getSharedSpace(sid)
+        if (rec != null) {
+            val tombs = LinkedHashMap(pruneTombstones(rec.tombstones, now))
+            tombs[nid] = now
+            keyStore.putSharedSpace(rec.copy(tombstones = tombs))
+        }
+        vault.deleteNote(nid, permanent = true)
+        var notified = 0
+        if (rec != null) {
+            val payload = buildJsonObject {
+                put("op", "space_unshare")
+                put("spaceId", sid)
+                put("noteId", nid)
+                put("ownerDeviceId", myId.ifEmpty { owner })
+                put("unsharedAt", now)
+            }
+            for ((pid, m) in rec.members) {
+                val cleanPid = pid.trim().lowercase()
+                if (m.status == "active" && isActivePairedDevice(cleanPid)) {
+                    if (sendSpaceFrame(cleanPid, payload).isSuccess) notified++
+                }
+            }
+        }
+        _spaceEvents.tryEmit(SpaceEvent("note_unshared", sid))
+        Result.success(notified)
+    }
+
+    suspend fun copySpaceNoteToLocal(noteId: String, targetNotebookId: String? = null): Result<Note> = withContext(Dispatchers.IO) {
+        if (!vault.isUnlocked) return@withContext Result.failure(IllegalStateException("请先解锁润记"))
+        val nid = noteId.trim()
+        val src = runCatching { vault.getNote(nid) }.getOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("找不到该笔记"))
+        val cleanTarget = targetNotebookId?.trim()?.takeIf { it.isNotEmpty() && !it.lowercase().startsWith("space_") }
+        val srcOcr = runCatching { vault.getNoteOcrText(nid) }.getOrDefault("")
+        val created = vault.createPreparedNote(
+            Note(
+                id = UUID.randomUUID().toString(),
+                type = src.type,
+                title = src.title,
+                notebookId = cleanTarget,
+                tags = src.tags,
+                content = src.content,
+            ),
+            prevOcrText = srcOcr,
+        )
+        Result.success(created)
     }
 
     suspend fun pushSpaceNote(
@@ -413,8 +604,11 @@ internal class SharedSpaceCoordinator(
         if (!vault.isUnlocked) return@withContext 0
         val note = runCatching { vault.getNote(noteId) }.getOrNull() ?: return@withContext 0
         val sid = note.notebookId?.trim()?.lowercase().orEmpty()
-        if (!isValidSpaceId(sid)) return@withContext 0
+        if (!isValidSpaceId(sid) || note.trashed) return@withContext 0
         if (NotePrivacyLockEngine.normalizeNoteLock(note.noteLock) != null) return@withContext 0
+        val myId = localDeviceId()
+        val noteOwner = note.spaceOwnerId.trim().lowercase()
+        if (noteOwner.isNotEmpty() && myId.isNotEmpty() && noteOwner != myId) return@withContext 0
         val rec = keyStore.getSharedSpace(sid) ?: return@withContext 0
         val activePeers = rec.members.values
             .filter { it.status == "active" }
@@ -423,7 +617,6 @@ internal class SharedSpaceCoordinator(
         if (activePeers.isEmpty()) return@withContext 0
 
         val ocrText = runCatching { vault.getNoteOcrText(noteId) }.getOrDefault("")
-        val myId = localDeviceId()
         var pushed = 0
         for (pid in activePeers) {
             val knownAssets = keyStore.getPeerKnownAssets(pid)
@@ -440,7 +633,7 @@ internal class SharedSpaceCoordinator(
                 for ((k, v) in baseInline) put(k, v)
                 put("op", "space_note")
                 put("spaceId", sid)
-                put("trashed", note.trashed)
+                put("ownerDeviceId", myId.ifEmpty { noteOwner })
             }
             val spaceParcel = encoded.parcelInput.copy(
                 schema = RelayConfig.SYNCTOOL_SPACE_SCHEMA,
@@ -491,6 +684,7 @@ internal class SharedSpaceCoordinator(
         val sids = if (!spaceId.isNullOrBlank()) listOf(spaceId.trim().lowercase()) else spaces.keys.toList()
         var sent = 0
         val now = System.currentTimeMillis() / 1000L
+        val myId = localDeviceId()
         for (sid in sids) {
             val rec = spaces[sid] ?: continue
             val peers = rec.members.values
@@ -499,11 +693,18 @@ internal class SharedSpaceCoordinator(
                 .filter { isActivePairedDevice(it) && (targetPeerIds == null || it in targetPeerIds) }
             if (peers.isEmpty()) continue
             val entries = vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES)
+            val tombs = pruneTombstones(rec.tombstones, now)
             val payload = buildJsonObject {
                 put("op", "space_manifest")
                 put("spaceId", sid)
                 put("reply", reply)
                 put("sentAt", now)
+                put(
+                    "tombstones",
+                    buildJsonObject {
+                        for ((tid, tts) in tombs) put(tid, tts)
+                    },
+                )
                 put(
                     "entries",
                     buildJsonArray {
@@ -513,7 +714,7 @@ internal class SharedSpaceCoordinator(
                                     put("id", e.id)
                                     put("contentHash", e.contentHash)
                                     put("updatedAt", e.updatedAt)
-                                    put("trashed", e.trashed)
+                                    put("ownerDeviceId", e.spaceOwnerId.ifBlank { myId })
                                 }
                             )
                         }
@@ -646,8 +847,12 @@ internal class SharedSpaceCoordinator(
                 keyStore.putSharedSpace(existing.copy(members = members))
                 _spaceEvents.tryEmit(SpaceEvent("member_joined", sid))
                 if (vault.isUnlocked) {
+                    val myId = localDeviceId()
                     for (e in vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES)) {
-                        if (!e.trashed) pushSpaceNote(e.id, targetPeerIds = setOf(senderId))
+                        val own = e.spaceOwnerId.trim().lowercase()
+                        if (own.isEmpty() || myId.isEmpty() || own == myId) {
+                            pushSpaceNote(e.id, targetPeerIds = setOf(senderId))
+                        }
                     }
                     reconcileSpaces(spaceId = sid, targetPeerIds = setOf(senderId), reply = true)
                 }
@@ -668,53 +873,113 @@ internal class SharedSpaceCoordinator(
                     existing.ownerDeviceId.equals(senderId, ignoreCase = true)
                 if (removedByOwner) {
                     keyStore.deleteSharedSpace(sid)
+                    cleanupSpaceNotesOnLeave(sid)
                 } else if (senderId in existing.members) {
                     val members = LinkedHashMap(existing.members)
                     members.remove(senderId)
                     keyStore.putSharedSpace(existing.copy(members = members))
+                    cleanupSpaceNotesOnLeave(sid, onlyOwnerId = senderId)
                 }
                 _spaceEvents.tryEmit(SpaceEvent("member_left", sid))
+            }
+            "space_unshare" -> {
+                if (!vault.isUnlocked) return
+                val existing = keyStore.getSharedSpace(sid) ?: return
+                if (existing.members[senderId]?.status != "active") return
+                val nid = inline?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (nid.isEmpty()) return
+                val claimedOwner = inline?.get("ownerDeviceId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifBlank { senderId }
+                if (claimedOwner != senderId) return
+                val unsharedAt = inline?.get("unsharedAt")?.jsonPrimitive?.longOrNull ?: now
+                val tombs = LinkedHashMap(pruneTombstones(existing.tombstones, now))
+                tombs[nid] = maxOf(tombs[nid] ?: 0L, unsharedAt)
+                keyStore.putSharedSpace(existing.copy(tombstones = tombs))
+                val entry = vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES).firstOrNull { it.id == nid }
+                if (entry != null) {
+                    val noteOwner = entry.spaceOwnerId.trim().lowercase()
+                    if (noteOwner.isEmpty() || noteOwner == senderId) {
+                        runCatching { vault.deleteNote(nid, permanent = true) }
+                        DiagLogger.record("SYNC-SPACE-UNSHARE", "收到取消共享", "space=${sid.take(12)}", level = "INFO")
+                        _spaceEvents.tryEmit(SpaceEvent("note_unshared", sid))
+                    }
+                }
             }
             "space_manifest" -> {
                 if (!vault.isUnlocked) return
                 val existing = keyStore.getSharedSpace(sid) ?: return
                 if (existing.members[senderId]?.status != "active") return
+                val tombs = LinkedHashMap(pruneTombstones(existing.tombstones, now))
+                var tombDirty = false
+                var deletedAny = false
+                val rawTombs = inline?.get("tombstones") as? JsonObject
+                if (rawTombs != null) {
+                    val currentEntries = vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES).associateBy { it.id }
+                    for ((tid, el) in rawTombs) {
+                        val tts = el.jsonPrimitive.longOrNull ?: continue
+                        if (tts > (tombs[tid] ?: 0L)) {
+                            tombs[tid] = tts
+                            tombDirty = true
+                        }
+                        val localEntry = currentEntries[tid]
+                        if (localEntry != null) {
+                            val noteOwner = localEntry.spaceOwnerId.trim().lowercase()
+                            if (noteOwner.isEmpty() || noteOwner == senderId) {
+                                runCatching { vault.deleteNote(tid, permanent = true) }
+                                deletedAny = true
+                            }
+                        }
+                    }
+                }
+                if (tombDirty) {
+                    keyStore.putSharedSpace(existing.copy(tombstones = pruneTombstones(tombs, now)))
+                }
+                if (deletedAny) {
+                    _spaceEvents.tryEmit(SpaceEvent("note_unshared", sid))
+                }
+
+                val myId = localDeviceId()
                 val rawEntries = inline?.get("entries") as? JsonArray ?: return
-                val remoteById = LinkedHashMap<String, Triple<String, String, Boolean>>()
+                val remoteById = LinkedHashMap<String, Triple<String, String, String>>()
                 for (el in rawEntries) {
                     val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
                     val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     if (id.isEmpty()) continue
                     val h = obj["contentHash"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     val u = obj["updatedAt"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val tr = obj["trashed"]?.jsonPrimitive?.booleanOrNull == true
-                    remoteById[id] = Triple(h, u, tr)
+                    val own = obj["ownerDeviceId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifBlank { senderId }
+                    remoteById[id] = Triple(h, u, own)
                 }
                 val localEntries = vault.listSpaceManifestEntries(sid, MAX_MANIFEST_ENTRIES)
-                val localIds = HashSet<String>(localEntries.size)
-                var needReply = false
+                val localById = localEntries.associateBy { it.id }
+
+                // Owner-authoritative: ONLY push my own published notes!
                 for (loc in localEntries) {
-                    localIds.add(loc.id)
+                    if (loc.id in tombs) continue
+                    val locOwner = loc.spaceOwnerId.trim().lowercase()
+                    if (locOwner.isNotEmpty() && myId.isNotEmpty() && locOwner != myId) continue
                     val rem = remoteById[loc.id]
                     if (rem == null) {
-                        if (!loc.trashed) pushSpaceNote(loc.id, targetPeerIds = setOf(senderId))
+                        pushSpaceNote(loc.id, targetPeerIds = setOf(senderId))
                         continue
                     }
                     val sameHash = loc.contentHash.isNotEmpty() && loc.contentHash == rem.first
-                    val sameTrash = loc.trashed == rem.third
-                    if (sameHash && sameTrash) continue
-                    if (loc.updatedAt >= rem.second) {
+                    if (!sameHash && loc.updatedAt > rem.second) {
                         pushSpaceNote(loc.id, targetPeerIds = setOf(senderId))
-                    } else {
-                        needReply = true
                     }
                 }
-                if (!needReply) {
-                    for ((remId, rem) in remoteById) {
-                        if (remId !in localIds && !rem.third) {
-                            needReply = true
-                            break
-                        }
+
+                var needReply = false
+                for ((remId, rem) in remoteById) {
+                    if (remId in tombs || rem.third != senderId) continue
+                    val loc = localById[remId]
+                    if (loc == null) {
+                        needReply = true
+                        break
+                    }
+                    val sameHash = loc.contentHash.isNotEmpty() && loc.contentHash == rem.first
+                    if (!sameHash && rem.second > loc.updatedAt) {
+                        needReply = true
+                        break
                     }
                 }
                 val isReply = inline?.get("reply")?.jsonPrimitive?.booleanOrNull == true
@@ -734,9 +999,17 @@ internal class SharedSpaceCoordinator(
         if (!isValidSpaceId(sid) || !vault.isUnlocked) return
         val space = keyStore.getSharedSpace(sid) ?: return
         if (space.members[senderId]?.status != "active") return
+        val ownerId = inline?.get("ownerDeviceId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifBlank { senderId }
+        if (ownerId != senderId) return
+        val incomingNoteId = inline?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val tombs = pruneTombstones(space.tombstones)
+        if (incomingNoteId.isNotEmpty() && incomingNoteId in tombs) {
+            val updIso = inline?.get("updatedAt")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val updSec = runCatching { Instant.parse(updIso).epochSecond }.getOrDefault(0L)
+            if (updSec <= (tombs[incomingNoteId] ?: 0L)) return
+        }
         vault.ensureSpaceNotebook(sid, space.name, normalizeColorHex(space.color))
         engine.observeVerifiedSenderManifest(rec.manifest)
-        val forceTrashed = inline?.get("trashed")?.jsonPrimitive?.booleanOrNull
         val merged = ParcelCodec.importReceivedParcel(
             vault = vault,
             received = rec,
@@ -744,7 +1017,8 @@ internal class SharedSpaceCoordinator(
             rootTempDir = tempDir,
             senderIsPaired = true,
             forceNotebookId = sid,
-            forceTrashed = forceTrashed,
+            forceTrashed = false,
+            forceSpaceOwnerId = ownerId,
         )
         if (merged != null) {
             keyStore.recordDeviceTransfer(senderId, System.currentTimeMillis() / 1000L)

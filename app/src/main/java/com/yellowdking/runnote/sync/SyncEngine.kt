@@ -350,6 +350,8 @@ class SyncEngine(
 
     suspend fun listSpaces(): SpacesSnapshot = sharedSpaces.listSpaces()
 
+    suspend fun getLocalDeviceId(): String = sharedSpaces.localDeviceId()
+
     suspend fun createSpace(name: String, color: String = "#4B8B78", deviceIds: List<String> = emptyList()): Result<SharedSpaceRecord> =
         sharedSpaces.createSpace(name, color, deviceIds)
 
@@ -367,6 +369,15 @@ class SyncEngine(
 
     suspend fun reconcileSpaces(spaceId: String? = null): Int =
         sharedSpaces.reconcileSpaces(spaceId)
+
+    suspend fun shareNoteToSpace(noteId: String, spaceId: String): Result<ShareToSpaceResult> =
+        sharedSpaces.shareNoteToSpace(noteId, spaceId)
+
+    suspend fun unshareSpaceNote(noteId: String): Result<Int> =
+        sharedSpaces.unshareSpaceNote(noteId)
+
+    suspend fun copySpaceNoteToLocal(noteId: String, targetNotebookId: String? = null): Result<com.yellowdking.runnote.data.Note> =
+        sharedSpaces.copySpaceNoteToLocal(noteId, targetNotebookId)
 
     suspend fun createWebShare(
         noteId: String,

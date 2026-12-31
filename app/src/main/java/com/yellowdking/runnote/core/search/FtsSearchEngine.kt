@@ -622,7 +622,7 @@ class FtsSearchEngine {
         visualTagsText: String = "",
         resolveAttachmentText: (DocAttachmentData) -> String = { "" },
     ) {
-        if (summary.trashed) {
+        if (summary.trashed || summary.notebookId?.trim()?.lowercase()?.startsWith("space_") == true) {
             removeNote(summary.id)
             return
         }
@@ -719,7 +719,7 @@ class FtsSearchEngine {
 
     @JvmOverloads
     fun updateSummaryAndOcr(summary: NoteSummary, rawOcrOverride: String? = null) {
-        if (summary.trashed) {
+        if (summary.trashed || summary.notebookId?.trim()?.lowercase()?.startsWith("space_") == true) {
             removeNote(summary.id)
             return
         }

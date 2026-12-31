@@ -157,11 +157,11 @@ class V440PureLocalAiTest {
     @Test
     fun v440SourceInvariantsNoRemoteOcrOrVoiceRelayAndSyncPreserved() {
         val root = resolveProjectRoot()
-        assertEquals("4.9.23", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("4.9.24", File(root, "VERSION").readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 64"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.23""""))
+        assertTrue(gradleSrc.contains("versionCode = 65"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.24""""))
 
         val javaRoot = File(root, "app/src/main/java/com/yellowdking/runnote")
         val settingsSrc = File(javaRoot, "ui/screens/SettingsScreen.kt").readText(Charsets.UTF_8)

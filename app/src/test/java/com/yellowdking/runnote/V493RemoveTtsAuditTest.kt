@@ -41,11 +41,11 @@ class V493RemoveTtsAuditTest {
     fun ttsEngineUiAndBundledModelsAreCompletelyPurgedInV493() {
         val root = resolveProjectRoot()
 
-        // 1. Version 4.9.3 (versionCode = 64) contract
-        assertEquals("4.9.23", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        // 1. Version 4.9.3 (versionCode = 65) contract
+        assertEquals("4.9.24", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 64"))
-        assertTrue(gradleSrc.contains("""versionName = "4.9.23""""))
+        assertTrue(gradleSrc.contains("versionCode = 65"))
+        assertTrue(gradleSrc.contains("""versionName = "4.9.24""""))
         assertFalse("Unused Kokoro .fst noCompress entry must be removed", gradleSrc.contains(""""fst""""))
 
         // 2. OfflineTtsPlayer.kt and TTS asset directories must not exist

@@ -1128,6 +1128,7 @@ class RelayAndParcelTest {
                 ownerDeviceId = devA,
                 createdAt = 1_798_700_000L,
                 members = mapOf(devA to SharedSpaceMember(devA, "润记 Windows", "windows", "active", 1_798_700_000L)),
+                tombstones = mapOf("old-unshared-1" to (System.currentTimeMillis() / 1000L)),
             )
         )
         ks.putIncomingSpaceInvite(
@@ -1142,15 +1143,17 @@ class RelayAndParcelTest {
             )
         )
 
-        // Reload keystore from encrypted sync_state.enc -> both space & invite survive intact
+        // Reload keystore from encrypted sync_state.enc -> space, invite & tombstones survive intact
         val ks2 = VaultKeyStore(v)
         val (spaces, invites) = ks2.getSpacesSnapshot()
         assertEquals("日常共享", spaces[sid]?.name)
         assertEquals("active", spaces[sid]?.members?.get(devA)?.status)
+        assertTrue(spaces[sid]?.tombstones?.containsKey("old-unshared-1") == true)
         assertEquals("待同意空间", invites["space_1111222233334444"]?.name)
 
-        // Incoming space note pins notebookId = sid and syncs trashed=true cleanly even when content hash is unchanged!
+        // Space notes are strictly isolated from main listNotes & searchNotes, visible ONLY when filtering spaceId!
         v.ensureSpaceNotebook(sid, "日常共享", "#4B8B78")
+        val localNote = v.createNote(type = "text", title = "本地私密草稿")
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
         val (aid, _) = v.saveAsset(pngBytes, "image/png")
         val first = v.applyIncomingSyncNote(
@@ -1159,6 +1162,7 @@ class RelayAndParcelTest {
                 type = "text",
                 title = "空间共享笔记",
                 notebookId = sid,
+                spaceOwnerId = devA,
                 updatedAt = "2026-12-31T10:00:00Z",
                 content = kotlinx.serialization.json.buildJsonObject {
                     put("markdown", kotlinx.serialization.json.JsonPrimitive("hello ![img](asset://$aid)"))
@@ -1171,18 +1175,44 @@ class RelayAndParcelTest {
             recordPeer = true,
         )
         assertEquals(sid, first.note.notebookId)
+        assertEquals(devA, first.note.spaceOwnerId)
         assertFalse(first.note.trashed)
+        val mainIds = v.listNotes(trashed = false).map { it.id }
+        assertTrue(localNote.id in mainIds)
+        assertFalse("sp-note-1" in mainIds)
+        assertEquals(listOf("sp-note-1"), v.listNotes(notebookId = sid).map { it.id })
+        assertTrue(v.searchNotes("空间共享笔记").isEmpty())
 
-        val trashedMerge = v.applyIncomingSyncNote(
-            incomingNote = first.note.copy(trashed = true, updatedAt = "2026-12-31T10:05:00Z"),
+        // Owner-authoritative overwrite updates space note in-place with ZERO conflict copies!
+        val updatedMerge = v.applyIncomingSyncNote(
+            incomingNote = first.note.copy(title = "主人更新后的标题", updatedAt = "2026-12-31T10:05:00Z"),
             senderId = devA,
             senderLabel = "润记 Windows",
             senderPlatform = "windows",
-            incomingRev = 1,
+            incomingRev = 2,
             recordPeer = true,
         )
-        assertTrue(trashedMerge.note.trashed)
-        assertEquals(sid, trashedMerge.note.notebookId)
+        assertEquals("updated", updatedMerge.action)
+        assertEquals("主人更新后的标题", updatedMerge.note.title)
+        assertEquals(1, v.listNotes(notebookId = sid).size)
+
+        // Canonical numeric hash equivalence (`1.0 == 1`, `0.0 == 0`) matches Desktop Python/JS byte-for-byte!
+        val skInt = com.yellowdking.runnote.data.Note(
+            id = "sk-1",
+            type = "sketch",
+            title = "涂鸦",
+            content = buildJsonObject {
+                put("opacity", 1)
+                put("zoom", 0)
+            },
+        )
+        val skFlt = skInt.copy(
+            content = buildJsonObject {
+                put("opacity", 1.0)
+                put("zoom", 0.0)
+            },
+        )
+        assertEquals(computeNoteContentHash(skInt), computeNoteContentHash(skFlt))
 
         // Unpairing peer removes them from all spaces and pending invites
         ks2.removePeerFromSpaces(devA)

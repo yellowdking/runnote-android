@@ -162,7 +162,11 @@ fun NoteListScreen(
     onEmptyTrash: () -> Unit = {},
     onOpenTodoBoard: () -> Unit = {},
     onOpenQuickCapture: () -> Unit = {},
-    onMoveNoteToSpace: (noteId: String, spaceId: String?) -> Unit = { _, _ -> },
+    localDeviceId: String = "",
+    peerLabelMap: Map<String, String> = emptyMap(),
+    onShareNoteToSpace: (noteId: String, spaceId: String) -> Unit = { _, _ -> },
+    onUnshareSpaceNote: (noteId: String) -> Unit = {},
+    onCopySpaceNoteToLocal: (noteId: String) -> Unit = {},
     onBatchAddNotesToSpace: (spaceId: String, noteIds: List<String>) -> Unit = { _, _ -> },
     loadCandidateNotesForSpace: (suspend (spaceId: String) -> List<NoteSummary>)? = null,
     onOpenSpacesTab: (autoCreate: Boolean) -> Unit = {},
@@ -817,7 +821,7 @@ fun NoteListScreen(
                                         shape = RoundedCornerShape(RunNoteRadii.pill),
                                         border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
                                     ) {
-                                        Text("移入笔记", color = colors.accent)
+                                        Text("共享笔记", color = colors.accent)
                                     }
                                 }
                             }
@@ -837,20 +841,29 @@ fun NoteListScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(displayItems, key = { it.first.id }) { (summary, snippet, matchSource) ->
-                        val cardSpaceName = if (!summary.trashed) summary.notebookId?.let { spaceNameById[it] } else null
+                        val inSpace = !summary.trashed && summary.notebookId?.startsWith("space_") == true
+                        val ownerId = summary.spaceOwnerId.trim().lowercase()
+                        val isMine = !inSpace || ownerId.isEmpty() || localDeviceId.isBlank() || ownerId == localDeviceId.trim().lowercase()
+                        val ownerBadge = if (inSpace) {
+                            if (isMine) "我共享" else peerLabelMap[ownerId]?.let { "来自 $it" } ?: "只读"
+                        } else {
+                            null
+                        }
                         NoteCard(
                             summary = summary,
                             snippet = snippet,
                             matchSource = matchSource,
-                            spaceName = cardSpaceName,
-                            inSpaceFilter = activeSpaceFilter != null && summary.notebookId == activeSpaceFilter.id,
+                            spaceBadge = ownerBadge,
+                            inSpace = inSpace,
                             selectedTag = selectedTag,
                             onTagClick = { clickedTag ->
                                 onSelectTag(if (clickedTag == selectedTag) null else clickedTag)
                             },
                             onClick = { if (!openingNote) onOpenNote(summary) },
                             onLongClick = { actionNote = summary },
-                            onQuickShare = { onShareNote(summary) },
+                            onQuickShare = {
+                                if (inSpace) onCopySpaceNoteToLocal(summary.id) else onShareNote(summary)
+                            },
                         )
                     }
                 }
@@ -935,29 +948,37 @@ fun NoteListScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
-                if (!target.trashed) {
-                    if (!target.noteLocked) {
-                        val curSpaceName = target.notebookId?.let { spaceNameById[it] }
-                        val spaceRowLabel = when {
-                            spaceNotebooks.size == 1 && curSpaceName != null -> "移出空间"
-                            curSpaceName != null -> "切换空间"
-                            else -> "加入空间"
+                val targetInSpace = !target.trashed && target.notebookId?.startsWith("space_") == true
+                val targetOwner = target.spaceOwnerId.trim().lowercase()
+                val targetIsMine = !targetInSpace || targetOwner.isEmpty() || localDeviceId.isBlank() || targetOwner == localDeviceId.trim().lowercase()
+                if (targetInSpace) {
+                    SheetActionRow(Icons.Rounded.ContentCopy, "复制到笔记本", colors.accent) {
+                        actionNote = null
+                        onCopySpaceNoteToLocal(target.id)
+                    }
+                    if (targetIsMine) {
+                        SheetActionRow(Icons.Rounded.Close, "取消共享", colors.danger) {
+                            actionNote = null
+                            onUnshareSpaceNote(target.id)
                         }
+                    }
+                } else if (!target.trashed) {
+                    if (!target.noteLocked) {
                         ListItem(
                             headlineContent = {
-                                Text(spaceRowLabel, style = MaterialTheme.typography.bodyLarge, color = colors.accent)
+                                Text("共享到空间", style = MaterialTheme.typography.bodyLarge, color = colors.accent)
                             },
                             leadingContent = {
                                 Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent)
                             },
-                            trailingContent = if (curSpaceName != null || spaceNotebooks.size == 1) {
+                            trailingContent = if (spaceNotebooks.size == 1) {
                                 {
                                     Surface(
                                         shape = RoundedCornerShape(RunNoteRadii.pill),
                                         color = colors.accentSoft,
                                     ) {
                                         Text(
-                                            text = curSpaceName ?: spaceNotebooks[0].name,
+                                            text = spaceNotebooks[0].name,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.accent,
                                             maxLines = 1,
@@ -976,10 +997,7 @@ fun NoteListScreen(
                                 actionNote = null
                                 when {
                                     spaceNotebooks.isEmpty() -> onOpenSpacesTab(true)
-                                    spaceNotebooks.size == 1 -> {
-                                        val nextSpace = if (target.notebookId == spaceNotebooks[0].id) null else spaceNotebooks[0].id
-                                        onMoveNoteToSpace(target.id, nextSpace)
-                                    }
+                                    spaceNotebooks.size == 1 -> onShareNoteToSpace(target.id, spaceNotebooks[0].id)
                                     else -> spacePickerNote = target
                                 }
                             },
@@ -1109,7 +1127,7 @@ fun NoteListScreen(
         SpacePickerSheet(
             spaces = spaceNotebooks,
             currentNotebookId = target.notebookId,
-            onSelectSpace = { sid -> onMoveNoteToSpace(target.id, sid) },
+            onSelectSpace = { sid -> if (sid != null) onShareNoteToSpace(target.id, sid) },
             onCreateSpace = { onOpenSpacesTab(true) },
             onDismiss = { spacePickerNote = null },
         )
@@ -1353,8 +1371,8 @@ private fun NoteCard(
     summary: NoteSummary,
     snippet: String,
     matchSource: String? = null,
-    spaceName: String? = null,
-    inSpaceFilter: Boolean = false,
+    spaceBadge: String? = null,
+    inSpace: Boolean = false,
     selectedTag: String? = null,
     onTagClick: (String) -> Unit = {},
     onClick: () -> Unit,
@@ -1362,7 +1380,6 @@ private fun NoteCard(
     onQuickShare: () -> Unit,
 ) {
     val colors = RunNoteTheme.colors
-    val inSpace = !spaceName.isNullOrBlank()
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1423,7 +1440,7 @@ private fun NoteCard(
                             )
                         }
                     }
-                    if (inSpace && !inSpaceFilter) {
+                    if (inSpace && !spaceBadge.isNullOrBlank()) {
                         Surface(
                             shape = RoundedCornerShape(RunNoteRadii.pill),
                             color = colors.accentSoft,
@@ -1441,12 +1458,12 @@ private fun NoteCard(
                                     modifier = Modifier.size(11.dp),
                                 )
                                 Text(
-                                    text = spaceName!!,
+                                    text = spaceBadge,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.accent,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 84.dp),
+                                    modifier = Modifier.widthIn(max = 96.dp),
                                 )
                             }
                         }
@@ -1459,7 +1476,7 @@ private fun NoteCard(
                             modifier = Modifier.size(14.dp),
                         )
                     }
-                    if (summary.pinned) {
+                    if (!inSpace && summary.pinned) {
                         Icon(
                             imageVector = Icons.Rounded.PushPin,
                             contentDescription = "已置顶",
@@ -1467,7 +1484,7 @@ private fun NoteCard(
                             modifier = Modifier.size(14.dp),
                         )
                     }
-                    if (summary.favorite) {
+                    if (!inSpace && summary.favorite) {
                         Icon(
                             imageVector = Icons.Rounded.Star,
                             contentDescription = "星标",
@@ -1475,7 +1492,7 @@ private fun NoteCard(
                             modifier = Modifier.size(14.dp),
                         )
                     }
-                    if (summary.syncBadge == "dirty" || (!inSpace && summary.syncBadge != "none")) {
+                    if (!inSpace && summary.syncBadge != "none") {
                         val dotColor = if (summary.syncBadge == "dirty") colors.amber else colors.success
                         Box(
                             modifier = Modifier
@@ -1499,9 +1516,9 @@ private fun NoteCard(
                             modifier = Modifier.size(28.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Share,
-                                contentDescription = "分享",
-                                tint = colors.textMuted,
+                                imageVector = if (inSpace) Icons.Rounded.ContentCopy else Icons.Rounded.Share,
+                                contentDescription = if (inSpace) "复制到笔记本" else "分享",
+                                tint = if (inSpace) colors.accent else colors.textMuted,
                                 modifier = Modifier.size(16.dp),
                             )
                         }

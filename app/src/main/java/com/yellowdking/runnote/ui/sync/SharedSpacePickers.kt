@@ -75,19 +75,18 @@ fun SpacePickerSheet(
                 .padding(bottom = 24.dp),
         ) {
             Text(
-                text = "共享空间",
+                text = "共享到空间",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
             spaces.forEach { sp ->
-                val selected = currentNotebookId == sp.id
                 ListItem(
                     headlineContent = {
                         Text(
                             text = sp.name,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = if (selected) colors.accent else colors.textPrimary,
+                            color = colors.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -99,37 +98,10 @@ fun SpacePickerSheet(
                             tint = colors.accent,
                         )
                     },
-                    trailingContent = if (selected) {
-                        {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = colors.accent,
-                            )
-                        }
-                    } else {
-                        null
-                    },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     modifier = Modifier.clickable {
                         onDismiss()
                         onSelectSpace(sp.id)
-                    },
-                )
-            }
-            if (inSpace) {
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                    color = colors.borderSubtle,
-                )
-                ListItem(
-                    headlineContent = {
-                        Text("移出空间", style = MaterialTheme.typography.bodyLarge, color = colors.danger)
-                    },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable {
-                        onDismiss()
-                        onSelectSpace(null)
                     },
                 )
             }
@@ -191,7 +163,7 @@ fun QuickAddNotesToSpaceSheet(
                 ) {
                     Icon(Icons.Rounded.Groups, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
                     Text(
-                        text = "移入「$spaceName」",
+                        text = "共享到「$spaceName」",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
                         maxLines = 1,
@@ -205,7 +177,7 @@ fun QuickAddNotesToSpaceSheet(
 
             if (candidates.isEmpty()) {
                 Text(
-                    text = "暂无可移入笔记",
+                    text = "暂无可共享笔记",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textMuted,
                     modifier = Modifier
@@ -275,7 +247,7 @@ fun QuickAddNotesToSpaceSheet(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (selectedIds.isEmpty()) "加入" else "加入 (${selectedIds.size})")
+                    Text(if (selectedIds.isEmpty()) "共享" else "共享 (${selectedIds.size})")
                 }
             }
         }

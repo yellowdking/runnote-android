@@ -995,6 +995,57 @@ internal fun mergeIncomingSyncNoteInternal(
     val lastSyncedHash = prevPeer?.lastSyncedHash?.ifBlank { null } ?: localSync.baseHash
     val peerLastHash = prevPeer?.peerLastHash.orEmpty()
 
+    // Owner-authoritative direct overwrite for Shared Space notes (single writer -> ZERO conflict copies!)
+    val incomingSpaceId = inc.notebookId?.trim()?.lowercase()?.takeIf { it.startsWith("space_") }
+    if (incomingSpaceId != null) {
+        val incOwner = inc.spaceOwnerId.trim().lowercase().ifBlank { senderId.trim().lowercase() }
+        val localOwner = localNote.spaceOwnerId.trim().lowercase()
+        if (localOwner.isNotEmpty() && incOwner.isNotEmpty() && localOwner != incOwner) {
+            return IncomingMergeResult(
+                action = "unchanged",
+                note = localNote,
+                summary = index[cleanId] ?: makeNoteSummary(localNote),
+            )
+        }
+        val mergedNoteBase = localNote.copy(
+            notebookId = incomingSpaceId,
+            spaceOwnerId = incOwner.ifEmpty { localOwner },
+            title = inc.title.trim().ifEmpty { localNote.title },
+            tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            content = inc.content,
+            noteLock = null,
+            trashed = false,
+            trashedAt = null,
+            pinned = false,
+            updatedAt = inc.updatedAt.ifBlank { utcNowIso() },
+        )
+        val savedHash = computeNoteContentHash(mergedNoteBase)
+        val mergedRev = maxOf(localSync.rev, incRev)
+        val prevOcr = (index[cleanId]?.ocrText?.ifEmpty { null } ?: localSync.ocrText).take(4000)
+        val mergedOcr = incOcrText.ifEmpty { prevOcr }
+        val mergedNote = mergedNoteBase.copy(
+            syncMeta = localSync.copy(
+                rev = mergedRev,
+                contentHash = savedHash,
+                baseHash = savedHash,
+                lastModifiedBy = peerKey,
+                ocrAssetIds = (localSync.ocrAssetIds + incOcrAids).distinct(),
+                ocrText = mergedOcr,
+            )
+        )
+        VaultCrypto.atomicWriteBytes(noteFile, VaultCrypto.encryptJson(mergedNote, key, VaultCrypto.KIND_NOTE, cleanId))
+        index[cleanId] = makeNoteSummary(mergedNote, prevOcrText = mergedOcr)
+        persistIndexFn()
+        val summary = if (recordPeer) {
+            recordNoteSyncedFn(
+                cleanId, peerKey, senderLabel, senderPlatform, savedHash, incHash, mergedRev, cleanSyncedAids,
+            )
+        } else {
+            index.getValue(cleanId)
+        }
+        return IncomingMergeResult(action = "updated", note = getNoteFn(cleanId), summary = summary)
+    }
+
     if (
         !lockChanged && (
             incHash == localHash ||
@@ -1104,24 +1155,32 @@ internal fun mergeIncomingSyncNoteInternal(
     }
     val existingOcr = (index[cleanId]?.ocrText?.ifEmpty { null } ?: localSync.ocrText).take(4000)
 
+    val conflictNbId = localNote.notebookId?.takeUnless { it.trim().lowercase().startsWith("space_") }
+    fun hasDuplicateConflict(targetHash: String): Boolean =
+        targetHash.isNotEmpty() && index.values.any { !it.trashed && it.conflictOf == cleanId && it.contentHash == targetHash }
+
     if (incomingWinsMain) {
-        val copyNote = createNoteInternalFn(
-            Note(
-                id = UUID.randomUUID().toString(),
-                type = localNote.type,
-                title = "${localNote.title}（冲突副本）",
-                notebookId = localNote.notebookId,
-                tags = localNote.tags,
-                pinned = false,
-                sortOrder = localNote.sortOrder + 1.0,
-                content = localNote.content,
-                conflictOf = cleanId,
-                noteLock = localLock,
-            ),
-            existingOcr,
-            true,
-        )
-        val conflictSummary = index.getValue(copyNote.id)
+        val conflictSummary = if (!hasDuplicateConflict(localHash)) {
+            val copyNote = createNoteInternalFn(
+                Note(
+                    id = UUID.randomUUID().toString(),
+                    type = localNote.type,
+                    title = "${localNote.title}（冲突副本）",
+                    notebookId = conflictNbId,
+                    tags = localNote.tags,
+                    pinned = false,
+                    sortOrder = localNote.sortOrder + 1.0,
+                    content = localNote.content,
+                    conflictOf = cleanId,
+                    noteLock = localLock,
+                ),
+                existingOcr,
+                true,
+            )
+            index.getValue(copyNote.id)
+        } else {
+            null
+        }
 
         val mainBase = localNote.copy(
             title = inc.title.trim().ifEmpty { localNote.title },
@@ -1161,26 +1220,30 @@ internal fun mergeIncomingSyncNoteInternal(
         )
     }
 
-    val copyNote = createNoteInternalFn(
-        Note(
-            id = UUID.randomUUID().toString(),
-            type = inc.type,
-            title = "${inc.title.trim().ifEmpty { localNote.title }}（冲突副本）",
-            notebookId = localNote.notebookId,
-            tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
-            pinned = false,
-            sortOrder = localNote.sortOrder + 1.0,
-            content = inc.content,
-            conflictOf = cleanId,
-            noteLock = incLock,
-        ),
-        incOcrText,
-        true,
-    )
-    val conflictSummary = index.getValue(copyNote.id)
+    val conflictSummary = if (!hasDuplicateConflict(incNormHash)) {
+        val copyNote = createNoteInternalFn(
+            Note(
+                id = UUID.randomUUID().toString(),
+                type = inc.type,
+                title = "${inc.title.trim().ifEmpty { localNote.title }}（冲突副本）",
+                notebookId = conflictNbId,
+                tags = inc.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+                pinned = false,
+                sortOrder = localNote.sortOrder + 1.0,
+                content = inc.content,
+                conflictOf = cleanId,
+                noteLock = incLock,
+            ),
+            incOcrText,
+            true,
+        )
+        index.getValue(copyNote.id)
+    } else {
+        null
+    }
     val mainSummary = if (recordPeer) {
         recordNoteSyncedFn(
-            cleanId, peerKey, senderLabel, senderPlatform, incHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
+            cleanId, peerKey, senderLabel, senderPlatform, localHash, incHash, maxOf(localSync.rev, incRev), cleanSyncedAids,
         )
     } else {
         index.getValue(cleanId)

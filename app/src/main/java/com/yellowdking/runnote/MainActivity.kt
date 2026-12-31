@@ -356,6 +356,8 @@ private fun RunNoteApp(
     var trashedOnly by rememberSaveable { mutableStateOf(false) }
 
     var inboxCount by remember { mutableIntStateOf(0) }
+    var localDeviceId by remember { mutableStateOf("") }
+    var peerLabelMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var showQuickCaptureSheet by rememberSaveable { mutableStateOf(false) }
     var quickCaptureToken by remember { mutableIntStateOf(0) }
     var showShareSheet by rememberSaveable { mutableStateOf(false) }
@@ -531,7 +533,15 @@ private fun RunNoteApp(
     suspend fun refreshInboxBadge() {
         if (!vaultStatus.unlocked) return
         val inboxRes = syncEngine.listInbox()
-        val inviteCount = runCatching { syncEngine.listSpaces().invites.size }.getOrDefault(0)
+        val snap = runCatching { syncEngine.listSpaces() }.getOrNull()
+        if (snap != null && snap.localDeviceId.isNotBlank()) {
+            localDeviceId = snap.localDeviceId
+        }
+        val devs = runCatching { syncEngine.listDevices() }.getOrDefault(emptyList())
+        if (devs.isNotEmpty()) {
+            peerLabelMap = devs.associate { it.deviceId.trim().lowercase() to it.label }
+        }
+        val inviteCount = snap?.invites?.size ?: 0
         inboxRes.onSuccess { items ->
             inboxCount = items.size + inviteCount
         }.onFailure {
@@ -543,83 +553,65 @@ private fun RunNoteApp(
         withContext(Dispatchers.IO) {
             if (!vault.isUnlocked) return@withContext emptyList()
             runCatching {
-                vault.listNotes(trashed = false)
-                    .filter { !it.noteLocked && it.notebookId != spaceId }
+                vault.listNotes(trashed = false).filter { !it.noteLocked }
             }.getOrDefault(emptyList())
         }
 
-    fun moveNoteToSpace(noteId: String, targetSpaceId: String?) {
+    fun shareNoteToSpace(noteId: String, spaceId: String) {
         scope.launch {
             saveCoordinator.awaitIdle()
-            val res = saveCoordinator.mutex.withLock {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val existing = vault.getNote(noteId)
-                        if (targetSpaceId != null && NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) != null) {
-                            throw SecurityException("已加锁")
-                        }
-                        val prevNb = existing.notebookId
-                        val updated = existing.copy(notebookId = targetSpaceId)
-                        val summary = vault.saveNote(updated)
-                        Triple(prevNb, updated, summary)
-                    }
-                }
-            }
-            res.onSuccess { (prevNb, updated, summary) ->
-                if (latestEditedNotes.containsKey(noteId)) {
-                    latestEditedNotes[noteId] = updated
-                }
-                val curRoute = route
-                if (curRoute is AppRoute.Editor && curRoute.note.id == noteId) {
-                    navigateTo(AppRoute.Editor(updated))
-                }
-                if (shareTargetNote?.id == noteId) {
-                    shareTargetNote = summary
-                }
+            val res = syncEngine.shareNoteToSpace(noteId, spaceId)
+            res.onSuccess { r ->
                 refreshData()
-                val targetIsSpace = targetSpaceId?.startsWith("space_") == true
-                val prevIsSpace = prevNb?.startsWith("space_") == true
-                if (targetIsSpace) {
-                    scope.launch(Dispatchers.IO) { runCatching { syncEngine.pushSpaceNote(noteId) } }
-                    showError(if (prevIsSpace) "已切换" else "已加入")
-                } else if (prevIsSpace) {
-                    showError("已移出")
-                }
+                showError(if (r.updated) "已更新空间" else "已共享到空间")
             }.onFailure { err ->
-                showError(err.message ?: "移动失败")
+                showError(err.message ?: "共享失败")
             }
         }
     }
 
-    fun batchAddNotesToSpace(spaceId: String, noteIds: List<String>) {
+    fun unshareSpaceNote(noteId: String) {
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            val res = syncEngine.unshareSpaceNote(noteId)
+            res.onSuccess {
+                latestEditedNotes.remove(noteId)
+                val curRoute = route
+                if (curRoute is AppRoute.Editor && curRoute.note.id == noteId) {
+                    navigateTo(AppRoute.List)
+                }
+                refreshData()
+                showError("已取消共享")
+            }.onFailure { err ->
+                showError(err.message ?: "取消共享失败")
+            }
+        }
+    }
+
+    fun copySpaceNoteToLocal(noteId: String) {
+        scope.launch {
+            saveCoordinator.awaitIdle()
+            val res = syncEngine.copySpaceNoteToLocal(noteId)
+            res.onSuccess {
+                refreshData()
+                showError("已复制到笔记本")
+            }.onFailure { err ->
+                showError(err.message ?: "复制失败")
+            }
+        }
+    }
+
+    fun batchShareNotesToSpace(spaceId: String, noteIds: List<String>) {
         if (noteIds.isEmpty()) return
         scope.launch {
             saveCoordinator.awaitIdle()
-            var moved = 0
-            val movedIds = ArrayList<String>(noteIds.size)
-            saveCoordinator.mutex.withLock {
-                withContext(Dispatchers.IO) {
-                    for (nid in noteIds) {
-                        runCatching {
-                            val existing = vault.getNote(nid)
-                            if (NotePrivacyLockEngine.normalizeNoteLock(existing.noteLock) == null && existing.notebookId != spaceId) {
-                                val updated = existing.copy(notebookId = spaceId)
-                                vault.saveNote(updated)
-                                moved++
-                                movedIds.add(nid)
-                            }
-                        }
-                    }
-                }
+            var shared = 0
+            for (nid in noteIds) {
+                if (syncEngine.shareNoteToSpace(nid, spaceId).isSuccess) shared++
             }
-            if (moved > 0) {
+            if (shared > 0) {
                 refreshData()
-                scope.launch(Dispatchers.IO) {
-                    for (nid in movedIds) {
-                        runCatching { syncEngine.pushSpaceNote(nid) }
-                    }
-                }
-                showError("已加入 $moved 篇")
+                showError("已共享 $shared 篇")
             }
         }
     }
@@ -1060,7 +1052,16 @@ private fun RunNoteApp(
         syncEngine.spaceEvents.collect { ev ->
             refreshData()
             refreshInboxBadge()
-            if (ev.kind == "invite") {
+            if (ev.kind == "note_unshared") {
+                val cur = route
+                if (cur is AppRoute.Editor) {
+                    val exists = withContext(Dispatchers.IO) { runCatching { vault.getNote(cur.note.id); true }.getOrDefault(false) }
+                    if (!exists) {
+                        latestEditedNotes.remove(cur.note.id)
+                        navigateTo(AppRoute.List)
+                    }
+                }
+            } else if (ev.kind == "invite") {
                 showError("收到共享空间邀请")
             }
         }
@@ -1374,7 +1375,21 @@ private fun RunNoteApp(
                             val targetNb = if (selectedNotebookId == UNASSIGNED_NOTEBOOK_ID) null else selectedNotebookId
                             val res = saveCoordinator.mutex.withLock {
                                 withContext(Dispatchers.IO) {
-                                    runCatching { vault.createNote(type = type, notebookId = targetNb) }
+                                    runCatching {
+                                        val created = vault.createNote(type = type, notebookId = targetNb)
+                                        if (targetNb?.startsWith("space_") == true) {
+                                            val ownerId = localDeviceId.ifBlank { runCatching { syncEngine.getLocalDeviceId() }.getOrDefault("") }
+                                            if (ownerId.isNotBlank()) {
+                                                val owned = created.copy(spaceOwnerId = ownerId)
+                                                vault.saveNote(owned, skipAutoHistory = true)
+                                                owned
+                                            } else {
+                                                created
+                                            }
+                                        } else {
+                                            created
+                                        }
+                                    }
                                 }
                             }
                             openingNote = false
@@ -1482,8 +1497,12 @@ private fun RunNoteApp(
                     onOpenTodoBoard = {
                         navigateTo(AppRoute.TodoBoard)
                     },
-                    onMoveNoteToSpace = { nid, sid -> moveNoteToSpace(nid, sid) },
-                    onBatchAddNotesToSpace = { sid, nids -> batchAddNotesToSpace(sid, nids) },
+                    localDeviceId = localDeviceId,
+                    peerLabelMap = peerLabelMap,
+                    onShareNoteToSpace = { nid, sid -> shareNoteToSpace(nid, sid) },
+                    onUnshareSpaceNote = { nid -> unshareSpaceNote(nid) },
+                    onCopySpaceNoteToLocal = { nid -> copySpaceNoteToLocal(nid) },
+                    onBatchAddNotesToSpace = { sid, nids -> batchShareNotesToSpace(sid, nids) },
                     loadCandidateNotesForSpace = { sid -> loadCandidateNotesForSpace(sid) },
                     onOpenSpacesTab = { autoCreate -> openShareSheetFor(null, initialTab = "spaces", autoCreateSpace = autoCreate) },
                     onOpenQuickCapture = {
@@ -1666,9 +1685,16 @@ private fun RunNoteApp(
                         }
                     }
 
+                    val isActiveSpaceNote = activeNote.notebookId?.startsWith("space_") == true
+                    val activeSpaceOwner = activeNote.spaceOwnerId.trim().lowercase()
+                    val isReadOnlySpaceNote = isActiveSpaceNote &&
+                        activeSpaceOwner.isNotEmpty() &&
+                        localDeviceId.isNotBlank() &&
+                        activeSpaceOwner != localDeviceId.trim().lowercase()
+
                     val onSaveNote: (Note) -> Unit = { updated ->
                         onUserActivity()
-                        if (mountToken == editorMountToken) {
+                        if (!isReadOnlySpaceNote && mountToken == editorMountToken) {
                             latestEditedNotes[updated.id] = updated
                             saveCoordinator.enqueue {
                                 if (mountToken == editorMountToken) {
@@ -1864,6 +1890,19 @@ private fun RunNoteApp(
                                 setLockModifyingExisting = false
                                 showSetNoteLockDialog = true
                             }
+                        },
+                        isReadOnlySpaceNote = isReadOnlySpaceNote,
+                        spaceOwnerLabel = if (isReadOnlySpaceNote) peerLabelMap[activeSpaceOwner].orEmpty() else "",
+                        onShareNoteToSpace = { sid ->
+                            editorFlushRegistry.flushAll()
+                            shareNoteToSpace(activeNote.id, sid)
+                        },
+                        onUnshareSpaceNote = {
+                            editorFlushRegistry.discardOnDispose = true
+                            unshareSpaceNote(activeNote.id)
+                        },
+                        onCopySpaceNoteToLocal = {
+                            copySpaceNoteToLocal(activeNote.id)
                         },
                         onOpenCreateSpace = {
                             editorFlushRegistry.flushAll()
@@ -2148,8 +2187,8 @@ private fun RunNoteApp(
                 initialInboxCount = inboxCount,
                 initialTab = shareInitialTab,
                 autoOpenCreateSpace = shareAutoCreateSpace,
-                onMoveNoteToSpace = { nid, sid -> moveNoteToSpace(nid, sid) },
-                onBatchAddNotesToSpace = { sid, nids -> batchAddNotesToSpace(sid, nids) },
+                onMoveNoteToSpace = { nid, sid -> if (sid != null) shareNoteToSpace(nid, sid) },
+                onBatchAddNotesToSpace = { sid, nids -> batchShareNotesToSpace(sid, nids) },
                 loadCandidateNotesForSpace = { sid -> loadCandidateNotesForSpace(sid) },
                 onOpenReceivedNote = { noteId ->
                     closeShareSheet()
