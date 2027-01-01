@@ -1,5 +1,10 @@
 package com.yellowdking.runnote.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -46,6 +51,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
@@ -439,6 +445,7 @@ fun NoteListScreen(
                     containerColor = if (isAllSelected) colors.accentSoft else colors.bgInset,
                     contentColor = if (isAllSelected) colors.accent else colors.textSecondary,
                     onClick = {
+                        showTypeMenu = false
                         if (isAllSelected && selectedType != null) {
                             onSelectType(null)
                         }
@@ -448,60 +455,16 @@ fun NoteListScreen(
                     },
                 )
 
-                Box {
-                    CompactFilterPill(
-                        label = if (isTypeFiltered) (activeTypeOpt?.second ?: "类型") else "类型",
-                        selected = isTypeFiltered,
-                        leadingIcon = if (isTypeFiltered) activeTypeOpt?.third else null,
-                        trailingIcon = Icons.Rounded.KeyboardArrowDown,
-                        containerColor = if (isTypeFiltered) colors.accentSoft else colors.bgSurface,
-                        contentColor = if (isTypeFiltered) colors.accent else colors.textSecondary,
-                        borderColor = if (isTypeFiltered) colors.accent.copy(alpha = 0.35f) else colors.borderSubtle,
-                        onClick = { if (!openingNote) showTypeMenu = true },
-                    )
-                    DropdownMenu(
-                        expanded = showTypeMenu,
-                        onDismissRequest = { showTypeMenu = false },
-                        containerColor = colors.bgSurface,
-                    ) {
-                        typeOptions.forEach { (typeKey, label, icon) ->
-                            val active = selectedType == typeKey
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = label,
-                                        color = if (active) colors.accent else colors.textPrimary,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                    )
-                                },
-                                leadingIcon = icon?.let { ic ->
-                                    {
-                                        Icon(
-                                            imageVector = ic,
-                                            contentDescription = null,
-                                            tint = if (active) colors.accent else colors.textMuted,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                },
-                                trailingIcon = if (active) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                } else null,
-                                onClick = {
-                                    showTypeMenu = false
-                                    onSelectType(typeKey)
-                                },
-                            )
-                        }
-                    }
-                }
+                CompactFilterPill(
+                    label = if (isTypeFiltered) (activeTypeOpt?.second ?: "类型") else "类型",
+                    selected = isTypeFiltered || showTypeMenu,
+                    leadingIcon = if (isTypeFiltered) activeTypeOpt?.third else null,
+                    trailingIcon = if (showTypeMenu) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    containerColor = if (isTypeFiltered) colors.accentSoft else colors.bgSurface,
+                    contentColor = if (isTypeFiltered || showTypeMenu) colors.accent else colors.textSecondary,
+                    borderColor = if (isTypeFiltered || showTypeMenu) colors.accent.copy(alpha = 0.4f) else colors.borderSubtle,
+                    onClick = { if (!openingNote) showTypeMenu = !showTypeMenu },
+                )
 
                 CompactFilterPill(
                     label = "星标",
@@ -511,6 +474,7 @@ fun NoteListScreen(
                     containerColor = if (favoriteOnly && !trashedOnly) colors.amber.copy(alpha = 0.14f) else colors.bgInset,
                     contentColor = if (favoriteOnly && !trashedOnly) colors.amber else colors.textSecondary,
                     onClick = {
+                        showTypeMenu = false
                         if (trashedOnly) onToggleTrashedOnly()
                         if (!favoriteOnly && selectedNotebookId?.startsWith("space_") == true) {
                             onSelectNotebook(null)
@@ -527,7 +491,10 @@ fun NoteListScreen(
                         leadingTint = if (isCustomSort) colors.accent else colors.textMuted,
                         containerColor = if (isCustomSort) colors.accentSoft else colors.bgInset,
                         contentColor = if (isCustomSort) colors.accent else colors.textSecondary,
-                        onClick = { if (!openingNote) showSortMenu = true },
+                        onClick = {
+                            showTypeMenu = false
+                            if (!openingNote) showSortMenu = true
+                        },
                     )
                     DropdownMenu(
                         expanded = showSortMenu,
@@ -572,7 +539,10 @@ fun NoteListScreen(
                         .height(32.dp)
                         .width(34.dp)
                         .clip(RoundedCornerShape(RunNoteRadii.pill))
-                        .clickable { onToggleTrashedOnly() },
+                        .clickable {
+                            showTypeMenu = false
+                            onToggleTrashedOnly()
+                        },
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -580,6 +550,40 @@ fun NoteListScreen(
                             contentDescription = "废纸篓",
                             modifier = Modifier.size(15.dp),
                             tint = if (trashedOnly) colors.danger else colors.textMuted,
+                        )
+                    }
+                }
+            }
+
+            // Inline collapsible type strip (no overlay occlusion)
+            AnimatedVisibility(
+                visible = showTypeMenu,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    typeOptions.forEach { (typeKey, label, icon) ->
+                        val active = selectedType == typeKey
+                        CompactFilterPill(
+                            label = label,
+                            selected = active,
+                            leadingIcon = icon,
+                            leadingTint = if (active) colors.accent else colors.textMuted,
+                            containerColor = if (active) colors.accentSoft else colors.bgSurface,
+                            contentColor = if (active) colors.accent else colors.textSecondary,
+                            borderColor = if (active) colors.accent.copy(alpha = 0.4f) else colors.borderSubtle,
+                            onClick = {
+                                showTypeMenu = false
+                                onSelectType(typeKey)
+                            },
                         )
                     }
                 }
