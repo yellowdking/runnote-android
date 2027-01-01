@@ -49,9 +49,6 @@ import com.yellowdking.runnote.core.export.NotePdfImageExporter
 import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.core.offline.OfflineAiEngine
-import com.yellowdking.runnote.core.todo.TodoAggregator
-import com.yellowdking.runnote.core.todo.TodoItemEntry
-import com.yellowdking.runnote.core.todo.TodoReminderScheduler
 import com.yellowdking.runnote.data.AppConfig
 import com.yellowdking.runnote.data.Note
 import com.yellowdking.runnote.data.NoteSummary
@@ -81,7 +78,6 @@ import com.yellowdking.runnote.ui.quick.QuickCapturePanel
 import com.yellowdking.runnote.ui.screens.AuthScreen
 import com.yellowdking.runnote.ui.screens.NoteListScreen
 import com.yellowdking.runnote.ui.screens.SettingsScreen
-import com.yellowdking.runnote.ui.screens.TodoBoardScreen
 import com.yellowdking.runnote.ui.screens.UNASSIGNED_NOTEBOOK_ID
 import com.yellowdking.runnote.ui.sync.ShareSyncSheet
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
@@ -104,7 +100,6 @@ import java.io.File
 
 private sealed interface AppRoute {
     data object List : AppRoute
-    data object TodoBoard : AppRoute
     data class Editor(val note: Note) : AppRoute
     data object Settings : AppRoute
 }
@@ -148,7 +143,6 @@ class MainActivity : ComponentActivity() {
     private var isPrivacyShieldVisible by mutableStateOf(false)
     private var lockTrigger by mutableIntStateOf(0)
     private var foregroundTrigger by mutableIntStateOf(0)
-    private var openTodoBoardTrigger by mutableIntStateOf(0)
     private var lastUserInteractionElapsedMs by mutableLongStateOf(0L)
     @Volatile private var activePreLockFlush: (() -> Unit)? = null
     @Volatile private var isPasswordModeActive: Boolean = false
@@ -166,10 +160,6 @@ class MainActivity : ComponentActivity() {
         syncEngine = SyncEngine(vault, tempDir)
         saveCoordinator.scope.launch(Dispatchers.IO) {
             runCatching { purgeTemporaryExportCache(cacheDir, 15 * 60_000L) }
-        }
-        if (intent?.getBooleanExtra(TodoReminderScheduler.EXTRA_OPEN_TODO_BOARD, false) == true) {
-            intent.removeExtra(TodoReminderScheduler.EXTRA_OPEN_TODO_BOARD)
-            openTodoBoardTrigger++
         }
 
         setContent {
@@ -200,8 +190,6 @@ class MainActivity : ComponentActivity() {
                 onConsumeIdleLock = { vaultLockedByIdle = false },
                 lockTrigger = lockTrigger,
                 foregroundTrigger = foregroundTrigger,
-                openTodoBoardTrigger = openTodoBoardTrigger,
-                onConsumeOpenTodoBoard = { openTodoBoardTrigger = 0 },
             )
         }
     }
@@ -209,10 +197,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(TodoReminderScheduler.EXTRA_OPEN_TODO_BOARD, false)) {
-            intent.removeExtra(TodoReminderScheduler.EXTRA_OPEN_TODO_BOARD)
-            openTodoBoardTrigger++
-        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
@@ -308,8 +292,6 @@ private fun RunNoteApp(
     onConsumeIdleLock: () -> Unit,
     lockTrigger: Int,
     foregroundTrigger: Int,
-    openTodoBoardTrigger: Int = 0,
-    onConsumeOpenTodoBoard: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -325,7 +307,6 @@ private fun RunNoteApp(
 
     var savedRouteKind by rememberSaveable { mutableStateOf("list") }
     var savedNoteId by rememberSaveable { mutableStateOf<String?>(null) }
-    var returnToTodoFromEditor by rememberSaveable { mutableStateOf(false) }
     val editorBackStack = remember { mutableStateListOf<String>() }
     var route by remember { mutableStateOf<AppRoute>(AppRoute.List) }
     var editorMountToken by remember { mutableIntStateOf(0) }
@@ -344,7 +325,6 @@ private fun RunNoteApp(
 
     var notes by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var searchResults by remember { mutableStateOf<List<SearchResult>?>(null) }
-    var allTodos by remember { mutableStateOf<List<TodoItemEntry>>(emptyList()) }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchScope by rememberSaveable { mutableStateOf("all") }
@@ -373,12 +353,6 @@ private fun RunNoteApp(
         when (next) {
             is AppRoute.List -> {
                 savedRouteKind = "list"
-                savedNoteId = null
-                returnToTodoFromEditor = false
-                editorBackStack.clear()
-            }
-            is AppRoute.TodoBoard -> {
-                savedRouteKind = "todo"
                 savedNoteId = null
                 editorBackStack.clear()
             }
@@ -438,7 +412,6 @@ private fun RunNoteApp(
         openingNote = false
         notes = emptyList()
         searchResults = null
-        allTodos = emptyList()
         inboxCount = 0
         searchQuery = ""
         searchScope = "all"
@@ -507,24 +480,13 @@ private fun RunNoteApp(
                 } else {
                     null
                 }
-                val todosNow = TodoAggregator.extractAllTodosFromVault(vault)
-                val isPw = runCatching { vault.status().hasPassword }.getOrDefault(true)
-                runCatching {
-                    TodoReminderScheduler.syncAllReminders(
-                        context = context,
-                        todos = todosNow,
-                        isPasswordProtected = isPw,
-                    )
-                }
-                Pair(Triple(curCfg, sortedList, hits), todosNow)
+                Triple(curCfg, sortedList, hits)
             }
         }
-        res.onSuccess { (triple, todosNow) ->
-            val (curCfg, sortedList, hits) = triple
+        res.onSuccess { (curCfg, sortedList, hits) ->
             config = curCfg
             notes = sortedList
             searchResults = hits
-            allTodos = todosNow
         }.onFailure { err ->
             showError(err.message ?: "读取笔记失败")
         }
@@ -645,24 +607,11 @@ private fun RunNoteApp(
         res.fold(
             onSuccess = { summary ->
                 scheduleAutoPushIfNeeded(summary)
-                if (route is AppRoute.List || route is AppRoute.TodoBoard) {
+                val linkedCopies = runCatching { syncEngine.syncLinkedSpaceCopies(summary.id) }.getOrDefault(emptyList())
+                linkedCopies.forEach { scheduleAutoPushIfNeeded(it) }
+                if (route is AppRoute.List) {
                     latestEditedNotes.remove(updated.id)
                     refreshData()
-                } else {
-                    val todosNow = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val extracted = TodoAggregator.extractAllTodosFromVault(vault)
-                            TodoReminderScheduler.syncAllReminders(
-                                context = context,
-                                todos = extracted,
-                                isPasswordProtected = vault.status().hasPassword,
-                            )
-                            extracted
-                        }.getOrNull()
-                    }
-                    if (todosNow != null && vault.isUnlocked) {
-                        allTodos = todosNow
-                    }
                 }
                 summary
             },
@@ -927,11 +876,6 @@ private fun RunNoteApp(
             refreshInboxBadge()
             if (route is AppRoute.List) {
                 when {
-                    openTodoBoardTrigger > 0 -> {
-                        onConsumeOpenTodoBoard()
-                        navigateTo(AppRoute.TodoBoard)
-                    }
-                    savedRouteKind == "todo" -> navigateTo(AppRoute.TodoBoard)
                     savedRouteKind == "settings" -> navigateTo(AppRoute.Settings)
                     savedRouteKind == "editor" && !savedNoteId.isNullOrBlank() -> {
                         val restoredNote = withContext(Dispatchers.IO) {
@@ -1030,19 +974,6 @@ private fun RunNoteApp(
                 runCatching { syncEngine.reconcileSpaces() }
             }
             refreshInboxBadge()
-        }
-    }
-
-    LaunchedEffect(vaultStatus.unlocked, openTodoBoardTrigger) {
-        if (vaultStatus.unlocked && openTodoBoardTrigger > 0) {
-            onConsumeOpenTodoBoard()
-            val prev = route
-            if (prev is AppRoute.Editor) {
-                currentEditorFlushRegistry?.flushAll()
-                saveCoordinator.awaitIdle()
-            }
-            refreshData()
-            navigateTo(AppRoute.TodoBoard)
         }
     }
 
@@ -1205,27 +1136,15 @@ private fun RunNoteApp(
                         navigateTo(AppRoute.Editor(prevNote))
                         refreshData()
                     } else {
-                        val fallbackDest = if (returnToTodoFromEditor) {
-                            returnToTodoFromEditor = false
-                            AppRoute.TodoBoard
-                        } else {
-                            AppRoute.List
-                        }
                         latestEditedNotes.remove(closingId)
-                        navigateTo(fallbackDest)
+                        navigateTo(AppRoute.List)
                         refreshData()
                     }
                 }
                 return
             }
 
-            val dest = if (returnToTodoFromEditor) {
-                returnToTodoFromEditor = false
-                AppRoute.TodoBoard
-            } else {
-                AppRoute.List
-            }
-            navigateTo(dest)
+            navigateTo(AppRoute.List)
             scope.launch {
                 saveCoordinator.awaitIdle()
                 if ((route as? AppRoute.Editor)?.note?.id != closingId) {
@@ -1260,7 +1179,6 @@ private fun RunNoteApp(
                     favoriteOnly = favoriteOnly,
                     trashedOnly = trashedOnly,
                     inboxCount = inboxCount,
-                    pendingTodoCount = allTodos.count { !it.checked },
                     openingNote = openingNote,
                     snackbarHostState = snackbarHostState,
                     onSearchQueryChange = { searchQuery = it },
@@ -1494,9 +1412,6 @@ private fun RunNoteApp(
                             }
                         }
                     },
-                    onOpenTodoBoard = {
-                        navigateTo(AppRoute.TodoBoard)
-                    },
                     localDeviceId = localDeviceId,
                     peerLabelMap = peerLabelMap,
                     onShareNoteToSpace = { nid, sid -> shareNoteToSpace(nid, sid) },
@@ -1514,105 +1429,6 @@ private fun RunNoteApp(
                     },
                     onOpenSettings = {
                         navigateTo(AppRoute.Settings)
-                    },
-                )
-            }
-
-            is AppRoute.TodoBoard -> {
-                TodoBoardScreen(
-                    todos = allTodos,
-                    snackbarHostState = snackbarHostState,
-                    onBack = { navigateTo(AppRoute.List) },
-                    onQuickAddTodo = { text, dueAt ->
-                        scope.launch {
-                            val res = saveCoordinator.mutex.withLock {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        TodoAggregator.quickAddTodo(vault, text, dueAt)
-                                    }
-                                }
-                            }
-                            res.onSuccess { saved ->
-                                scheduleAutoPushIfNeeded(makeNoteSummary(saved))
-                                refreshData()
-                            }.onFailure { err ->
-                                showError(err.message ?: "添加失败")
-                            }
-                        }
-                    },
-                    onToggleTodo = { item, checked ->
-                        scope.launch {
-                            val res = saveCoordinator.mutex.withLock {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val ok = TodoAggregator.toggleTodoInVault(
-                                            vault = vault,
-                                            noteId = item.noteId,
-                                            itemIndex = item.itemIndex,
-                                            checked = checked,
-                                        )
-                                        if (ok) vault.getNote(item.noteId) else null
-                                    }
-                                }
-                            }
-                            res.onSuccess { updatedNote ->
-                                if (updatedNote != null) {
-                                    scheduleAutoPushIfNeeded(makeNoteSummary(updatedNote))
-                                }
-                                refreshData()
-                            }.onFailure { err ->
-                                showError(err.message ?: "更新失败")
-                            }
-                        }
-                    },
-                    onUpdateTodoDue = { item, dueAt ->
-                        scope.launch {
-                            val res = saveCoordinator.mutex.withLock {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val ok = TodoAggregator.updateTodoDueInVault(
-                                            vault = vault,
-                                            noteId = item.noteId,
-                                            itemIndex = item.itemIndex,
-                                            dueAt = dueAt,
-                                        )
-                                        if (ok) vault.getNote(item.noteId) else null
-                                    }
-                                }
-                            }
-                            res.onSuccess { updatedNote ->
-                                if (updatedNote != null) {
-                                    scheduleAutoPushIfNeeded(makeNoteSummary(updatedNote))
-                                }
-                                refreshData()
-                            }.onFailure { err ->
-                                showError(err.message ?: "设置提醒失败")
-                            }
-                        }
-                    },
-                    onOpenNote = { noteId ->
-                        if (openingNote) return@TodoBoardScreen
-                        scope.launch {
-                            openingNote = true
-                            saveCoordinator.awaitIdle()
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching { vault.getNote(noteId) }
-                            }
-                            openingNote = false
-                            res.onSuccess { full ->
-                                editorBackStack.clear()
-                                returnToTodoFromEditor = true
-                                if (!vault.isNoteLockedEffective(full.id)) {
-                                    latestEditedNotes[full.id] = full
-                                } else {
-                                    latestEditedNotes.remove(full.id)
-                                }
-                                editorMountToken++
-                                navigateTo(AppRoute.Editor(full))
-                            }.onFailure { err ->
-                                showError(err.message ?: "打开笔记失败")
-                            }
-                        }
                     },
                 )
             }
@@ -2106,15 +1922,6 @@ private fun RunNoteApp(
                     onConfigUpdated = { config = it },
                     onVaultStatusUpdated = { updatedStatus ->
                         vaultStatus = updatedStatus
-                        scope.launch(Dispatchers.IO) {
-                            runCatching {
-                                TodoReminderScheduler.syncAllReminders(
-                                    context = context,
-                                    todos = allTodos,
-                                    isPasswordProtected = updatedStatus.hasPassword,
-                                )
-                            }
-                        }
                     },
                     onVaultLocked = {
                         currentEditorFlushRegistry?.flushAll()

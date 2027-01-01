@@ -373,6 +373,9 @@ class SyncEngine(
     suspend fun shareNoteToSpace(noteId: String, spaceId: String): Result<ShareToSpaceResult> =
         sharedSpaces.shareNoteToSpace(noteId, spaceId)
 
+    suspend fun syncLinkedSpaceCopies(savedNoteId: String): List<com.yellowdking.runnote.data.NoteSummary> =
+        sharedSpaces.syncLinkedSpaceCopies(savedNoteId)
+
     suspend fun unshareSpaceNote(noteId: String): Result<Int> =
         sharedSpaces.unshareSpaceNote(noteId)
 

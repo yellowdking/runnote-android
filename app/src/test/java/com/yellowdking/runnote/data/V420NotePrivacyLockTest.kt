@@ -3,7 +3,6 @@ package com.yellowdking.runnote.data
 import com.yellowdking.runnote.core.links.NoteLinkGraphEngine
 import com.yellowdking.runnote.core.links.NoteLinkRef
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
-import com.yellowdking.runnote.core.todo.TodoAggregator
 import com.yellowdking.runnote.sync.ParcelCodec
 import com.yellowdking.runnote.sync.RelayConfig
 import com.yellowdking.runnote.ui.quick.RunNoteQuickWidgetProvider
@@ -256,9 +255,8 @@ class V420NotePrivacyLockTest {
             },
         )
 
-        // Before locking: secrets match in FTS, TodoAggregator, and Backlinks
+        // Before locking: secrets match in FTS and Backlinks
         assertEquals(1, vm.searchNotes(bodySecret).size)
-        assertEquals(1, TodoAggregator.extractAllTodosFromVault(vm).size)
 
         // Set lock on both private notes -> session starts unlocked for author, then relockNote locks them
         val lockedSummary = vm.setNoteLock(
@@ -304,11 +302,7 @@ class V420NotePrivacyLockTest {
         assertEquals(secretNote.id, tagHits[0].summary.id)
         assertEquals("已加锁", tagHits[0].snippet)
 
-        // (c) TodoAggregator: locked note's todos are completely hidden & cannot be toggled
-        assertTrue(TodoAggregator.extractAllTodosFromVault(vm).isEmpty())
-        assertFalse(TodoAggregator.toggleTodoInVault(vm, secretNote.id, 0, true))
-
-        // (d) NoteLinkGraphEngine: backlinks from locked notes mask snippet to "已加锁" & hide private node labels
+        // (c) NoteLinkGraphEngine: backlinks from locked notes mask snippet to "已加锁" & hide private node labels
         val relWhileLocked = NoteLinkGraphEngine.getRelationsForNote(vm, targetNote.id)
         assertEquals(2, relWhileLocked.backlinks.size)
         for (bl in relWhileLocked.backlinks) {
@@ -346,8 +340,6 @@ class V420NotePrivacyLockTest {
         assertEquals(1, vm.searchNotes(ocrSecret, scope = "ocr").size)
         assertEquals(1, vm.searchNotes(docxSecret, scope = "attachment").size)
         assertEquals(1, vm.searchNotes(voiceSecret, scope = "voice").size)
-        assertEquals(1, TodoAggregator.extractAllTodosFromVault(vm).size)
-        assertEquals(todoSecret, TodoAggregator.extractAllTodosFromVault(vm).single().text)
 
         val relAfterUnlockOne = NoteLinkGraphEngine.getRelationsForNote(vm, targetNote.id)
         val wikiBacklink = relAfterUnlockOne.backlinks.first { it.sourceNoteId == secretNote.id }
@@ -360,7 +352,6 @@ class V420NotePrivacyLockTest {
         vm.unlock("VaultRoot#420")
         assertTrue("Note lock must re-engage after vault lock/unlock", vm.isNoteLockedEffective(secretNote.id))
         assertTrue(vm.searchNotes(bodySecret).isEmpty())
-        assertTrue(TodoAggregator.extractAllTodosFromVault(vm).isEmpty())
 
         // Change passcode requires valid currentPasscode when provided
         try {

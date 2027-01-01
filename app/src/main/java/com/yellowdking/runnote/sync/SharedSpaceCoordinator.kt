@@ -607,6 +607,60 @@ internal class SharedSpaceCoordinator(
         Result.success(ShareToSpaceResult(sid, spaceNoteId, updatedExisting, pushed))
     }
 
+    suspend fun syncLinkedSpaceCopies(savedNoteId: String): List<NoteSummary> = withContext(Dispatchers.IO) {
+        if (!vault.isUnlocked) return@withContext emptyList()
+        val nid = savedNoteId.trim()
+        if (nid.isEmpty()) return@withContext emptyList()
+        val saved = runCatching { vault.getNote(nid) }.getOrNull() ?: return@withContext emptyList()
+        if (saved.trashed || NotePrivacyLockEngine.normalizeNoteLock(saved.noteLock) != null) {
+            return@withContext emptyList()
+        }
+        val myId = localDeviceId()
+        val savedHash = saved.syncMeta.contentHash
+        val savedOcr = runCatching { vault.getNoteOcrText(nid) }.getOrDefault("")
+        val savedSid = saved.notebookId?.trim()?.lowercase().orEmpty()
+
+        if (isValidSpaceId(savedSid)) {
+            val owner = saved.spaceOwnerId.trim().lowercase()
+            val srcId = saved.spaceSourceNoteId.trim()
+            if (srcId.isEmpty() || (owner.isNotEmpty() && myId.isNotEmpty() && owner != myId)) {
+                return@withContext emptyList()
+            }
+            val srcNote = runCatching { vault.getNote(srcId) }.getOrNull() ?: return@withContext emptyList()
+            if (!srcNote.trashed && NotePrivacyLockEngine.normalizeNoteLock(srcNote.noteLock) == null && srcNote.syncMeta.contentHash != savedHash) {
+                runCatching {
+                    vault.saveNote(
+                        srcNote.copy(title = saved.title, tags = saved.tags, content = saved.content),
+                        skipAutoHistory = true,
+                    )
+                    if (savedOcr.isNotBlank()) vault.updateNoteOcrText(srcId, savedOcr, append = false)
+                }
+            }
+            return@withContext emptyList()
+        }
+
+        val updatedCopies = mutableListOf<NoteSummary>()
+        for (sp in keyStore.listSharedSpaces()) {
+            val entries = runCatching { vault.listSpaceManifestEntries(sp.id, MAX_MANIFEST_ENTRIES) }.getOrDefault(emptyList())
+            for (entry in entries) {
+                if (entry.spaceSourceNoteId != nid) continue
+                val owner = entry.spaceOwnerId.trim().lowercase()
+                if (owner.isNotEmpty() && myId.isNotEmpty() && owner != myId) continue
+                val copyNote = runCatching { vault.getNote(entry.id) }.getOrNull() ?: continue
+                if (copyNote.trashed || copyNote.syncMeta.contentHash == savedHash) continue
+                runCatching {
+                    val sum = vault.saveNote(
+                        copyNote.copy(title = saved.title, tags = saved.tags, content = saved.content),
+                        skipAutoHistory = true,
+                    )
+                    if (savedOcr.isNotBlank()) vault.updateNoteOcrText(entry.id, savedOcr, append = false)
+                    updatedCopies.add(sum)
+                }
+            }
+        }
+        updatedCopies
+    }
+
     suspend fun unshareSpaceNote(noteId: String): Result<Int> = withContext(Dispatchers.IO) {
         if (!vault.isUnlocked) return@withContext Result.failure(IllegalStateException("请先解锁润记"))
         val nid = noteId.trim()

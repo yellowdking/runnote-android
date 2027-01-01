@@ -36,7 +36,6 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -138,7 +137,6 @@ fun NoteListScreen(
     favoriteOnly: Boolean,
     trashedOnly: Boolean,
     inboxCount: Int,
-    pendingTodoCount: Int = 0,
     openingNote: Boolean = false,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onSearchQueryChange: (String) -> Unit,
@@ -162,7 +160,6 @@ fun NoteListScreen(
     onDeleteNote: (NoteSummary, Boolean) -> Unit,
     onRestoreNote: (NoteSummary) -> Unit,
     onEmptyTrash: () -> Unit = {},
-    onOpenTodoBoard: () -> Unit = {},
     onOpenQuickCapture: () -> Unit = {},
     localDeviceId: String = "",
     peerLabelMap: Map<String, String> = emptyMap(),
@@ -231,39 +228,6 @@ fun NoteListScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = onOpenTodoBoard,
-                        enabled = !openingNote,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Box {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckBox,
-                                contentDescription = "待办",
-                                tint = colors.accent,
-                            )
-                            if (pendingTodoCount > 0) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = colors.accent,
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(16.dp),
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = if (pendingTodoCount > 9) "9+" else pendingTodoCount.toString(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.onAccent,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     IconButton(
                         onClick = onOpenQuickCapture,
                         enabled = !openingNote,
