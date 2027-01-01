@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
@@ -103,6 +104,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.SearchResult
@@ -177,6 +179,7 @@ fun NoteListScreen(
     val scope = rememberCoroutineScope()
     var showCreateSheet by remember { mutableStateOf(false) }
     var showNotebookManage by remember { mutableStateOf(false) }
+    var showTypeMenu by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
     var searchBarFocused by remember { mutableStateOf(false) }
     var actionNote by remember { mutableStateOf<NoteSummary?>(null) }
@@ -438,80 +441,129 @@ fun NoteListScreen(
                 }
             }
 
-            // Type filter pills
-            val typeOptions: List<Pair<String?, String>> = listOf(
-                null to "全部",
-                "text" to "图文",
-                "voice" to "语音",
-                "sketch" to "涂鸦",
-                "mindmap" to "导图",
-                "topology" to "拓扑",
+            // Row 1: Compact controls (All, Type dropdown, Star, Sort, Trash)
+            val typeOptions: List<Triple<String?, String, ImageVector?>> = listOf(
+                Triple(null, "全部", null),
+                Triple("text", "图文", Icons.Rounded.Description),
+                Triple("voice", "语音", Icons.Rounded.GraphicEq),
+                Triple("sketch", "涂鸦", Icons.Rounded.Brush),
+                Triple("mindmap", "导图", Icons.Rounded.AccountTree),
+                Triple("topology", "拓扑", Icons.Rounded.Hub),
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                typeOptions.forEach { (typeKey, label) ->
-                    val selected = selectedType == typeKey
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onSelectType(typeKey) },
-                        label = { Text(label) },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = colors.bgSurface,
-                            labelColor = colors.textSecondary,
-                            selectedContainerColor = colors.accentSoft,
-                            selectedLabelColor = colors.accent,
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = colors.borderSubtle,
-                            selectedBorderColor = colors.accent.copy(alpha = 0.4f),
-                        ),
-                    )
-                }
+            val activeTypeOpt = typeOptions.firstOrNull { it.first == selectedType }
+            val isTypeFiltered = selectedType != null
+            val isAllSelected = !favoriteOnly && !trashedOnly && selectedNotebookId == null
+            val isCustomSort = sortOrder != "default"
+            val sortChipLabel = when (sortOrder) {
+                "updated" -> "最近更新"
+                "title" -> "按标题"
+                else -> "排序"
             }
 
-            // Sort / Notebook / Star / Trash chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
-                    .padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(top = 6.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                CompactFilterPill(
+                    label = "全部",
+                    selected = isAllSelected,
+                    containerColor = if (isAllSelected) colors.accentSoft else colors.bgInset,
+                    contentColor = if (isAllSelected) colors.accent else colors.textSecondary,
+                    onClick = {
+                        if (isAllSelected && selectedType != null) {
+                            onSelectType(null)
+                        }
+                        if (trashedOnly) onToggleTrashedOnly()
+                        if (favoriteOnly) onToggleFavoriteOnly()
+                        onSelectNotebook(null)
+                    },
+                )
+
                 Box {
-                    val isCustomSort = sortOrder != "default"
-                    val sortChipLabel = when (sortOrder) {
-                        "updated" -> "最近更新"
-                        "title" -> "按标题"
-                        else -> "排序"
-                    }
-                    FilterChip(
-                        selected = isCustomSort,
-                        onClick = { if (!openingNote) showSortMenu = true },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.SwapVert,
-                                contentDescription = "排序",
-                                modifier = Modifier.size(15.dp),
-                                tint = if (isCustomSort) colors.accent else colors.textMuted,
+                    CompactFilterPill(
+                        label = if (isTypeFiltered) (activeTypeOpt?.second ?: "类型") else "类型",
+                        selected = isTypeFiltered,
+                        leadingIcon = if (isTypeFiltered) activeTypeOpt?.third else null,
+                        trailingIcon = Icons.Rounded.KeyboardArrowDown,
+                        containerColor = if (isTypeFiltered) colors.accentSoft else colors.bgSurface,
+                        contentColor = if (isTypeFiltered) colors.accent else colors.textSecondary,
+                        borderColor = if (isTypeFiltered) colors.accent.copy(alpha = 0.35f) else colors.borderSubtle,
+                        onClick = { if (!openingNote) showTypeMenu = true },
+                    )
+                    DropdownMenu(
+                        expanded = showTypeMenu,
+                        onDismissRequest = { showTypeMenu = false },
+                        containerColor = colors.bgSurface,
+                    ) {
+                        typeOptions.forEach { (typeKey, label, icon) ->
+                            val active = selectedType == typeKey
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = label,
+                                        color = if (active) colors.accent else colors.textPrimary,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                leadingIcon = icon?.let { ic ->
+                                    {
+                                        Icon(
+                                            imageVector = ic,
+                                            contentDescription = null,
+                                            tint = if (active) colors.accent else colors.textMuted,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                },
+                                trailingIcon = if (active) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    showTypeMenu = false
+                                    onSelectType(typeKey)
+                                },
                             )
-                        },
-                        label = { Text(sortChipLabel) },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = colors.bgInset,
-                            labelColor = colors.textSecondary,
-                            selectedContainerColor = colors.accentSoft,
-                            selectedLabelColor = colors.accent,
-                        ),
+                        }
+                    }
+                }
+
+                CompactFilterPill(
+                    label = "星标",
+                    selected = favoriteOnly && !trashedOnly,
+                    leadingIcon = Icons.Rounded.Star,
+                    leadingTint = if (favoriteOnly && !trashedOnly) colors.amber else colors.textMuted,
+                    containerColor = if (favoriteOnly && !trashedOnly) colors.amber.copy(alpha = 0.14f) else colors.bgInset,
+                    contentColor = if (favoriteOnly && !trashedOnly) colors.amber else colors.textSecondary,
+                    onClick = {
+                        if (trashedOnly) onToggleTrashedOnly()
+                        if (!favoriteOnly && selectedNotebookId?.startsWith("space_") == true) {
+                            onSelectNotebook(null)
+                        }
+                        onToggleFavoriteOnly()
+                    },
+                )
+
+                Box {
+                    CompactFilterPill(
+                        label = sortChipLabel,
+                        selected = isCustomSort,
+                        leadingIcon = Icons.Rounded.SwapVert,
+                        leadingTint = if (isCustomSort) colors.accent else colors.textMuted,
+                        containerColor = if (isCustomSort) colors.accentSoft else colors.bgInset,
+                        contentColor = if (isCustomSort) colors.accent else colors.textSecondary,
+                        onClick = { if (!openingNote) showSortMenu = true },
                     )
                     DropdownMenu(
                         expanded = showSortMenu,
@@ -548,164 +600,112 @@ fun NoteListScreen(
                         }
                     }
                 }
-                FilterChip(
-                    selected = !favoriteOnly && !trashedOnly && selectedNotebookId == null,
-                    onClick = {
-                        if (trashedOnly) onToggleTrashedOnly()
-                        if (favoriteOnly) onToggleFavoriteOnly()
-                        onSelectNotebook(null)
-                    },
-                    label = { Text("全部笔记本") },
+
+                Surface(
                     shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = colors.bgInset,
-                        labelColor = colors.textSecondary,
-                        selectedContainerColor = colors.bgSurface,
-                        selectedLabelColor = colors.textPrimary,
-                    ),
-                )
-                FilterChip(
-                    selected = favoriteOnly && !trashedOnly,
-                    onClick = {
-                        if (trashedOnly) onToggleTrashedOnly()
-                        onToggleFavoriteOnly()
-                    },
-                    leadingIcon = {
+                    color = if (trashedOnly) colors.danger.copy(alpha = 0.14f) else colors.bgInset,
+                    modifier = Modifier
+                        .height(32.dp)
+                        .width(34.dp)
+                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                        .clickable { onToggleTrashedOnly() },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.Star,
-                            contentDescription = null,
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = "废纸篓",
                             modifier = Modifier.size(15.dp),
-                            tint = if (favoriteOnly && !trashedOnly) colors.amber else colors.textMuted,
+                            tint = if (trashedOnly) colors.danger else colors.textMuted,
                         )
-                    },
-                    label = { Text("星标") },
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = colors.bgInset,
-                        labelColor = colors.textSecondary,
-                        selectedContainerColor = colors.amber.copy(alpha = 0.14f),
-                        selectedLabelColor = colors.amber,
-                    ),
-                )
-                FilterChip(
+                    }
+                }
+            }
+
+            // Row 2: Destinations (Shared Spaces FIRST, then local notebooks, Unassigned, Manage)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (spaceNotebooks.isNotEmpty()) {
+                    spaceNotebooks.forEach { sp ->
+                        val selected = selectedNotebookId == sp.id && !trashedOnly
+                        CompactFilterPill(
+                            label = sp.name,
+                            selected = selected,
+                            leadingIcon = Icons.Rounded.Groups,
+                            leadingTint = if (selected) colors.onAccent else colors.accent,
+                            containerColor = if (selected) colors.accent else colors.accentSoft,
+                            contentColor = if (selected) colors.onAccent else colors.accent,
+                            borderColor = if (selected) colors.accent else colors.accent.copy(alpha = 0.32f),
+                            onClick = {
+                                if (trashedOnly) onToggleTrashedOnly()
+                                if (favoriteOnly) onToggleFavoriteOnly()
+                                onSelectNotebook(if (selected) null else sp.id)
+                            },
+                        )
+                    }
+                    if (localNotebooks.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .width(1.dp)
+                                .height(14.dp)
+                                .background(colors.borderSubtle),
+                        )
+                    }
+                }
+
+                localNotebooks.forEach { nb ->
+                    val selected = selectedNotebookId == nb.id && !trashedOnly
+                    CompactFilterPill(
+                        label = nb.name,
+                        selected = selected,
+                        dotColor = parseHexColor(nb.color, colors.accent),
+                        containerColor = if (selected) colors.accentSoft else colors.bgInset,
+                        contentColor = if (selected) colors.accent else colors.textSecondary,
+                        onClick = {
+                            if (trashedOnly) onToggleTrashedOnly()
+                            onSelectNotebook(if (selected) null else nb.id)
+                        },
+                    )
+                }
+
+                CompactFilterPill(
+                    label = "未分类",
                     selected = !trashedOnly && selectedNotebookId == UNASSIGNED_NOTEBOOK_ID,
+                    containerColor = if (!trashedOnly && selectedNotebookId == UNASSIGNED_NOTEBOOK_ID) colors.accentSoft else colors.bgInset,
+                    contentColor = if (!trashedOnly && selectedNotebookId == UNASSIGNED_NOTEBOOK_ID) colors.accent else colors.textSecondary,
                     onClick = {
                         if (trashedOnly) onToggleTrashedOnly()
                         onSelectNotebook(
                             if (selectedNotebookId == UNASSIGNED_NOTEBOOK_ID) null else UNASSIGNED_NOTEBOOK_ID
                         )
                     },
-                    label = { Text("未分类") },
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = colors.bgInset,
-                        labelColor = colors.textSecondary,
-                        selectedContainerColor = colors.accentSoft,
-                        selectedLabelColor = colors.accent,
-                    ),
                 )
-                localNotebooks.forEach { nb ->
-                    val selected = selectedNotebookId == nb.id && !trashedOnly
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            if (trashedOnly) onToggleTrashedOnly()
-                            onSelectNotebook(if (selected) null else nb.id)
-                        },
-                        leadingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(parseHexColor(nb.color, colors.accent)),
-                            )
-                        },
-                        label = { Text(nb.name) },
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = colors.bgInset,
-                            labelColor = colors.textSecondary,
-                            selectedContainerColor = colors.accentSoft,
-                            selectedLabelColor = colors.accent,
-                        ),
-                    )
-                }
-                if (spaceNotebooks.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(16.dp)
-                            .background(colors.borderSubtle),
-                    )
-                    spaceNotebooks.forEach { sp ->
-                        val selected = selectedNotebookId == sp.id && !trashedOnly
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                if (trashedOnly) onToggleTrashedOnly()
-                                onSelectNotebook(if (selected) null else sp.id)
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Groups,
-                                    contentDescription = null,
-                                    tint = if (selected) colors.onAccent else colors.accent,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            },
-                            label = { Text(sp.name) },
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) colors.accent else colors.accent.copy(alpha = 0.28f),
-                            ),
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = colors.accentSoft.copy(alpha = 0.55f),
-                                labelColor = colors.accent,
-                                selectedContainerColor = colors.accent,
-                                selectedLabelColor = colors.onAccent,
-                            ),
-                        )
-                    }
-                }
-                FilterChip(
-                    selected = false,
-                    onClick = { showNotebookManage = true },
-                    leadingIcon = {
+
+                Surface(
+                    shape = RoundedCornerShape(RunNoteRadii.pill),
+                    color = colors.bgInset,
+                    modifier = Modifier
+                        .height(32.dp)
+                        .width(34.dp)
+                        .clip(RoundedCornerShape(RunNoteRadii.pill))
+                        .clickable { showNotebookManage = true },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.Folder,
-                            contentDescription = null,
+                            contentDescription = "管理笔记本",
                             modifier = Modifier.size(15.dp),
                             tint = colors.textMuted,
                         )
-                    },
-                    label = { Text("管理") },
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = colors.bgInset,
-                        labelColor = colors.textSecondary,
-                    ),
-                )
-                FilterChip(
-                    selected = trashedOnly,
-                    onClick = onToggleTrashedOnly,
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Delete,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                            tint = if (trashedOnly) colors.danger else colors.textMuted,
-                        )
-                    },
-                    label = { Text("废纸篓") },
-                    shape = RoundedCornerShape(RunNoteRadii.pill),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = colors.bgInset,
-                        labelColor = colors.textSecondary,
-                        selectedContainerColor = colors.danger.copy(alpha = 0.12f),
-                        selectedLabelColor = colors.danger,
-                    ),
-                )
+                    }
+                }
             }
 
             if (!selectedTag.isNullOrBlank()) {
@@ -1570,6 +1570,68 @@ private fun CreateTypeOption(
                 }
             }
             Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+        }
+    }
+}
+
+@Composable
+private fun CompactFilterPill(
+    label: String,
+    selected: Boolean,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color? = null,
+    leadingIcon: ImageVector? = null,
+    leadingTint: Color = contentColor,
+    dotColor: Color? = null,
+    trailingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(RunNoteRadii.pill),
+        color = containerColor,
+        border = borderColor?.let { BorderStroke(1.dp, it) },
+        modifier = Modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(RunNoteRadii.pill))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (dotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+            } else if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = leadingTint,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Text(
+                text = label,
+                fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (trailingIcon != null) {
+                Icon(
+                    imageVector = trailingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
         }
     }
 }
