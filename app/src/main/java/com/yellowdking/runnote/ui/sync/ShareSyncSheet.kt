@@ -640,6 +640,7 @@ fun ShareSyncSheet(
                         spaces = spacesSnapshot.spaces,
                         invites = spacesSnapshot.invites,
                         devices = devices,
+                        localDeviceId = spacesSnapshot.localDeviceId,
                         busy = busy,
                         autoOpenCreate = spaceCreateFlag,
                         onOpenBatchAdd = if (onBatchAddNotesToSpace != null && loadCandidateNotesForSpace != null) {

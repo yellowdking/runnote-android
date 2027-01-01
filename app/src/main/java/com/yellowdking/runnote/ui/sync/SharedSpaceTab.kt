@@ -48,6 +48,7 @@ internal fun SharedSpaceTabContent(
     spaces: List<SharedSpaceRecord>,
     invites: List<IncomingSpaceInvite>,
     devices: List<PairedDevice>,
+    localDeviceId: String = "",
     busy: Boolean,
     autoOpenCreate: Boolean = false,
     onOpenBatchAdd: ((SharedSpaceRecord) -> Unit)? = null,
@@ -199,9 +200,19 @@ internal fun SharedSpaceTabContent(
                 modifier = Modifier.padding(vertical = 12.dp).align(Alignment.CenterHorizontally),
             )
         } else {
+            val cleanLocalId = localDeviceId.trim().lowercase()
             spaces.forEach { sp ->
+                val ownerId = sp.ownerDeviceId.trim().lowercase()
+                val isOwner = ownerId.isEmpty() || cleanLocalId.isEmpty() || ownerId == cleanLocalId
+                val ownerLabel = if (isOwner) {
+                    ""
+                } else {
+                    devices.firstOrNull { it.deviceId.equals(ownerId, ignoreCase = true) }?.label
+                        ?: sp.members[ownerId]?.label
+                        ?: "已配对设备"
+                }
                 val memberIds = sp.members.keys.map { it.lowercase() }.toSet()
-                val availDevs = devices.filter { it.deviceId.lowercase() !in memberIds }
+                val availDevs = if (isOwner) devices.filter { it.deviceId.lowercase() !in memberIds } else emptyList()
                 Surface(
                     shape = RoundedCornerShape(RunNoteRadii.card),
                     color = colors.bgInset,
@@ -234,7 +245,7 @@ internal fun SharedSpaceTabContent(
                                         Text("共享笔记", color = colors.accent)
                                     }
                                 }
-                                if (availDevs.isNotEmpty()) {
+                                if (isOwner && availDevs.isNotEmpty()) {
                                     TextButton(
                                         onClick = {
                                             inviteTargetSpaceId = if (inviteTargetSpaceId == sp.id) null else sp.id
@@ -255,13 +266,15 @@ internal fun SharedSpaceTabContent(
                                     onClick = { onLeaveSpace(sp.id) },
                                     enabled = !busy,
                                 ) {
-                                    Text("退出", color = colors.danger)
+                                    Text(if (isOwner) "解散" else "退出", color = colors.danger)
                                 }
                             }
                         }
 
-                        if (sp.members.isEmpty()) {
-                            Text("暂未添加设备", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                        if (!isOwner) {
+                            Text("由 $ownerLabel 创建", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
+                        } else if (sp.members.isEmpty()) {
+                            Text("仅本机", style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
                         } else {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -301,7 +314,7 @@ internal fun SharedSpaceTabContent(
                             }
                         }
 
-                        if (inviteTargetSpaceId == sp.id && availDevs.isNotEmpty()) {
+                        if (isOwner && inviteTargetSpaceId == sp.id && availDevs.isNotEmpty()) {
                             Spacer(Modifier.height(2.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),

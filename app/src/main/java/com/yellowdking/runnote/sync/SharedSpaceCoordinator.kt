@@ -214,7 +214,62 @@ internal class SharedSpaceCoordinator(
     }
 
     internal suspend fun removePeerFromAllSpaces(peerId: String) {
-        keyStore.removePeerFromSpaces(peerId)
+        val clean = peerId.trim().lowercase()
+        if (clean.isEmpty()) return
+        val myId = localDeviceId()
+        val (rawSpaces, _) = keyStore.getSpacesSnapshot()
+        val evictedSids = ArrayList<String>()
+        val prunedMemberSids = ArrayList<String>()
+        for ((sid, sp) in rawSpaces) {
+            val owner = sp.ownerDeviceId.trim().lowercase()
+            if (owner.isNotEmpty() && owner == clean && (myId.isEmpty() || owner != myId)) {
+                keyStore.deleteSharedSpace(sid)
+                evictedSids.add(sid)
+            } else if (sp.members.keys.any { it.equals(clean, ignoreCase = true) }) {
+                prunedMemberSids.add(sid)
+            }
+        }
+        keyStore.removePeerFromSpaces(clean)
+        for (sid in evictedSids) {
+            cleanupSpaceNotesOnLeave(sid)
+        }
+        for (sid in prunedMemberSids) {
+            cleanupSpaceNotesOnLeave(sid, onlyOwnerId = clean)
+        }
+        val firstSid = evictedSids.firstOrNull() ?: prunedMemberSids.firstOrNull()
+        if (firstSid != null) {
+            _spaceEvents.tryEmit(SpaceEvent("member_left", firstSid))
+        }
+    }
+
+    private suspend fun sweepOrphanSpaces(
+        myId: String,
+        activeDevices: Map<String, com.yellowdking.synctool.envelope.DeviceCard>,
+    ) {
+        val (rawSpaces, rawInvites) = keyStore.getSpacesSnapshot()
+        for ((sid, sp) in rawSpaces) {
+            val owner = sp.ownerDeviceId.trim().lowercase()
+            if (owner.isNotEmpty() && myId.isNotEmpty() && owner != myId && owner !in activeDevices) {
+                keyStore.deleteSharedSpace(sid)
+                cleanupSpaceNotesOnLeave(sid)
+                continue
+            }
+            val staleMembers = sp.members.keys.filter { it.trim().lowercase() !in activeDevices }
+            if (staleMembers.isNotEmpty()) {
+                val updated = LinkedHashMap(sp.members)
+                for (pid in staleMembers) updated.remove(pid)
+                keyStore.putSharedSpace(sp.copy(members = updated))
+                for (pid in staleMembers) {
+                    cleanupSpaceNotesOnLeave(sid, onlyOwnerId = pid.trim().lowercase())
+                }
+            }
+        }
+        for ((sid, inv) in rawInvites) {
+            val fromId = inv.fromDeviceId.trim().lowercase()
+            if (fromId.isNotEmpty() && fromId !in activeDevices) {
+                keyStore.removeIncomingSpaceInvite(sid)
+            }
+        }
     }
 
     internal suspend fun localDeviceId(): String = runCatching {
@@ -222,9 +277,10 @@ internal class SharedSpaceCoordinator(
     }.getOrDefault("")
 
     suspend fun listSpaces(): SpacesSnapshot = withContext(Dispatchers.IO) {
-        val (rawSpaces, rawInvites) = keyStore.getSpacesSnapshot()
         val myId = localDeviceId()
         val activeDevices = keyStore.listDevices().associateBy { it.deviceId.trim().lowercase() }
+        sweepOrphanSpaces(myId, activeDevices)
+        val (rawSpaces, rawInvites) = keyStore.getSpacesSnapshot()
         val enrichedSpaces = rawSpaces.values.map { sp ->
             if (vault.isUnlocked) {
                 runCatching { vault.ensureSpaceNotebook(sp.id, sp.name, normalizeColorHex(sp.color)) }
@@ -290,6 +346,11 @@ internal class SharedSpaceCoordinator(
         val sid = spaceId.trim().lowercase()
         val rec = keyStore.getSharedSpace(sid)
             ?: return@withContext Result.failure(IllegalStateException("找不到该共享空间"))
+        val myId = localDeviceId()
+        val owner = rec.ownerDeviceId.trim().lowercase()
+        if (owner.isNotEmpty() && myId.isNotEmpty() && owner != myId) {
+            return@withContext Result.failure(SecurityException("仅空间创建方可邀请设备"))
+        }
         val members = LinkedHashMap(rec.members)
         val now = System.currentTimeMillis() / 1000L
         var invited = 0
@@ -302,6 +363,7 @@ internal class SharedSpaceCoordinator(
                 buildJsonObject {
                     put("op", "space_invite")
                     put("spaceId", sid)
+                    put("ownerDeviceId", myId.ifEmpty { owner })
                     put("name", rec.name)
                     put("color", normalizeColorHex(rec.color))
                     put("sentAt", now)
@@ -395,7 +457,13 @@ internal class SharedSpaceCoordinator(
         val rec = keyStore.getSharedSpace(sid) ?: return@withContext Result.success(Unit)
         val now = System.currentTimeMillis() / 1000L
         val target = targetDeviceId.trim().lowercase()
+        val myId = localDeviceId()
+        val owner = rec.ownerDeviceId.trim().lowercase()
+        val isOwner = owner.isEmpty() || myId.isEmpty() || owner == myId
         if (target.isNotEmpty()) {
+            if (!isOwner) {
+                return@withContext Result.failure(SecurityException("仅空间创建方可移除成员"))
+            }
             val members = LinkedHashMap(rec.members)
             members.remove(target)
             keyStore.putSharedSpace(rec.copy(members = members))
@@ -414,14 +482,16 @@ internal class SharedSpaceCoordinator(
             _spaceEvents.tryEmit(SpaceEvent("space_updated", sid))
             return@withContext Result.success(Unit)
         }
-        for (pid in rec.members.keys) {
+        val targets = if (isOwner) rec.members.keys.toList() else listOfNotNull(owner.takeIf { it.isNotEmpty() }).ifEmpty { rec.members.keys.toList() }
+        for (pid in targets.distinct()) {
             if (isActivePairedDevice(pid)) {
                 sendSpaceFrame(
                     pid,
                     buildJsonObject {
                         put("op", "space_leave")
                         put("spaceId", sid)
-                        put("removed", false)
+                        put("removed", isOwner)
+                        put("dissolved", isOwner)
                         put("sentAt", now)
                     },
                 )
@@ -448,8 +518,9 @@ internal class SharedSpaceCoordinator(
                 continue
             }
             val isMine = owner.isEmpty() || (myId.isNotEmpty() && owner == myId)
-            val hasLocalSource = entry.spaceSourceNoteId.isNotBlank()
-            if (isMine && !hasLocalSource) {
+            val hasLiveLocalSource = entry.spaceSourceNoteId.isNotBlank() &&
+                runCatching { !vault.getNote(entry.spaceSourceNoteId).trashed }.getOrDefault(false)
+            if (isMine && !hasLiveLocalSource) {
                 runCatching {
                     val n = vault.getNote(entry.id)
                     vault.saveNote(
@@ -823,10 +894,14 @@ internal class SharedSpaceCoordinator(
         val now = System.currentTimeMillis() / 1000L
         when (op) {
             "space_invite" -> {
+                val myId = localDeviceId()
+                val claimedOwner = inline?.get("ownerDeviceId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifBlank { senderId }
+                if (claimedOwner != senderId || (myId.isNotEmpty() && claimedOwner == myId)) return
                 val name = inline?.get("name")?.jsonPrimitive?.contentOrNull?.trim()?.take(48)?.ifBlank { null } ?: "共享空间"
                 val color = normalizeColorHex(inline?.get("color")?.jsonPrimitive?.contentOrNull)
                 val existing = keyStore.getSharedSpace(sid)
                 if (existing != null) {
+                    if (!existing.ownerDeviceId.equals(senderId, ignoreCase = true)) return
                     val members = LinkedHashMap(existing.members)
                     members[senderId] = SharedSpaceMember(senderId, senderLabel.ifBlank { "已配对设备" }, senderPlatform, "active", now)
                     keyStore.putSharedSpace(existing.copy(members = members))
@@ -869,7 +944,9 @@ internal class SharedSpaceCoordinator(
             "space_leave" -> {
                 keyStore.removeIncomingSpaceInviteIfFrom(sid, senderId)
                 val existing = keyStore.getSharedSpace(sid) ?: return
-                val removedByOwner = inline?.get("removed")?.jsonPrimitive?.booleanOrNull == true &&
+                val isRemovedOrDissolved = inline?.get("removed")?.jsonPrimitive?.booleanOrNull == true ||
+                    inline?.get("dissolved")?.jsonPrimitive?.booleanOrNull == true
+                val removedByOwner = isRemovedOrDissolved &&
                     existing.ownerDeviceId.equals(senderId, ignoreCase = true)
                 if (removedByOwner) {
                     keyStore.deleteSharedSpace(sid)
@@ -906,8 +983,22 @@ internal class SharedSpaceCoordinator(
             }
             "space_manifest" -> {
                 if (!vault.isUnlocked) return
-                val existing = keyStore.getSharedSpace(sid) ?: return
-                if (existing.members[senderId]?.status != "active") return
+                val existing = keyStore.getSharedSpace(sid)
+                if (existing == null || existing.members[senderId]?.status != "active") {
+                    val myId = localDeviceId()
+                    val isOwner = existing != null && (existing.ownerDeviceId.isBlank() || existing.ownerDeviceId.equals(myId, ignoreCase = true))
+                    sendSpaceFrame(
+                        senderId,
+                        buildJsonObject {
+                            put("op", "space_leave")
+                            put("spaceId", sid)
+                            put("removed", isOwner)
+                            put("dissolved", existing == null)
+                            put("sentAt", now)
+                        },
+                    )
+                    return
+                }
                 val tombs = LinkedHashMap(pruneTombstones(existing.tombstones, now))
                 var tombDirty = false
                 var deletedAny = false
@@ -997,8 +1088,22 @@ internal class SharedSpaceCoordinator(
     ) {
         val sid = inline?.get("spaceId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
         if (!isValidSpaceId(sid) || !vault.isUnlocked) return
-        val space = keyStore.getSharedSpace(sid) ?: return
-        if (space.members[senderId]?.status != "active") return
+        val space = keyStore.getSharedSpace(sid)
+        if (space == null || space.members[senderId]?.status != "active") {
+            val myId = localDeviceId()
+            val isOwner = space != null && (space.ownerDeviceId.isBlank() || space.ownerDeviceId.equals(myId, ignoreCase = true))
+            sendSpaceFrame(
+                senderId,
+                buildJsonObject {
+                    put("op", "space_leave")
+                    put("spaceId", sid)
+                    put("removed", isOwner)
+                    put("dissolved", space == null)
+                    put("sentAt", System.currentTimeMillis() / 1000L)
+                },
+            )
+            return
+        }
         val ownerId = inline?.get("ownerDeviceId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifBlank { senderId }
         if (ownerId != senderId) return
         val incomingNoteId = inline?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
