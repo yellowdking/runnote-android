@@ -3,6 +3,7 @@ package com.yellowdking.runnote.sync
 import com.yellowdking.runnote.core.diag.DiagLogger
 import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.data.Note
+import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.VaultManager
 import com.yellowdking.synctool.client.DeliveryMode
 import com.yellowdking.synctool.client.InboxPreview
@@ -640,7 +641,8 @@ internal class SharedSpaceCoordinator(
         }
 
         val updatedCopies = mutableListOf<NoteSummary>()
-        for (sp in keyStore.listSharedSpaces()) {
+        val (rawSpaces, _) = keyStore.getSpacesSnapshot()
+        for (sp in rawSpaces.values) {
             val entries = runCatching { vault.listSpaceManifestEntries(sp.id, MAX_MANIFEST_ENTRIES) }.getOrDefault(emptyList())
             for (entry in entries) {
                 if (entry.spaceSourceNoteId != nid) continue
