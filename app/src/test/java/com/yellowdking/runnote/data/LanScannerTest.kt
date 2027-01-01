@@ -26,7 +26,7 @@ class LanScannerTest {
         assertFalse(LanScanner.isPrivateLanIpv4("100.64.0.1"))
         assertFalse(LanScanner.isPrivateLanIpv4("169.254.1.1"))
         assertFalse(LanScanner.isPrivateLanIpv4("127.0.0.1"))
-        assertFalse(LanScanner.isPrivateLanIpv4("172.15.0.2"))
+        assertFalse(LanScanner.isPrivateLanIpv4("172.15.0.1"))
         assertFalse(LanScanner.isPrivateLanIpv4("172.32.0.1"))
         assertFalse(LanScanner.isPrivateLanIpv4("8.8.8.8"))
         assertFalse(LanScanner.isPrivateLanIpv4("not-an-ip"))
