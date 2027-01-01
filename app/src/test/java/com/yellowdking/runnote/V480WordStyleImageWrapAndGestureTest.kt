@@ -237,10 +237,10 @@ class V480WordStyleImageWrapAndGestureTest {
         assertEquals(500L, INLINE_IMAGE_LONG_PRESS_MS)
 
         val root = resolveProjectRoot()
-        assertEquals("5.0.0", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("5.0.1", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 67"))
-        assertTrue(gradleSrc.contains("""versionName = "5.0.0""""))
+        assertTrue(gradleSrc.contains("versionCode = 68"))
+        assertTrue(gradleSrc.contains("""versionName = "5.0.1""""))
 
         val imgSupportSrc = File(
             root,

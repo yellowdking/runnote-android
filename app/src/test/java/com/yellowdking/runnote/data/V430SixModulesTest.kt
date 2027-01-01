@@ -274,7 +274,7 @@ class V430SixModulesTest {
         assertEquals(1, vm.searchNotes("蓝天", scope = "image_semantic").size)
 
         // 5. Privacy lock invariant: locked note MUST NOT leak visual tags in `搜图` or `all`
-        vm.setNoteLock(photoNote.id, passcode = "PhotoLock#9", biometricAllowed = false)
+        vm.setNoteLock(photoNote.id, passcode = "PhotoLock#9")
         vm.relockNote(photoNote.id)
         assertTrue(vm.isNoteLockedEffective(photoNote.id))
         assertTrue("Locked note must not leak visual tags in image_semantic", vm.searchNotes("蓝天", scope = "image_semantic").isEmpty())
@@ -326,7 +326,7 @@ class V430SixModulesTest {
                 put("embeds", buildJsonArray {})
             },
         )
-        vm.setNoteLock(lockedCandidate.id, passcode = "Sec#430", biometricAllowed = false)
+        vm.setNoteLock(lockedCandidate.id, passcode = "Sec#430")
         vm.relockNote(lockedCandidate.id)
         assertEquals(1, NoteLinkGraphEngine.getRelationsForNote(vm, anchorNote.id).backlinks.size)
 
@@ -338,7 +338,7 @@ class V430SixModulesTest {
         assertFalse("Locked note must never leak into recommendations", lockedCandidate.id in relatedIds)
 
         // Locking the current note itself returns empty recommendations
-        vm.setNoteLock(anchorNote.id, passcode = "Anc#430", biometricAllowed = false)
+        vm.setNoteLock(anchorNote.id, passcode = "Anc#430")
         vm.relockNote(anchorNote.id)
         assertTrue(SemanticVisionEngine.computeRelatedNotes(vm, anchorNote.id).isEmpty())
 
@@ -526,7 +526,7 @@ class V430SixModulesTest {
         assertEquals(1, subtitleHits.size)
         assertEquals(videoNote.id, subtitleHits.first().summary.id)
 
-        vm.setNoteLock(videoNote.id, passcode = "VidLock#8", biometricAllowed = false)
+        vm.setNoteLock(videoNote.id, passcode = "VidLock#8")
         vm.relockNote(videoNote.id)
         assertTrue(vm.isNoteLockedEffective(videoNote.id))
         assertTrue("Locked video note must not leak markers", vm.searchNotes("关键瓶颈复现点", scope = "attachment").isEmpty())

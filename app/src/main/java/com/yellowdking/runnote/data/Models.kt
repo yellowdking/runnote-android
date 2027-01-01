@@ -120,7 +120,6 @@ data class NoteLockInfo(
     val salt: String = "",
     val iterations: Int = 120_000,
     val verifier: String = "",
-    val biometricAllowed: Boolean = true,
     val updatedAt: String = "",
 )
 
@@ -170,7 +169,6 @@ data class NoteSummary(
     val searchText: String = "",
     val ocrText: String = "",
     val noteLocked: Boolean = false,
-    val noteLockBiometric: Boolean = false,
     val conflictOf: String? = null,
     val spaceOwnerId: String = "",
     val spaceSourceNoteId: String = "",
@@ -500,7 +498,6 @@ fun computeNoteContentHash(note: Note): String {
             put(
                 "noteLock",
                 buildJsonObject {
-                    put("biometricAllowed", JsonPrimitive(normLock.biometricAllowed))
                     put("enabled", JsonPrimitive(true))
                     put("iterations", JsonPrimitive(normLock.iterations))
                     put("salt", JsonPrimitive(nfc(normLock.salt)))
@@ -612,7 +609,6 @@ fun makeNoteSummary(
         searchText = if (isLocked) "" else rawSearchText,
         ocrText = if (isLocked) "" else prevOcrText.ifEmpty { normSync.ocrText }.take(4000),
         noteLocked = isLocked,
-        noteLockBiometric = normLock?.biometricAllowed ?: false,
         conflictOf = note.conflictOf,
         spaceOwnerId = note.spaceOwnerId.trim().lowercase(),
         spaceSourceNoteId = note.spaceSourceNoteId.trim(),

@@ -1450,7 +1450,6 @@ class VaultManager internal constructor(
     fun setNoteLock(
         noteId: String,
         passcode: String,
-        biometricAllowed: Boolean = true,
         currentPasscode: String = "",
     ): NoteSummary = lock.withLock {
         requireUnlocked()
@@ -1466,7 +1465,6 @@ class VaultManager internal constructor(
         val newLock = NotePrivacyLockEngine.createNoteLockInfo(
             noteId = cleanId,
             passcode = passcode,
-            biometricAllowed = biometricAllowed,
             nowIso = utcNowIso(),
         )
         unlockedNoteIds.add(cleanId)
@@ -1481,24 +1479,6 @@ class VaultManager internal constructor(
                 ?: return@withDek note
             if (!NotePrivacyLockEngine.verifyNotePasscode(cleanId, passcode, normLock)) {
                 throw VaultAuthException("口令错误")
-            }
-            unlockedNoteIds.add(cleanId)
-            val summary = index[cleanId] ?: makeNoteSummary(note)
-            index[cleanId] = summary
-            indexNoteIntoFtsLocked(summary, note, key)
-            notifyVaultMutated()
-            note
-        }
-    }
-
-    fun unlockNoteWithBiometrics(noteId: String): Note = lock.withLock {
-        withDek { key ->
-            val cleanId = noteId.trim()
-            val note = getNote(cleanId)
-            val normLock = NotePrivacyLockEngine.normalizeNoteLock(note.noteLock)
-                ?: return@withDek note
-            if (!normLock.biometricAllowed) {
-                throw VaultAuthException("未允许生物识别")
             }
             unlockedNoteIds.add(cleanId)
             val summary = index[cleanId] ?: makeNoteSummary(note)
@@ -1526,7 +1506,6 @@ class VaultManager internal constructor(
     fun removeNoteLock(
         noteId: String,
         passcode: String = "",
-        biometricVerified: Boolean = false,
     ): NoteSummary = lock.withLock {
         requireUnlocked()
         val cleanId = noteId.trim()
@@ -1540,11 +1519,6 @@ class VaultManager internal constructor(
             passcode.isNotEmpty() -> {
                 if (!NotePrivacyLockEngine.verifyNotePasscode(cleanId, passcode, existingLock)) {
                     throw VaultAuthException("口令错误")
-                }
-            }
-            biometricVerified -> {
-                if (!existingLock.biometricAllowed) {
-                    throw VaultAuthException("未允许生物识别")
                 }
             }
             cleanId in unlockedNoteIds -> Unit

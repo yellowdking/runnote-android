@@ -92,7 +92,6 @@ class V420NotePrivacyLockTest {
         val asciiLock = NotePrivacyLockEngine.createNoteLockInfo(
             noteId = "note-vec-ascii-01",
             passcode = "Lock#4200",
-            biometricAllowed = true,
             nowIso = "2026-12-06T18:00:00Z",
             saltBytes = fixedSalt,
             iterations = 120_000,
@@ -121,7 +120,6 @@ class V420NotePrivacyLockTest {
         val cjkLock = NotePrivacyLockEngine.createNoteLockInfo(
             noteId = "note-vec-cjk-02",
             passcode = cjkEmojiPasscode,
-            biometricAllowed = true,
             nowIso = "2026-12-06T18:00:00Z",
             saltBytes = fixedSalt,
             iterations = 120_000,
@@ -144,7 +142,7 @@ class V420NotePrivacyLockTest {
             noteLock = cjkLock,
         )
         assertEquals(
-            "a5cfb6a574ec6648ed7ab72283ded43596e559b243f31616faa8ea1f31a7bdb6",
+            "44ec68c1abb47ea338921fcf85de4a46cb98d06694f375ae9d25d7874c219fd5",
             computeNoteContentHash(lockedVecNote),
         )
         val unlockedVecNote = lockedVecNote.copy(noteLock = null)
@@ -266,16 +264,14 @@ class V420NotePrivacyLockTest {
         val lockedSummary = vm.setNoteLock(
             noteId = secretNote.id,
             passcode = "NotePass#88",
-            biometricAllowed = true,
         )
         assertTrue(lockedSummary.noteLocked)
-        assertTrue(lockedSummary.noteLockBiometric)
         assertEquals("已加锁", lockedSummary.excerpt)
         assertEquals("", lockedSummary.searchText)
         assertEquals("", lockedSummary.ocrText)
         assertFalse("Author session stays unlocked immediately after setNoteLock", vm.isNoteLockedEffective(secretNote.id))
 
-        vm.setNoteLock(noteId = secretDiagram.id, passcode = "DiagPass#99", biometricAllowed = false)
+        vm.setNoteLock(noteId = secretDiagram.id, passcode = "DiagPass#99")
 
         val relockedSummary = vm.relockNote(secretNote.id)
         vm.relockNote(secretDiagram.id)
@@ -366,22 +362,9 @@ class V420NotePrivacyLockTest {
         assertTrue(vm.searchNotes(bodySecret).isEmpty())
         assertTrue(TodoAggregator.extractAllTodosFromVault(vm).isEmpty())
 
-        // Biometric unlock: allowed on secretNote (biometricAllowed = true), rejected on secretDiagram (biometricAllowed = false)
-        try {
-            vm.unlockNoteWithBiometrics(secretDiagram.id)
-            fail("Expected VaultAuthException when biometricAllowed == false")
-        } catch (_: VaultAuthException) {
-            // expected
-        }
-        assertTrue(vm.isNoteLockedEffective(secretDiagram.id))
-
-        vm.unlockNoteWithBiometrics(secretNote.id)
-        assertFalse(vm.isNoteLockedEffective(secretNote.id))
-        assertEquals(1, vm.searchNotes(bodySecret).size)
-
         // Change passcode requires valid currentPasscode when provided
         try {
-            vm.setNoteLock(secretNote.id, passcode = "Rotated#9999", biometricAllowed = false, currentPasscode = "BadOld")
+            vm.setNoteLock(secretNote.id, passcode = "Rotated#9999", currentPasscode = "BadOld")
             fail("Expected VaultAuthException on wrong currentPasscode")
         } catch (_: VaultAuthException) {
             // expected
@@ -389,11 +372,9 @@ class V420NotePrivacyLockTest {
         val rotatedSummary = vm.setNoteLock(
             noteId = secretNote.id,
             passcode = "Rotated#9999",
-            biometricAllowed = false,
             currentPasscode = "NotePass#88",
         )
         assertTrue(rotatedSummary.noteLocked)
-        assertFalse(rotatedSummary.noteLockBiometric)
 
         // Remove lock: wrong passcode fails, valid passcode removes lock and restores unmasked summary
         vm.relockNote(secretNote.id)
@@ -434,7 +415,7 @@ class V420NotePrivacyLockTest {
                     put("embeds", buildJsonArray {})
                 },
             )
-            senderVault.setNoteLock(note.id, passcode = crossPasscode, biometricAllowed = true)
+            senderVault.setNoteLock(note.id, passcode = crossPasscode)
 
             val stageDir = File(tmpDir.root, "sync_stage_v420")
             val encLocked = ParcelCodec.encodeNoteParcel(
@@ -487,7 +468,6 @@ class V420NotePrivacyLockTest {
             senderVault.setNoteLock(
                 noteId = note.id,
                 passcode = newPasscode,
-                biometricAllowed = false,
                 currentPasscode = crossPasscode,
             )
             val encRotated = ParcelCodec.encodeNoteParcel(
@@ -508,7 +488,6 @@ class V420NotePrivacyLockTest {
             assertEquals("updated", import2!!.action)
             assertTrue("Receiver must re-lock when verifier rotates via sync", receiverVault.isNoteLockedEffective(note.id))
             assertTrue(receiverVault.searchNotes(crossSecret).isEmpty())
-            assertFalse(import2.summary.noteLockBiometric)
             receiverVault.unlockNoteWithPasscode(note.id, newPasscode)
             assertFalse(receiverVault.isNoteLockedEffective(note.id))
 

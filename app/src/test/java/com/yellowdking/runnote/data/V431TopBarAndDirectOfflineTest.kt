@@ -157,11 +157,11 @@ class V431TopBarAndDirectOfflineTest {
     fun v431NoPreloadCopyMinimalistUiAndTopBarAntiCrowdingInvariants() {
         val root = resolveProjectRoot()
         val versionFile = File(root, "VERSION")
-        assertEquals("5.0.0", versionFile.readText(Charsets.UTF_8).trim())
+        assertEquals("5.0.1", versionFile.readText(Charsets.UTF_8).trim())
 
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 67"))
-        assertTrue(gradleSrc.contains("""versionName = "5.0.0""""))
+        assertTrue(gradleSrc.contains("versionCode = 68"))
+        assertTrue(gradleSrc.contains("""versionName = "5.0.1""""))
         assertFalse(gradleSrc.contains("com.google.mlkit:translate"))
         assertTrue(gradleSrc.contains("com.microsoft.onnxruntime:onnxruntime-android:1.20.0"))
 

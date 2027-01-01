@@ -1,20 +1,10 @@
 package com.yellowdking.runnote.core.lock
 
-import android.app.KeyguardManager
-import android.content.Context
-import android.content.pm.PackageManager
-import android.hardware.biometrics.BiometricManager
-import android.hardware.biometrics.BiometricPrompt
-import android.hardware.fingerprint.FingerprintManager
-import android.os.Build
-import android.os.CancellationSignal
-import androidx.core.content.ContextCompat
 import com.yellowdking.runnote.data.NoteLockInfo
 import com.yellowdking.runnote.data.utcNowIso
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -24,16 +14,7 @@ object NotePrivacyLockEngine {
     const val DK_BYTES_LEN: Int = 32
     const val DOMAIN_PREFIX: String = "runnote:note-lock:v1:"
 
-    private const val FEATURE_FACE_STR = "android.hardware.biometrics.face"
-    private const val FEATURE_IRIS_STR = "android.hardware.biometrics.iris"
-
     private val rng = SecureRandom()
-
-    @Volatile
-    internal var biometricAvailableOverride: (() -> Boolean)? = null
-
-    @Volatile
-    internal var biometricAuthOverride: ((String) -> Boolean)? = null
 
     /**
      * Pure RFC 2898 PBKDF2-HMAC-SHA256 operating directly on UTF-8 password bytes
@@ -144,7 +125,6 @@ object NotePrivacyLockEngine {
             salt = encoder.encodeToString(saltBytes),
             iterations = raw.iterations,
             verifier = encoder.encodeToString(verifierBytes),
-            biometricAllowed = raw.biometricAllowed,
             updatedAt = raw.updatedAt.trim(),
         )
     }
@@ -153,7 +133,6 @@ object NotePrivacyLockEngine {
     fun createNoteLockInfo(
         noteId: String,
         passcode: String,
-        biometricAllowed: Boolean = true,
         nowIso: String = utcNowIso(),
         saltBytes: ByteArray? = null,
         iterations: Int = DEFAULT_ITERATIONS,
@@ -178,7 +157,6 @@ object NotePrivacyLockEngine {
             salt = encoder.encodeToString(rawSalt),
             iterations = effIterations,
             verifier = encoder.encodeToString(verifierBytes),
-            biometricAllowed = biometricAllowed,
             updatedAt = nowIso.trim().ifEmpty { utcNowIso() },
         )
         verifierBytes.fill(0)
@@ -219,111 +197,6 @@ object NotePrivacyLockEngine {
         } finally {
             actualVerifier.fill(0)
             expectedVerifier.fill(0)
-        }
-    }
-
-    fun isBiometricAvailable(context: Context): Boolean {
-        biometricAvailableOverride?.let { hook ->
-            return runCatching { hook() }.getOrDefault(false)
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            return false
-        }
-        return runCatching {
-            val keyguard = context.getSystemService(KeyguardManager::class.java)
-            if (keyguard == null || !keyguard.isDeviceSecure) {
-                return@runCatching false
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bm = context.getSystemService(BiometricManager::class.java) ?: return@runCatching false
-                val strong = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                if (strong == BiometricManager.BIOMETRIC_SUCCESS) return@runCatching true
-                val weak = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
-                return@runCatching weak == BiometricManager.BIOMETRIC_SUCCESS
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val bm = context.getSystemService(BiometricManager::class.java) ?: return@runCatching false
-                @Suppress("DEPRECATION")
-                return@runCatching bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
-            }
-            val pm = context.packageManager
-            val hasBioFeature = pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT) ||
-                pm.hasSystemFeature(FEATURE_FACE_STR) ||
-                pm.hasSystemFeature(FEATURE_IRIS_STR)
-            if (!hasBioFeature) return@runCatching false
-            @Suppress("DEPRECATION")
-            val fm = context.getSystemService(FingerprintManager::class.java)
-            if (fm != null) {
-                @Suppress("DEPRECATION")
-                if (fm.isHardwareDetected && fm.hasEnrolledFingerprints()) {
-                    return@runCatching true
-                }
-            }
-            pm.hasSystemFeature(FEATURE_FACE_STR) || pm.hasSystemFeature(FEATURE_IRIS_STR)
-        }.getOrDefault(false)
-    }
-
-    fun authenticateBiometric(
-        context: Context,
-        title: String = "解锁笔记",
-        onSuccess: () -> Unit,
-        onError: (String) -> Unit,
-    ): CancellationSignal? {
-        biometricAuthOverride?.let { hook ->
-            val ok = runCatching { hook(title) }.getOrDefault(false)
-            if (ok) onSuccess() else onError("验证未通过")
-            return null
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            onError("当前系统不支持生物识别")
-            return null
-        }
-        if (!isBiometricAvailable(context)) {
-            onError("生物识别不可用")
-            return null
-        }
-        val completed = AtomicBoolean(false)
-        val signal = CancellationSignal()
-        return try {
-            val executor = ContextCompat.getMainExecutor(context)
-            val promptTitle = title.trim().ifEmpty { "解锁笔记" }
-            val prompt = BiometricPrompt.Builder(context)
-                .setTitle(promptTitle)
-                .setNegativeButton("取消", executor) { _, _ ->
-                    if (completed.compareAndSet(false, true)) {
-                        onError("")
-                    }
-                }
-                .build()
-            prompt.authenticate(
-                signal,
-                executor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
-                        if (completed.compareAndSet(false, true)) {
-                            onSuccess()
-                        }
-                    }
-
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                        if (completed.compareAndSet(false, true)) {
-                            val canceled = errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
-                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
-                            if (canceled) {
-                                onError("")
-                            } else {
-                                onError(errString?.toString()?.trim().orEmpty().ifEmpty { "验证未通过" })
-                            }
-                        }
-                    }
-                },
-            )
-            signal
-        } catch (_: Throwable) {
-            if (completed.compareAndSet(false, true)) {
-                onError("验证未通过")
-            }
-            null
         }
     }
 }

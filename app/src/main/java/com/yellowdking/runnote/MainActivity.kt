@@ -1629,33 +1629,17 @@ private fun RunNoteApp(
                 }
 
                 if (isEditorNoteLocked) {
-                    val gateLockInfo = NotePrivacyLockEngine.normalizeNoteLock(activeNote.noteLock)
                     DisposableEffect(activeNote.id) {
                         currentEditorFlushRegistry = null
                         onDispose {}
                     }
                     LockedNoteGateScreen(
                         noteTitle = activeNote.title,
-                        biometricAllowed = gateLockInfo?.biometricAllowed == true,
                         onBack = { navigateBackFromEditor(activeNote.id) },
                         onUnlockPasscode = { passcode ->
                             val res = saveCoordinator.mutex.withLock {
                                 withContext(Dispatchers.IO) {
                                     runCatching { vault.unlockNoteWithPasscode(activeNote.id, passcode) }
-                                }
-                            }
-                            res.map { unlocked ->
-                                latestEditedNotes[unlocked.id] = unlocked
-                                noteLockStateVersion++
-                                editorMountToken++
-                                navigateTo(AppRoute.Editor(unlocked))
-                                refreshData()
-                            }
-                        },
-                        onUnlockBiometric = {
-                            val res = saveCoordinator.mutex.withLock {
-                                withContext(Dispatchers.IO) {
-                                    runCatching { vault.unlockNoteWithBiometrics(activeNote.id) }
                                 }
                             }
                             res.map { unlocked ->
@@ -2015,9 +1999,8 @@ private fun RunNoteApp(
                         if (showSetNoteLockDialog) {
                             SetNoteLockDialog(
                                 isModifyingExisting = setLockModifyingExisting,
-                                initialBiometricAllowed = activeLockConfig?.biometricAllowed ?: true,
                                 onDismiss = { showSetNoteLockDialog = false },
-                                onConfirm = { currentPasscode, newPasscode, bioAllowed ->
+                                onConfirm = { currentPasscode, newPasscode ->
                                     editorFlushRegistry.flushAll()
                                     saveCoordinator.awaitIdle()
                                     val res = saveCoordinator.mutex.withLock {
@@ -2026,7 +2009,6 @@ private fun RunNoteApp(
                                                 val summary = vault.setNoteLock(
                                                     noteId = activeNote.id,
                                                     passcode = newPasscode,
-                                                    biometricAllowed = bioAllowed,
                                                     currentPasscode = currentPasscode,
                                                 )
                                                 summary to vault.getNote(activeNote.id)
@@ -2083,9 +2065,8 @@ private fun RunNoteApp(
 
                         if (showRemoveNoteLockDialog) {
                             RemoveNoteLockDialog(
-                                biometricAllowed = activeLockConfig?.biometricAllowed == true,
                                 onDismiss = { showRemoveNoteLockDialog = false },
-                                onConfirmRemove = { passcode, bioVerified ->
+                                onConfirmRemove = { passcode ->
                                     editorFlushRegistry.flushAll()
                                     saveCoordinator.awaitIdle()
                                     val res = saveCoordinator.mutex.withLock {
@@ -2094,7 +2075,6 @@ private fun RunNoteApp(
                                                 val summary = vault.removeNoteLock(
                                                     noteId = activeNote.id,
                                                     passcode = passcode,
-                                                    biometricVerified = bioVerified,
                                                 )
                                                 summary to vault.getNote(activeNote.id)
                                             }

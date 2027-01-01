@@ -1,12 +1,10 @@
 package com.yellowdking.runnote.ui.components
 
-import android.os.CancellationSignal
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,7 +13,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,7 +23,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -39,20 +35,16 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,7 +53,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -69,7 +60,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.yellowdking.runnote.core.lock.NotePrivacyLockEngine
 import com.yellowdking.runnote.ui.theme.RunNoteRadii
 import com.yellowdking.runnote.ui.theme.RunNoteTheme
 import com.yellowdking.runnote.ui.theme.SyncDialogWindowSecureFlag
@@ -79,31 +69,16 @@ import kotlinx.coroutines.launch
 @Composable
 fun LockedNoteGateScreen(
     noteTitle: String,
-    biometricAllowed: Boolean,
     onBack: () -> Unit,
     onUnlockPasscode: suspend (String) -> Result<Unit>,
-    onUnlockBiometric: suspend () -> Result<Unit>,
 ) {
     val colors = RunNoteTheme.colors
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var passcode by remember { mutableStateOf("") }
     var showPasscode by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    var activeSignal by remember { mutableStateOf<CancellationSignal?>(null) }
-
-    val canUseBiometric = remember(context, biometricAllowed) {
-        biometricAllowed && NotePrivacyLockEngine.isBiometricAvailable(context)
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { activeSignal?.cancel() }
-            activeSignal = null
-        }
-    }
 
     fun submitPasscode() {
         if (busy || passcode.isEmpty()) return
@@ -118,33 +93,6 @@ fun LockedNoteGateScreen(
                 errorText = err.message?.ifBlank { "口令错误" } ?: "口令错误"
             }
         }
-    }
-
-    fun triggerBiometric() {
-        if (busy || !canUseBiometric) return
-        errorText = null
-        runCatching { activeSignal?.cancel() }
-        activeSignal = NotePrivacyLockEngine.authenticateBiometric(
-            context = context,
-            title = "解锁",
-            onSuccess = {
-                activeSignal = null
-                scope.launch {
-                    busy = true
-                    val res = onUnlockBiometric()
-                    busy = false
-                    res.onFailure { err ->
-                        errorText = err.message?.ifBlank { "验证未通过" } ?: "验证未通过"
-                    }
-                }
-            },
-            onError = { msg ->
-                activeSignal = null
-                if (msg.isNotBlank()) {
-                    errorText = msg
-                }
-            },
-        )
     }
 
     Scaffold(
@@ -284,193 +232,17 @@ fun LockedNoteGateScreen(
                     ) {
                         Text("解锁")
                     }
-
-                    if (canUseBiometric) {
-                        OutlinedButton(
-                            onClick = { triggerBiometric() },
-                            enabled = !busy,
-                            shape = RoundedCornerShape(RunNoteRadii.pill),
-                            border = BorderStroke(1.dp, colors.border),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Fingerprint,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("生物识别解锁", color = colors.textPrimary)
-                        }
-                    }
                 }
             }
         }
     }
-}
-
-@Composable
-fun NoteUnlockDialog(
-    biometricAllowed: Boolean,
-    onDismiss: () -> Unit,
-    onUnlockPasscode: suspend (String) -> Result<Unit>,
-    onUnlockBiometric: suspend () -> Result<Unit>,
-) {
-    val colors = RunNoteTheme.colors
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var passcode by remember { mutableStateOf("") }
-    var showPasscode by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-    var activeSignal by remember { mutableStateOf<CancellationSignal?>(null) }
-
-    val canUseBiometric = remember(context, biometricAllowed) {
-        biometricAllowed && NotePrivacyLockEngine.isBiometricAvailable(context)
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { activeSignal?.cancel() }
-            activeSignal = null
-        }
-    }
-
-    fun submit() {
-        if (busy || passcode.isEmpty()) return
-        scope.launch {
-            busy = true
-            errorText = null
-            val res = onUnlockPasscode(passcode)
-            busy = false
-            res.onSuccess {
-                onDismiss()
-            }.onFailure { err ->
-                errorText = err.message?.ifBlank { "口令错误" } ?: "口令错误"
-            }
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        containerColor = colors.bgSurface,
-        title = {
-            SyncDialogWindowSecureFlag()
-            Text("解锁", color = colors.textPrimary)
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = passcode,
-                    onValueChange = {
-                        passcode = it
-                        if (errorText != null) errorText = null
-                    },
-                    placeholder = { Text("口令", color = colors.textMuted) },
-                    singleLine = true,
-                    visualTransformation = if (showPasscode) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        IconButton(onClick = { showPasscode = !showPasscode }) {
-                            Icon(
-                                imageVector = if (showPasscode) {
-                                    Icons.Rounded.VisibilityOff
-                                } else {
-                                    Icons.Rounded.Visibility
-                                },
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done,
-                    ),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
-                    shape = RoundedCornerShape(RunNoteRadii.sm),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (canUseBiometric) {
-                    OutlinedButton(
-                        onClick = {
-                            if (busy) return@OutlinedButton
-                            errorText = null
-                            runCatching { activeSignal?.cancel() }
-                            activeSignal = NotePrivacyLockEngine.authenticateBiometric(
-                                context = context,
-                                title = "解锁",
-                                onSuccess = {
-                                    activeSignal = null
-                                    scope.launch {
-                                        busy = true
-                                        val res = onUnlockBiometric()
-                                        busy = false
-                                        res.onSuccess { onDismiss() }
-                                            .onFailure { err ->
-                                                errorText = err.message?.ifBlank { "验证未通过" } ?: "验证未通过"
-                                            }
-                                    }
-                                },
-                                onError = { msg ->
-                                    activeSignal = null
-                                    if (msg.isNotBlank()) errorText = msg
-                                },
-                            )
-                        },
-                        enabled = !busy,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        border = BorderStroke(1.dp, colors.border),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Fingerprint,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("生物识别解锁", color = colors.textPrimary)
-                    }
-                }
-                if (!errorText.isNullOrBlank()) {
-                    Text(
-                        text = errorText!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.danger,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = !busy && passcode.isNotEmpty(),
-                onClick = { submit() },
-            ) {
-                Text("解锁", color = colors.accent)
-            }
-        },
-        dismissButton = {
-            TextButton(
-                enabled = !busy,
-                onClick = onDismiss,
-            ) {
-                Text("取消", color = colors.textSecondary)
-            }
-        },
-    )
 }
 
 @Composable
 fun SetNoteLockDialog(
     isModifyingExisting: Boolean = false,
-    initialBiometricAllowed: Boolean = true,
     onDismiss: () -> Unit,
-    onConfirm: suspend (currentPasscode: String, newPasscode: String, biometricAllowed: Boolean) -> Result<Unit>,
+    onConfirm: suspend (currentPasscode: String, newPasscode: String) -> Result<Unit>,
 ) {
     val colors = RunNoteTheme.colors
     val scope = rememberCoroutineScope()
@@ -478,7 +250,6 @@ fun SetNoteLockDialog(
     var currentPasscode by remember { mutableStateOf("") }
     var newPasscode by remember { mutableStateOf("") }
     var confirmPasscode by remember { mutableStateOf("") }
-    var biometricAllowed by remember { mutableStateOf(initialBiometricAllowed) }
     var showPasswords by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
@@ -502,7 +273,7 @@ fun SetNoteLockDialog(
         scope.launch {
             busy = true
             errorText = null
-            val res = onConfirm(currentPasscode, newPasscode, biometricAllowed)
+            val res = onConfirm(currentPasscode, newPasscode)
             busy = false
             res.onSuccess {
                 onDismiss()
@@ -595,28 +366,6 @@ fun SetNoteLockDialog(
                     shape = RoundedCornerShape(RunNoteRadii.sm),
                     modifier = Modifier.fillMaxWidth(),
                 )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "允许生物识别",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textPrimary,
-                    )
-                    Switch(
-                        checked = biometricAllowed,
-                        onCheckedChange = { biometricAllowed = it },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = colors.onAccent,
-                            checkedTrackColor = colors.accent,
-                        ),
-                    )
-                }
 
                 if (!errorText.isNullOrBlank()) {
                     Text(
@@ -713,37 +462,23 @@ fun ManageNoteLockSheet(
 
 @Composable
 fun RemoveNoteLockDialog(
-    biometricAllowed: Boolean,
     onDismiss: () -> Unit,
-    onConfirmRemove: suspend (passcode: String, biometricVerified: Boolean) -> Result<Unit>,
+    onConfirmRemove: suspend (passcode: String) -> Result<Unit>,
 ) {
     val colors = RunNoteTheme.colors
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var passcode by remember { mutableStateOf("") }
     var showPasscode by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    var activeSignal by remember { mutableStateOf<CancellationSignal?>(null) }
-
-    val canUseBiometric = remember(context, biometricAllowed) {
-        biometricAllowed && NotePrivacyLockEngine.isBiometricAvailable(context)
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { activeSignal?.cancel() }
-            activeSignal = null
-        }
-    }
 
     fun submitPasscode() {
         if (busy || passcode.isEmpty()) return
         scope.launch {
             busy = true
             errorText = null
-            val res = onConfirmRemove(passcode, false)
+            val res = onConfirmRemove(passcode)
             busy = false
             res.onSuccess {
                 onDismiss()
@@ -796,49 +531,6 @@ fun RemoveNoteLockDialog(
                     shape = RoundedCornerShape(RunNoteRadii.sm),
                     modifier = Modifier.fillMaxWidth(),
                 )
-
-                if (canUseBiometric) {
-                    OutlinedButton(
-                        onClick = {
-                            if (busy) return@OutlinedButton
-                            errorText = null
-                            runCatching { activeSignal?.cancel() }
-                            activeSignal = NotePrivacyLockEngine.authenticateBiometric(
-                                context = context,
-                                title = "移除锁",
-                                onSuccess = {
-                                    activeSignal = null
-                                    scope.launch {
-                                        busy = true
-                                        val res = onConfirmRemove("", true)
-                                        busy = false
-                                        res.onSuccess { onDismiss() }
-                                            .onFailure { err ->
-                                                errorText = err.message?.ifBlank { "验证未通过" } ?: "验证未通过"
-                                            }
-                                    }
-                                },
-                                onError = { msg ->
-                                    activeSignal = null
-                                    if (msg.isNotBlank()) errorText = msg
-                                },
-                            )
-                        },
-                        enabled = !busy,
-                        shape = RoundedCornerShape(RunNoteRadii.pill),
-                        border = BorderStroke(1.dp, colors.border),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Fingerprint,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("生物识别解锁", color = colors.textPrimary)
-                    }
-                }
 
                 if (!errorText.isNullOrBlank()) {
                     Text(
