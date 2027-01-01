@@ -1,15 +1,11 @@
 package com.yellowdking.runnote.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -106,10 +103,16 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.yellowdking.runnote.data.NoteSummary
 import com.yellowdking.runnote.data.Notebook
 import com.yellowdking.runnote.data.SearchResult
@@ -308,12 +311,33 @@ fun NoteListScreen(
             }
         },
     ) { innerPadding ->
-        Column(
+        val typeOptions: List<Triple<String?, String, ImageVector?>> = listOf(
+            Triple(null, "全部", Icons.Rounded.Folder),
+            Triple("text", "图文", Icons.Rounded.Description),
+            Triple("voice", "语音", Icons.Rounded.GraphicEq),
+            Triple("sketch", "涂鸦", Icons.Rounded.Brush),
+            Triple("mindmap", "导图", Icons.Rounded.AccountTree),
+            Triple("topology", "拓扑", Icons.Rounded.Hub),
+        )
+        var contentRootPos by remember { mutableStateOf(Offset.Zero) }
+        var contentRootWidthPx by remember { mutableStateOf(0) }
+        var typeAnchorLeftPx by remember { mutableStateOf(0f) }
+        var typeAnchorBottomPx by remember { mutableStateOf(0f) }
+        val density = LocalDensity.current
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding)
-                .imePadding(),
+                .imePadding()
+                .onGloballyPositioned { coords ->
+                    contentRootPos = coords.positionInRoot()
+                    contentRootWidthPx = coords.size.width
+                },
+        ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
         ) {
             if (openingNote) {
                 LinearProgressIndicator(
@@ -412,14 +436,6 @@ fun NoteListScreen(
             }
 
             // Row 1: Compact controls (All, Type dropdown, Star, Sort, Trash)
-            val typeOptions: List<Triple<String?, String, ImageVector?>> = listOf(
-                Triple(null, "全部", null),
-                Triple("text", "图文", Icons.Rounded.Description),
-                Triple("voice", "语音", Icons.Rounded.GraphicEq),
-                Triple("sketch", "涂鸦", Icons.Rounded.Brush),
-                Triple("mindmap", "导图", Icons.Rounded.AccountTree),
-                Triple("topology", "拓扑", Icons.Rounded.Hub),
-            )
             val activeTypeOpt = typeOptions.firstOrNull { it.first == selectedType }
             val isTypeFiltered = selectedType != null
             val isAllSelected = !favoriteOnly && !trashedOnly && selectedNotebookId == null
@@ -455,16 +471,24 @@ fun NoteListScreen(
                     },
                 )
 
-                CompactFilterPill(
-                    label = if (isTypeFiltered) (activeTypeOpt?.second ?: "类型") else "类型",
-                    selected = isTypeFiltered || showTypeMenu,
-                    leadingIcon = if (isTypeFiltered) activeTypeOpt?.third else null,
-                    trailingIcon = if (showTypeMenu) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                    containerColor = if (isTypeFiltered) colors.accentSoft else colors.bgSurface,
-                    contentColor = if (isTypeFiltered || showTypeMenu) colors.accent else colors.textSecondary,
-                    borderColor = if (isTypeFiltered || showTypeMenu) colors.accent.copy(alpha = 0.4f) else colors.borderSubtle,
-                    onClick = { if (!openingNote) showTypeMenu = !showTypeMenu },
-                )
+                Box(
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        val pos = coords.positionInRoot()
+                        typeAnchorLeftPx = pos.x - contentRootPos.x
+                        typeAnchorBottomPx = pos.y - contentRootPos.y + coords.size.height
+                    },
+                ) {
+                    CompactFilterPill(
+                        label = if (isTypeFiltered) (activeTypeOpt?.second ?: "类型") else "类型",
+                        selected = isTypeFiltered || showTypeMenu,
+                        leadingIcon = if (isTypeFiltered) activeTypeOpt?.third else null,
+                        trailingIcon = if (showTypeMenu) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        containerColor = if (isTypeFiltered) colors.accentSoft else colors.bgSurface,
+                        contentColor = if (isTypeFiltered || showTypeMenu) colors.accent else colors.textSecondary,
+                        borderColor = if (isTypeFiltered || showTypeMenu) colors.accent.copy(alpha = 0.4f) else colors.borderSubtle,
+                        onClick = { if (!openingNote) showTypeMenu = !showTypeMenu },
+                    )
+                }
 
                 CompactFilterPill(
                     label = "星标",
@@ -550,40 +574,6 @@ fun NoteListScreen(
                             contentDescription = "废纸篓",
                             modifier = Modifier.size(15.dp),
                             tint = if (trashedOnly) colors.danger else colors.textMuted,
-                        )
-                    }
-                }
-            }
-
-            // Inline collapsible type strip (no overlay occlusion)
-            AnimatedVisibility(
-                visible = showTypeMenu,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    typeOptions.forEach { (typeKey, label, icon) ->
-                        val active = selectedType == typeKey
-                        CompactFilterPill(
-                            label = label,
-                            selected = active,
-                            leadingIcon = icon,
-                            leadingTint = if (active) colors.accent else colors.textMuted,
-                            containerColor = if (active) colors.accentSoft else colors.bgSurface,
-                            contentColor = if (active) colors.accent else colors.textSecondary,
-                            borderColor = if (active) colors.accent.copy(alpha = 0.4f) else colors.borderSubtle,
-                            onClick = {
-                                showTypeMenu = false
-                                onSelectType(typeKey)
-                            },
                         )
                     }
                 }
@@ -815,6 +805,74 @@ fun NoteListScreen(
                                 if (inSpace) onCopySpaceNoteToLocal(summary.id) else onShareNote(summary)
                             },
                         )
+                    }
+                }
+            }
+        }
+
+            if (showTypeMenu) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { showTypeMenu = false }
+                        },
+                )
+                val menuWidthDp = 172.dp
+                val menuWidthPx = with(density) { menuWidthDp.toPx() }
+                val edgeMarginPx = with(density) { 12.dp.toPx() }
+                val gapPx = with(density) { 6.dp.toPx() }
+                val maxLeftPx = (contentRootWidthPx - menuWidthPx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+                val clampedX = typeAnchorLeftPx.coerceIn(edgeMarginPx, maxLeftPx).roundToInt()
+                val offsetY = (typeAnchorBottomPx + gapPx).roundToInt()
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.bgSurface,
+                    shadowElevation = 10.dp,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier
+                        .offset { IntOffset(clampedX, offsetY) }
+                        .width(menuWidthDp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        typeOptions.forEach { (typeKey, label, icon) ->
+                            val active = selectedType == typeKey
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) colors.accentSoft else Color.Transparent)
+                                    .clickable {
+                                        showTypeMenu = false
+                                        onSelectType(typeKey)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val leadIcon = if (active) Icons.Rounded.Check else icon
+                                if (leadIcon != null) {
+                                    Icon(
+                                        imageVector = leadIcon,
+                                        contentDescription = null,
+                                        tint = if (active) colors.accent else colors.textSecondary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                } else {
+                                    Spacer(Modifier.size(16.dp))
+                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (active) colors.accent else colors.textPrimary,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
+                        }
                     }
                 }
             }

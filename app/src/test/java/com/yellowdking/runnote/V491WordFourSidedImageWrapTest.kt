@@ -405,10 +405,10 @@ class V491WordFourSidedImageWrapTest {
         assertEquals("上下包裹", imageWrapModeBadgeLabel("none"))
 
         val root = resolveProjectRoot()
-        assertEquals("5.0.4", File(root, "VERSION").readText(Charsets.UTF_8).trim())
+        assertEquals("5.0.5", File(root, "VERSION").readText(Charsets.UTF_8).trim())
         val gradleSrc = File(root, "app/build.gradle.kts").readText(Charsets.UTF_8)
-        assertTrue(gradleSrc.contains("versionCode = 71"))
-        assertTrue(gradleSrc.contains("""versionName = "5.0.4""""))
+        assertTrue(gradleSrc.contains("versionCode = 72"))
+        assertTrue(gradleSrc.contains("""versionName = "5.0.5""""))
 
         val imgSupportSrc = File(
             root,
