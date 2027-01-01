@@ -1226,12 +1226,27 @@ class RelayAndParcelTest {
         val passDir = File(tempDir, "web_share_vault").apply { mkdirs() }
         val passVault = VaultManager(passDir, kdfIterations = 2_000).apply { initVault("password", "SharePass1!") }
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6)
+        val pdfBytes = "%PDF-1.4\nRunNoteDoc\n".toByteArray(StandardCharsets.UTF_8)
         val (aid, _) = passVault.saveAsset(pngBytes, "image/png")
+        val (pdfAid, _) = passVault.saveAsset(pdfBytes, "application/pdf")
         val openNote = passVault.createNote(
             type = "text",
             title = "网页链接分享测试",
             content = kotlinx.serialization.json.buildJsonObject {
-                put("markdown", kotlinx.serialization.json.JsonPrimitive("加密正文\n\n![img](asset://$aid)"))
+                put("markdown", kotlinx.serialization.json.JsonPrimitive("加密正文\n\n![img](asset://$aid)\n\n![文档](doc://doc1)"))
+                put(
+                    "docAttachments",
+                    kotlinx.serialization.json.buildJsonArray {
+                        add(
+                            kotlinx.serialization.json.buildJsonObject {
+                                put("id", kotlinx.serialization.json.JsonPrimitive("doc1"))
+                                put("assetId", kotlinx.serialization.json.JsonPrimitive(pdfAid))
+                                put("fileName", kotlinx.serialization.json.JsonPrimitive("说明.pdf"))
+                                put("mime", kotlinx.serialization.json.JsonPrimitive("application/pdf"))
+                            },
+                        )
+                    },
+                )
             },
         )
         val lockedNote = passVault.createNote(type = "text", title = "绝密笔记")
@@ -1245,17 +1260,21 @@ class RelayAndParcelTest {
         // 2. Privacy-locked note is unconditionally rejected
         assertTrue(runCatching { WebShareClient.packNoteForWebShare(passVault, lockedNote.id) }.isFailure)
 
-        // 3. Encrypt + decrypt roundtrip matches Desktop/Web Viewer wire format (v=1, 12B iv, AAD=runnote.share.v1)
-        val bundle = WebShareClient.packNoteForWebShare(passVault, openNote.id)
-        val (wire, keyB64u) = WebShareClient.encryptBundle(bundle)
-        assertEquals(1.toByte(), wire[0])
+        // 3. Encrypt + decrypt roundtrip matches Desktop/Web Viewer v2 wire format (v=2, 12B iv, separate blobs)
+        val packed = WebShareClient.packNoteForWebShare(passVault, openNote.id)
+        assertEquals(2, packed.blobs.size)
+        val (wire, key, keyB64u) = WebShareClient.encryptManifest(packed.manifest)
+        assertEquals(2.toByte(), wire[0])
         assertTrue(keyB64u.length == 43)
         assertFalse(String(wire, StandardCharsets.ISO_8859_1).contains("网页链接分享测试"))
 
         val decrypted = WebShareClient.decryptPayload(wire, keyB64u)
         assertEquals("网页链接分享测试", (decrypted["title"] as kotlinx.serialization.json.JsonPrimitive).content)
-        val assetsObj = decrypted["assets"] as kotlinx.serialization.json.JsonObject
-        assertTrue(assetsObj.containsKey(aid))
+        val blobsObj = decrypted["blobs"] as kotlinx.serialization.json.JsonObject
+        assertEquals(2, blobsObj.size)
+        val docBlob = packed.blobs.first { it.mime == "application/pdf" }
+        val docWire = WebShareClient.encryptBlob(docBlob.raw, key, docBlob.id)
+        assertArrayEquals(pdfBytes, WebShareClient.decryptBlob(docWire, keyB64u, docBlob.id))
 
         // 4. Encrypted VaultKeyStore persists & revokes WebShareRecord cleanly
         val ks = VaultKeyStore(passVault)
